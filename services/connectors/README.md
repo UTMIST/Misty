@@ -301,3 +301,6 @@ with a separate `discover` scope. See the [operator/member runbook](../documenta
 Team routes require `github-teams:read` / `github-teams:manage`, independently
 of content-fetch scopes. Both token and organization ID must be set together.
 See [the cross-service contract](../team-tracking/docs/GITHUB-TEAMS.md).
+
+The shared telemetry pilot is opt-in through process environment variables.
+[Producer settings and collection runbook](../../docs/OBSERVABILITY-COLLECTION.md)

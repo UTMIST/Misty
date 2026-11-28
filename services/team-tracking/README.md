@@ -288,3 +288,6 @@ The directory has two storage adapters, scoped API-key auth, identity mapping, a
 
 See [the admin contract and recovery guide](docs/GITHUB-TEAMS.md).
 This foundation does not synchronize memberships or grant repository access.
+
+The shared telemetry pilot is opt-in through process environment variables.
+[Producer settings and collection runbook](../../docs/OBSERVABILITY-COLLECTION.md)
