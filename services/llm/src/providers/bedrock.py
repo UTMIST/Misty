@@ -7,6 +7,7 @@ credits apply). Never AnthropicAWS / Claude Platform on AWS (Marketplace CCU).
 import json
 
 import anthropic
+import httpx
 from anthropic import AnthropicBedrockMantle
 
 from src.providers.base import (
@@ -22,6 +23,7 @@ from src.providers.base import (
     ProviderTimeout,
     ProviderUnavailable,
 )
+from src.providers import bedrock_attempts
 from src.providers.raw_responses import decode_json_object
 from src.providers.tool_blocks import (
     content_list,
@@ -102,16 +104,68 @@ def _from_mantle_block(value) -> LLMContentBlock:
     raise ValueError("unsupported Mantle content block")
 
 
+def _meter_client(sdk, timeout):
+    # HTTPX's request hook fires after SigV4 preparation and immediately before
+    # a send. The Anthropic middleware runs *inside* the official retry loop,
+    # so failures close before its backoff and a success stays open for parsing.
+    # Retain the caller's HTTP transport, retry settings, auth and other middleware.
+    # The single hook on the shared HTTPX client is inert outside this provider call.
+    http = sdk._client
+
+    def before_send(request):
+        if series := bedrock_attempts.current(http):
+            series.start()
+
+    # Install once on a shared transport, including when multiple adapters use it.
+    if not any(getattr(h, "_misty_bedrock_meter", False) for h in http.event_hooks["request"]):
+        before_send._misty_bedrock_meter = True
+        http.event_hooks["request"].append(before_send)
+
+    def meter(request, call_next):
+        series = bedrock_attempts.current(http)
+        try:
+            response = call_next(request)
+        except (anthropic.APITimeoutError, anthropic.APIConnectionError):
+            if series:
+                series.finish("timed_out")
+            raise
+        except Exception:
+            if series:
+                series.finish("failed")
+            raise
+        if series:
+            wire = response.http_response
+            try:
+                body = wire.content  # HTTPX raises if the body is not buffered.
+            except httpx.ResponseNotRead:
+                body = None
+            series.wire_usage(body, "input_tokens", "output_tokens")
+            if not wire.is_success:
+                series.finish("rate_limited" if wire.status_code == 429 else "failed")
+        return response
+
+    return sdk.with_options(
+        http_client=http, timeout=timeout, middleware=[*sdk.middleware, meter]
+    ), http
+
+
 class BedrockClaudeProvider:
     def __init__(self, *, aws_region: str, default_model: str, timeout_s: float, client=None):
         self._client = client or AnthropicBedrockMantle(aws_region=aws_region)
+        self._meter_owner = None
+        if isinstance(self._client, AnthropicBedrockMantle):
+            self._client, self._meter_owner = _meter_client(self._client, timeout_s)
         self._default_model = default_model
         self._timeout_s = timeout_s
 
     def chat(self, request: LLMRequest) -> LLMResult:
-        if tool_mode(request):
-            return self._chat_with_tools(request)
         model = request.model or self._default_model
+        with bedrock_attempts.track(self._meter_owner, "bedrock", model):
+            if tool_mode(request):
+                return self._chat_with_tools(request)
+            return self._chat_plain(request, model)
+
+    def _chat_plain(self, request, model):
         kwargs: dict = {
             "model": _to_bedrock_model_id(model),
             "max_tokens": request.max_tokens,
@@ -123,7 +177,12 @@ class BedrockClaudeProvider:
             kwargs["thinking"] = {"type": "adaptive"}
 
         try:
-            msg = self._client.with_options(timeout=self._timeout_s).messages.create(**kwargs)
+            client = (
+                self._client
+                if self._meter_owner is not None
+                else self._client.with_options(timeout=self._timeout_s)
+            )
+            msg = client.messages.create(**kwargs)
         except anthropic.RateLimitError as exc:
             raise ProviderRateLimited(str(exc)) from exc
         except (anthropic.APITimeoutError, anthropic.APIConnectionError) as exc:

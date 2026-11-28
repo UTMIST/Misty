@@ -114,6 +114,31 @@ class CollectorTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             connect(self.path / "data.sqlite", "production")
 
+    def test_usage_labels_and_units_are_bounded_before_storage(self):
+        self.args.service = "llm"
+        good = event(
+            service="llm",
+            operation="provider.embed",
+            provider="openai",
+            model="openai-embed-3-small",
+            measures={"input_tokens": 0},
+        )
+        invalid = [
+            {"provider": ["openai"]},
+            {"model": "private-canary"},
+            {"provider": "bedrock"},
+            {"operation": "http.client"},
+            {"operation": "provider.chat"},
+            {"measures": {"input_tokens": True}},
+            {"measures": {"input_tokens": -1}},
+            {"measures": {"input_tokens": 2**53}},
+            {"measures": {"output_tokens": 10}},
+        ]
+        self.write(outer(good), *(outer({**good, **change}) for change in invalid))
+        counts = self.read()
+        self.assertEqual((counts["added"], counts["rejected"]), (1, len(invalid)))
+        self.assertNotIn("private-canary", " ".join(self.db.iterdump()))
+
     def test_failed_window_rolls_back_receipts_and_last_good_summary(self):
         self.write(outer(event()))
         self.read()

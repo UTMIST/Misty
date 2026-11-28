@@ -74,6 +74,23 @@ def test_measure_and_unsupported_outcomes_are_content_free(events):
     assert not t.trace_headers()
 
 
+def test_provider_labels_are_bounded_and_cancellation_retains_known_units(events):
+    with t.span("provider.chat", service="llm", provider="openai", model="private-canary"):
+        pass
+    with t.span("http.client", service="llm", provider="openai", model="gpt-6.1-sol"):
+        pass
+    assert not events
+    with pytest.raises(asyncio.CancelledError):
+        with t.span("provider.chat", service="llm", provider="openai", model="gpt-6.1-sol") as call:
+            call.measure("input_tokens", 0)
+            call.measure("output_tokens", None)
+            raise asyncio.CancelledError()
+    assert [row["event_name"] for row in events] == ["start", "end"]
+    assert all(row["model"] == "gpt-6.1-sol" and row["provider"] == "openai" for row in events)
+    assert events[-1]["result"] == "cancelled"
+    assert events[-1]["measures"] == {"input_tokens": 0}
+
+
 def test_node_and_python_share_the_contract():
     node = Path(__file__).resolve().parents[3] / "discord-bot/src/telemetryContract.json"
     assert json.loads(node.read_text()) == t.CONTRACT

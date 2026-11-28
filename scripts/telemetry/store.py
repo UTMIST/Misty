@@ -49,6 +49,8 @@ SHARED_OPTIONAL = {
     "link_span_id",
     "route",
     "measures",
+    "provider",
+    "model",
 }
 
 
@@ -121,6 +123,15 @@ def validate(p, service, env):
     if p["event_name"] not in ["start", "end"] + CONTRACT["marks"].get(op, []):
         return False
     if (p["event_name"] == "start") != (p["result"] == "started"):
+        return False
+    provider_models = CONTRACT["provider_models"].get(op)
+    if provider_models is not None:
+        provider = p.get("provider")
+        if not isinstance(provider, str) or p.get("model") not in provider_models.get(
+            provider, []
+        ):
+            return False
+    elif "provider" in p or "model" in p:
         return False
     if "route" in p and (op != "http.request" or p["route"] not in CONTRACT["routes"]):
         return False
