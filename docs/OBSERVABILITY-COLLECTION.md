@@ -117,6 +117,7 @@ payload digest). A second end for one span cannot inflate component totals.
 | Component throughput and errors from shared span ends | Service maintainer | Completed calls per hour, errors per observed completed call. Each retry has its own span. | Environment, traffic, service, operation, bounded result | Next poll, target 1 minute |
 | Component duration from shared span ends | Service maintainer | Monotonic milliseconds per completed call. Stored totals and maxima admit an arithmetic mean. | Same component dimensions. Restricted detail also holds route and deployment. | Next poll |
 | LLM provider attempts and reported usage | LLM maintainer | Attempts per distinct started span. Usage coverage is starts with all expected token counts divided by observed starts. | Environment, traffic, chat or embedding, provider, logical model, result | Next poll after each observation |
+| Speech stream attempts and submitted audio | Meeting maintainer | Distinct opened or attempted streams. Sum reported PCM milliseconds once per span end. | Environment, traffic, provider, model, result | Start on stream open attempt, usage on stream end, then next poll |
 | Finalization discard reasons from meeting.finalize end | Meeting maintainer | Observed handler counters per finalized session. Preserve each reason's original frame/message/finalization unit. | Environment, traffic, fixed reason | Next poll after stop |
 | Answer, search and login lifecycle from workflow spans | Workflow maintainer | Distinct observed admissions/ends per workflow, downstream attempts per span | Environment, traffic, operation, bounded result/mark | Next poll |
 | Discovery and refresh from runner spans | Catalog maintainer | Run outcomes per ended run, attempted and failed item counts per run | Environment, traffic, runner, bounded measure | Next poll after run |
@@ -139,6 +140,14 @@ the denominator and match ends by trace and span IDs, even when the end arrives
 in a later poll. A recorded zero contributes to coverage. A missing count leaves
 that unit unknown. The existing hourly component summary counts ends and does
 not supply a usage-coverage denominator. [LLM adapter behavior](../services/llm/docs/ARCHITECTURE.md#provider-usage-observations)
+
+Enable speech observations with a reader that accepts `meeting.capture` and
+`provider.speech` from the `meeting` source. To join the bot recording marks, enable
+`RECORDING_TRACE_ENABLED` on the recording bot and shared telemetry on meeting.
+Without a bot parent, meeting still groups its streams under a local capture.
+Group attempts by their recording parent to investigate concurrent speakers and reopens. Use `submitted_audio_ms`
+to quantify what the SDK accepted from the app. Provider-billed seconds and
+invoice amounts are separate measurements. [Speech usage per stream](../services/meeting/docs/ARCHITECTURE.md#speech-usage-per-stream)
 
 ## Offline replay
 

@@ -2,6 +2,14 @@ import WsWebSocket from 'ws';
 import { createHttpClient } from '../clients/httpClient.js';
 import { traceHeaders } from '../telemetry.js';
 
+function recordingHeaders(span) {
+  const traffic = traceHeaders()['x-misty-traffic'] ?? process.env.TELEMETRY_TRAFFIC;
+  return {
+    traceparent: span.traceparent,
+    ...(['synthetic', 'member', 'background'].includes(traffic) && { 'x-misty-traffic': traffic }),
+  };
+}
+
 export class MeetingUnavailable extends Error {
   constructor(message) {
     super(message);
@@ -65,7 +73,7 @@ export function createMeetingClient({
     return Buffer.concat([head, id, ts, opusBuffer]);
   }
 
-  function openStream(sessionId, { guildId, onError, onClose }) {
+  function openStream(sessionId, { guildId, onError, onClose, trace }) {
     // The API key is intentionally NOT put in the URL (query strings leak into
     // access/proxy logs). Instead we rely on the service's first-text-frame
     // auth fallback: connect with no `key` query param, then send exactly one
@@ -73,7 +81,13 @@ export function createMeetingClient({
     // opens, before anything else (see services/meeting's
     // src/api/routers/meetings.py `_authenticate_ws`/`stream_meeting`).
     const url = `${wsUrl}/meetings/${sessionId}/stream?guild_id=${encodeURIComponent(guildId)}`;
-    const ws = new WebSocketImpl(url);
+    // Pass the recording root itself: a command and a later stop may have different parents.
+    const ws = trace?.traceparent
+      ? new WebSocketImpl(url, {
+          headers: recordingHeaders(trace),
+          followRedirects: false,
+        })
+      : new WebSocketImpl(url);
 
     let open = false;
     let dead = false;
@@ -178,7 +192,7 @@ export function createMeetingClient({
   }
 
   async function stop(sessionId, { title, record } = {}, parent) {
-    const span = parent?.child() ?? beginTrace?.();
+    const span = parent?.child() ?? beginTrace?.(sessionId);
     span?.mark('stop.request');
     let resp;
     try {
@@ -187,7 +201,7 @@ export function createMeetingClient({
         headers: {
           'X-API-Key': apiKey,
           'Content-Type': 'application/json',
-          ...(span && { ...traceHeaders(), traceparent: span.traceparent }),
+          ...(span && recordingHeaders(span)),
         },
         ...(span && { redirect: 'error' }),
         body: JSON.stringify({ ...(title ? { title } : {}), ...(record ? { record } : {}) }),

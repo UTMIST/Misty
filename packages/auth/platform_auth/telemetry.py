@@ -277,6 +277,23 @@ def span(
         call._emit("end", call.result)
 
 
+def internal_trace_context(headers, caller):
+    """Resolve one authenticated parent and the effective inbound traffic class.
+
+    An empty parent starts a fresh span even if another trace is active locally.
+    """
+    traffic = os.getenv("TELEMETRY_TRAFFIC", "member")
+    parents = headers.getlist("traceparent")
+    if not caller or len(parents) != 1 or not parse_parent(parents[0]):
+        return "", traffic
+    labels = headers.getlist("x-misty-traffic")
+    if len(labels) == 1 and labels[0] in TRAFFIC and not getattr(caller, "is_bootstrap", True):
+        names = os.getenv("TELEMETRY_TRUSTED_TRAFFIC_KEYS", "").split(",")
+        if getattr(caller, "name", None) in {n.strip() for n in names if n.strip()}:
+            traffic = labels[0]
+    return parents[0], traffic
+
+
 class RequestSpan:
     """Resolve the incoming parent only after service auth has attested the caller."""
 
@@ -291,24 +308,13 @@ class RequestSpan:
     def get(self):
         with self.lock:
             if self.call is None:
-                parents = self.request.headers.getlist("traceparent")
-                trusted = self.service != "gateway" and getattr(
-                    self.request.state, "auth_key", None
-                )
-                parent = parse_parent(parents[0]) if trusted and len(parents) == 1 else None
-                traffic = None
-                labels = self.request.headers.getlist("x-misty-traffic")
-                if parent and len(labels) == 1 and labels[0] in TRAFFIC:
-                    names = os.getenv("TELEMETRY_TRUSTED_TRAFFIC_KEYS", "").split(",")
-                    if not getattr(trusted, "is_bootstrap", True) and getattr(
-                        trusted, "name", None
-                    ) in {n.strip() for n in names if n.strip()}:
-                        traffic = labels[0]
+                caller = self.service != "gateway" and getattr(self.request.state, "auth_key", None)
+                parent, traffic = internal_trace_context(self.request.headers, caller)
                 route = getattr(self.request.scope.get("route"), "path", "other")
                 self.call = Span(
                     self.service,
                     "http.request",
-                    parent,
+                    parse_parent(parent),
                     route=route,
                     traffic=traffic,
                     started=self.started,

@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createMeetingClient, MeetingUnavailable } from '../src/meeting/meetingClient.js';
+import { createStopTracer } from '../src/meeting/stopTrace.js';
 
 const BASE = 'http://meeting';
 const WS_BASE = 'ws://meeting';
@@ -27,8 +28,9 @@ function fakeFetch(responses) {
 }
 
 class FakeWebSocket {
-  constructor(url) {
+  constructor(url, options) {
     this.url = url;
+    this.options = options;
     this.sent = [];
     this.readyState = FakeWebSocket.CONNECTING;
     this.listeners = {};
@@ -339,4 +341,44 @@ test('endAudio is queued like any other frame if the socket is not open yet', ()
   ws._open();
 
   assert.equal(ws.sent.at(-1), JSON.stringify({ end_of_audio: true }));
+});
+
+test('WebSocket uses the recording parent and the stop fallback recovers its trace ID', async (t) => {
+  const prior = process.env.TELEMETRY_TRAFFIC;
+  process.env.TELEMETRY_TRAFFIC = 'synthetic';
+  t.after(() => {
+    if (prior === undefined) delete process.env.TELEMETRY_TRAFFIC;
+    else process.env.TELEMETRY_TRAFFIC = prior;
+  });
+  const beginTrace = createStopTracer({
+    write(_line, done) {
+      done();
+    },
+  });
+  const id = '12345678-1234-4234-8234-123456789012';
+  const trace = beginTrace(id);
+  const sends = [];
+  const client = createMeetingClient({
+    baseUrl: BASE,
+    wsUrl: WS_BASE,
+    apiKey: KEY,
+    WebSocketImpl: FakeWebSocket,
+    beginTrace,
+    fetchImpl: async (_url, options) => {
+      sends.push(options);
+      return { ok: true, json: async () => ({ audio_drain: 'confirmed' }) };
+    },
+  });
+  client.openStream(id, { guildId: 'guild', trace });
+  const ws = FakeWebSocket.instances.at(-1);
+  assert.deepEqual(ws.options, {
+    headers: { traceparent: trace.traceparent, 'x-misty-traffic': 'synthetic' },
+    followRedirects: false,
+  });
+  assert.ok(!ws.url.includes(trace.traceparent));
+  ws._open();
+  assert.deepEqual(JSON.parse(ws.sent[0]), { key: KEY });
+  await client.stop(id);
+  assert.equal(sends[0].headers.traceparent.split('-')[1], trace.traceparent.split('-')[1]);
+  assert.notEqual(sends[0].headers.traceparent, trace.traceparent);
 });

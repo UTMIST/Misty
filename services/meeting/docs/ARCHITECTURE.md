@@ -80,6 +80,27 @@ Two tuning constants govern how words become segments:
 
 > The 200 ms gap tolerance needs checking against realistic Discord audio pacing when audio handling changes. See [Live verification](#live-verification).
 
+## Speech usage per stream
+
+With telemetry enabled, each attempt to open an AWS Transcribe stream starts a
+`provider.speech` span. Each speaker and each reopened stream has its own attempt
+under the recording’s `meeting.capture` span. An idle speaker who sends no audio
+starts no provider attempt. A disconnect can close the capture span before its
+speech workers finish. Their terminal events retain the original parent.
+Transcript polling reads the words already in memory.
+
+The end event reports `submitted_audio_ms`. The adapter counts PCM bytes only
+after the SDK’s send call returns. It converts the total once per attempt using
+the stream’s sample rate and two bytes per mono sample, rounding down to whole
+milliseconds. A zero means no whole millisecond was successfully submitted on
+that attempt. A start without an end leaves submitted duration unknown.
+Concurrent speakers can submit more audio in total than the meeting’s elapsed time.
+
+The streaming response supplies transcript results and errors. Billed duration
+and charges remain unknown until billing data is reconciled separately. Neither
+audio, speaker identifiers nor transcript text appears in the usage span.
+[AWS streaming response](https://docs.aws.amazon.com/transcribe/latest/APIReference/API_streaming_StartStreamTranscription.html#API_streaming_StartStreamTranscription_ResponseSyntax)
+
 ## The end-of-audio barrier
 
 `POST /stop` cannot simply finalize immediately. The bot may still have frames in flight, and cutting the streams early truncates the tail of the transcript — the last thing anyone said, which is usually the action items.

@@ -590,3 +590,81 @@ def test_scopeless_key_cannot_link_a_stop(client, store, registry, capsys):
         json.loads(line) for line in capsys.readouterr().out.splitlines() if '"duration_ms"' in line
     )
     assert not {"trace_id", "span_id", "parent_span_id", "audio_drain"}.intersection(audit)
+
+
+@pytest.mark.parametrize(
+    "principal,parents,classes,linked,traffic",
+    [
+        ("issued", ["valid"], ["synthetic"], True, "synthetic"),
+        ("issued", ["valid", "valid"], ["synthetic"], False, "member"),
+        ("issued", ["invalid"], ["synthetic"], False, "member"),
+        ("issued", [], ["synthetic"], False, "member"),
+        ("issued", ["valid"], ["synthetic", "background"], True, "member"),
+        ("bootstrap", ["valid"], ["synthetic"], True, "member"),
+    ],
+)
+def test_ws_trace_accepts_only_authenticated_context(
+    client, consumer_key, monkeypatch, principal, parents, classes, linked, traffic
+):
+    from httpx import Headers
+    from platform_auth import telemetry
+
+    rows = []
+    monkeypatch.setenv("TELEMETRY_ENABLED", "true")
+    monkeypatch.setenv("TELEMETRY_ENV", "local")
+    monkeypatch.setenv("TELEMETRY_TRAFFIC", "member")
+    monkeypatch.setenv("TELEMETRY_TRUSTED_TRAFFIC_KEYS", "bot")
+    monkeypatch.setattr(telemetry._emitter, "offer", rows.append)
+    root = "00-" + "3" * 32 + "-" + "4" * 16 + "-01"
+    headers = Headers(
+        [("traceparent", root if p == "valid" else "private-invalid") for p in parents]
+        + [("x-misty-traffic", label) for label in classes]
+    )
+    with telemetry.span("http.client", service="meeting", traffic="background"):
+        with client.websocket_connect("/meetings/ws-context/stream", headers=headers) as ws:
+            ws.send_json(
+                {
+                    "key": consumer_key if principal == "issued" else "test-bootstrap-key",
+                    "traceparent": "private-ignored",
+                }
+            )
+            ws.send_json({"end_of_audio": True})
+    opened = [r for r in rows if r["operation"] == "meeting.capture" and r["event_name"] == "start"]
+    assert len(opened) == 1
+    assert (opened[0]["trace_id"] == "3" * 32) is linked
+    assert opened[0].get("parent_span_id") == ("4" * 16 if linked else None)
+    assert opened[0]["traffic"] == traffic
+    assert "private" not in str(rows) and consumer_key not in str(rows)
+
+
+def test_ws_refused_key_and_duplicate_session_make_no_capture_span(
+    client, store, consumer_key, monkeypatch
+):
+    from platform_auth import telemetry
+    from starlette.websockets import WebSocketDisconnect
+
+    rows = []
+    monkeypatch.setenv("TELEMETRY_ENABLED", "true")
+    monkeypatch.setenv("TELEMETRY_ENV", "local")
+    monkeypatch.setattr(telemetry._emitter, "offer", rows.append)
+    token, prefix, digest = generate_key()
+    store.add(prefix=prefix, key_hash=digest, name="bot", scopes=["other"])
+    headers = {"traceparent": "00-" + "5" * 32 + "-" + "6" * 16 + "-01"}
+    for key in ("wrong", token, ["wrong-type"]):
+        with client.websocket_connect("/meetings/ws-once/stream", headers=headers) as ws:
+            ws.send_json({"key": key})
+            with pytest.raises(WebSocketDisconnect) as closed:
+                ws.receive_text()
+            assert closed.value.code == 1008
+    assert not rows
+    with client.websocket_connect(f"/meetings/ws-once/stream?key={consumer_key}", headers=headers):
+        with client.websocket_connect(
+            f"/meetings/ws-once/stream?key={consumer_key}", headers=headers
+        ) as duplicate:
+            with pytest.raises(WebSocketDisconnect) as closed:
+                duplicate.receive_text()
+            assert closed.value.code == 1008
+    assert (
+        len([r for r in rows if r["operation"] == "meeting.capture" and r["event_name"] == "start"])
+        == 1
+    )

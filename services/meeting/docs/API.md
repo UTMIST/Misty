@@ -45,6 +45,13 @@ If `key` is omitted from the query string, the server accepts the socket and req
 
 Close code **1008** is also used for: an invalid `session_id` (before any session is created), and a second connect for an already-active `session_id` (the existing session is left untouched).
 
+With telemetry enabled, the internal bot can send `traceparent` and
+`x-misty-traffic` in the WebSocket upgrade headers. The service applies them
+after successful meeting authentication. A missing, invalid or duplicate parent
+starts a fresh capture trace. Only an issued key named in
+`TELEMETRY_TRUSTED_TRAFFIC_KEYS` can override the configured traffic class using
+a valid parent and one allowed traffic label. [Speech usage](ARCHITECTURE.md#speech-usage-per-stream)
+
 ### Messages the server accepts
 
 **1. Control — WebSocket text frames, UTF-8 JSON.**

@@ -1,8 +1,8 @@
 """AWS Transcribe streaming wrapper over the async ``amazon-transcribe`` client.
 
 One ``_StreamingTranscription`` per speaker, held open for the whole meeting:
-audio is pushed in as it arrives and never replayed, so each second of speech is
-billed exactly once and reading the rolling transcript is free.
+audio is pushed in as it arrives and never replayed. Reading the rolling transcript
+makes no additional provider call. AWS does not report billed units on this stream.
 
 The real client (``amazon_transcribe.client.TranscribeStreamingClient``) is only
 imported lazily, and only when a client isn't injected — this keeps tests free
@@ -12,6 +12,8 @@ of any AWS SDK/network/credential dependency.
 import asyncio
 import contextlib
 import logging
+
+from platform_auth import span
 
 LANGUAGE_CODE = "en-US"
 MEDIA_ENCODING = "pcm"
@@ -51,9 +53,9 @@ def _words_from_result(result, offset_ms: int = 0) -> list[dict]:
 class _StreamingTranscription:
     """One speaker's PERSISTENT Transcribe session.
 
-    Audio is pushed in with ``send()`` as it arrives and is never replayed, so
-    each second of speech is billed exactly once and reading the rolling
-    transcript costs nothing. (This replaced a one-shot transcriber that re-ran
+    Audio is pushed in with ``send()`` as it arrives and is never replayed.
+    Reading the rolling transcript uses the finalized words already in memory.
+    (This replaced a one-shot transcriber that re-ran
     over a speaker's whole accumulated buffer on every poll, making AWS cost
     grow with the SQUARE of meeting length and each poll progressively slower.)
 
@@ -89,8 +91,8 @@ class _StreamingTranscription:
         # will feed. aclose() must NOT set it -- that path still needs the pump
         # to run in order to flush and collect final results.
         self._aborted = False
-        # Bytes handed to AWS across ALL sessions so far (``_sent_bytes`` counts
-        # what send() accepted; ``_delivered_bytes`` what actually reached AWS).
+        # Cumulative bytes queued by send() and bytes accepted by the SDK
+        # across this speaker's sessions. Neither counter is an AWS billing receipt.
         self._sent_bytes = 0
         self._delivered_bytes = 0
 
@@ -215,7 +217,7 @@ class _StreamingTranscription:
                 if not (self._aborted and self._task.cancelled()):
                     raise
             except Exception as exc:  # noqa: BLE001 -- finalize must not raise
-                _logger.warning("transcription stream ended with an error: %s", exc)
+                _logger.warning("transcription stream ended with an error: %s", type(exc).__name__)
         return list(self._words)
 
     def abort(self) -> None:
@@ -263,7 +265,9 @@ class _StreamingTranscription:
                 # times was dropped for the REST of the meeting -- their opening
                 # remarks transcribed and nothing after.
                 if self._delivered_bytes > delivered_before:
-                    _logger.debug("Transcribe session ended after delivering audio: %s", exc)
+                    _logger.debug(
+                        "Transcribe session ended after submitting audio: %s", type(exc).__name__
+                    )
                     failures = 0
                     continue
 
@@ -275,12 +279,12 @@ class _StreamingTranscription:
                         "transcription failed %s times in a row (%s); giving up on this "
                         "speaker -- words already finalized are kept",
                         failures,
-                        exc,
+                        type(exc).__name__,
                     )
                     # Keep draining so send() never backs up.
                     await self._drain_remaining()
                     return
-                _logger.warning("transcription session failed, retrying: %s", exc)
+                _logger.warning("transcription session failed, retrying: %s", type(exc).__name__)
                 continue
 
             # Guard against a hot reopen loop: if AWS keeps ending sessions
@@ -315,10 +319,39 @@ class _StreamingTranscription:
         caller reopens when the speaker next talks.
         """
         client = self._resolve_client()
-        # Offset = audio already DELIVERED to earlier AWS sessions. Not
+        # Offset = audio submitted through earlier SDK sessions. Not
         # ``_sent_bytes``, which also counts audio still sitting in the queue
         # and about to go through THIS session at its own relative time zero.
         sent_bytes_at_stream_start = self._delivered_bytes
+        with span(
+            "provider.speech",
+            service="meeting",
+            provider="aws-transcribe",
+            model="standard-streaming",
+        ) as attempt:
+            try:
+                return await self._stream_audio(
+                    client, pending, sent_bytes_at_stream_start, attempt
+                )
+            except asyncio.TimeoutError:
+                attempt.outcome("timed_out")
+                raise
+            except Exception as exc:
+                # The Transcribe SDK exposes LimitExceededException.error as 429.
+                if getattr(exc, "error", None) == 429 or getattr(exc, "status_code", None) == 429:
+                    attempt.outcome("rate_limited")
+                raise
+            finally:
+                # Count successful SDK submissions, including those on a stream
+                # that later fails. Convert once per attempt, using mono s16.
+                if self._sample_rate > 0:
+                    submitted = self._delivered_bytes - sent_bytes_at_stream_start
+                    attempt.measure(
+                        "submitted_audio_ms",
+                        submitted * 1000 // (2 * self._sample_rate),
+                    )
+
+    async def _stream_audio(self, client, pending, sent_bytes_at_stream_start, attempt):
         stream = await asyncio.wait_for(
             client.start_stream_transcription(
                 language_code=LANGUAGE_CODE,
@@ -342,6 +375,7 @@ class _StreamingTranscription:
 
         consume_task = asyncio.ensure_future(consume())
         ended = False
+        get_next = None
         try:
             for chunk in pending:
                 await stream.input_stream.send_audio_event(audio_chunk=chunk)
@@ -359,18 +393,15 @@ class _StreamingTranscription:
                 # pulled off the queue here is carried into the NEXT session
                 # instead.
                 if consume_task.done():
+                    closing = False
                     if get_next.done() and not get_next.cancelled():
                         chunk = get_next.result()
-                        if chunk is None:
-                            await consume_task
-                            return True  # sentinel: nothing more is coming
-                        pending.append(chunk)
-                    else:
-                        get_next.cancel()
-                        with contextlib.suppress(asyncio.CancelledError):
-                            await get_next
+                        closing = chunk is None
+                        if not closing:
+                            pending.append(chunk)
                     await consume_task
-                    return False
+                    attempt.outcome("disconnected")
+                    return closing
 
                 chunk = get_next.result()
                 if chunk is None:  # sentinel from aclose()
@@ -384,6 +415,7 @@ class _StreamingTranscription:
                     try:
                         await asyncio.wait_for(consume_task, FINAL_FLUSH_TIMEOUT_S)
                     except asyncio.TimeoutError:
+                        attempt.outcome("timed_out")
                         _logger.warning(
                             "timed out waiting %ss for final Transcribe results",
                             FINAL_FLUSH_TIMEOUT_S,
@@ -393,6 +425,12 @@ class _StreamingTranscription:
                 self._delivered_bytes += len(chunk)
                 continue
         finally:
+            # asyncio.wait leaves its children running if the pump is aborted.
+            # Release its queue reader before tearing down the SDK streams.
+            if get_next is not None and not get_next.done():
+                get_next.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await get_next
             if not consume_task.done():
                 consume_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):

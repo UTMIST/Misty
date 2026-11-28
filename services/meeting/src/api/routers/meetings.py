@@ -24,6 +24,10 @@ Connect
 - ``session_id`` must match ``^[A-Za-z0-9_-]{1,64}$`` -- otherwise the
   connection is refused with close code 1008 before any session is created.
 
+The optional upgrade headers ``traceparent`` and ``x-misty-traffic`` use the
+same authenticated internal trace policy as HTTP. Each accepted recording has
+one capture span across its audio ingest workers and provider stream reopens.
+
 Once authenticated, two kinds of application messages are accepted:
 
 1. Control messages (WebSocket **text** frames, UTF-8 JSON):
@@ -100,8 +104,15 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
+from platform_auth import (
+    ADMIN_SCOPE,
+    AuthedKey,
+    internal_trace_context,
+    parse_prefix,
+    span,
+    verify_key,
+)
 from platform_auth.telemetry import active_span
-from platform_auth import ADMIN_SCOPE, parse_prefix, verify_key
 
 from src.api.auth import require_scope
 from src.api.deps import get_key_store
@@ -186,28 +197,29 @@ def _schedule_disconnect_teardown(registry, session, session_id: str) -> None:
     task.add_done_callback(_pending_teardowns.discard)
 
 
-def _authenticate_ws(key: str | None, store: InMemoryKeyStore, scope: str) -> bool:
+def _authenticate_ws(key: str | None, store: InMemoryKeyStore, scope: str) -> AuthedKey | None:
     """Validate a raw API key string for WS auth (mirrors platform_auth's
     require_api_key logic, but standalone since the WS handshake can't reuse
     the HTTP Depends() chain the same way)."""
-    if not key:
-        return False
+    if not isinstance(key, str) or not key:
+        return None
 
     prefix = parse_prefix(key, _ENVELOPE)
     if prefix is not None:
         key_hash = store.get_api_key_hash(prefix)
         if key_hash is None or not verify_key(key, key_hash):
-            return False
+            return None
         row = store.get_api_key_by_prefix(prefix)
         if row is None or not row.active or row.revoked_at is not None:
-            return False
-        return scope in row.scopes or ADMIN_SCOPE in row.scopes
+            return None
+        caller = AuthedKey(name=row.name, scopes=frozenset(row.scopes))
+        return caller if caller.has_scope(scope) else None
 
     # Unwrap: compare_digest below needs a real str (SecretStr has no .encode).
     env_key = get_settings().api_key.get_secret_value()
     if env_key and secrets.compare_digest(key.encode(), env_key.encode()):
-        return True  # env-bootstrap key carries admin scope
-    return False
+        return AuthedKey(name="env-bootstrap", scopes=frozenset({ADMIN_SCOPE}), is_bootstrap=True)
+    return None
 
 
 def _parse_frame(data: bytes) -> tuple[str, int, bytes] | None:
@@ -332,7 +344,8 @@ async def stream_meeting(
     if key is not None:
         # Auth-at-handshake path: reject before accept() so a bad key never
         # gets a full WS connection.
-        if not _authenticate_ws(key, store, MEETINGS_SCOPE):
+        caller = _authenticate_ws(key, store, MEETINGS_SCOPE)
+        if not caller:
             await websocket.close(code=1008)
             return
         await websocket.accept()
@@ -353,7 +366,8 @@ async def stream_meeting(
             # close cleanly rather than let an unhandled exception escape.
             await websocket.close(code=1008)
             return
-        if not _authenticate_ws(resolved_key, store, MEETINGS_SCOPE):
+        caller = _authenticate_ws(resolved_key, store, MEETINGS_SCOPE)
+        if not caller:
             await websocket.close(code=1008)
             return
 
@@ -365,6 +379,14 @@ async def stream_meeting(
         # existing session untouched.
         await websocket.close(code=1008)
         return
+    parent, traffic = internal_trace_context(websocket.headers, caller)
+    with span("meeting.capture", service="meeting", parent=parent, traffic=traffic) as capture:
+        if not await _receive_audio(websocket, registry, session_id, session):
+            capture.outcome("disconnected")
+
+
+async def _receive_audio(websocket, registry, session_id, session) -> bool:
+    ended = False
     display_names: dict[str, str] = {}
 
     close_code: int | None = None
@@ -391,6 +413,7 @@ async def stream_meeting(
                     # every audio frame before it has already been fed -- which
                     # is exactly the barrier POST /stop needs before finalizing.
                     session.mark_audio_complete()
+                    ended = True
                 elif isinstance(control, dict) and "speaker_id" in control:
                     speaker_id = control["speaker_id"]
                     display_names[speaker_id] = control.get("display_name", speaker_id)
@@ -441,3 +464,4 @@ async def stream_meeting(
             except Exception as e:  # noqa: BLE001 - log, don't crash teardown
                 _logger.warning("mark_audio_complete failed for %s: %s", session_id, e)
             _schedule_disconnect_teardown(registry, session, session_id)
+    return ended

@@ -685,3 +685,32 @@ test('save:false recordings continue to follow channel moves', async () => {
   assert.equal(fakes.stopCalls.length, 0);
   await surface.stop('1');
 });
+
+test('the audio socket receives the same recording span that marks capture start', async () => {
+  const fakes = makeFakes();
+  const marks = [];
+  const trace = {
+    traceparent: '00-' + '3'.repeat(32) + '-' + '4'.repeat(16) + '-01',
+    mark(value) {
+      marks.push(value);
+    },
+  };
+  const ids = [];
+  const surface = createMeetingSurface({
+    ...fakes,
+    genId: () => 'fixture-session',
+    beginTrace(id) {
+      ids.push(id);
+      return trace;
+    },
+  });
+  const status = await surface.start({
+    guildId: 'fixture-guild',
+    voiceChannel: { id: 'voice' },
+    textChannel: { id: 'text' },
+  });
+  assert.equal(status.status, 'recording');
+  assert.deepEqual(ids, ['fixture-session']);
+  assert.equal(fakes.openStreamCalls[0].opts.trace, trace);
+  assert.deepEqual(marks, ['record.saved_requested', 'capture.started']);
+});

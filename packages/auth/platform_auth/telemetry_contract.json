@@ -20,7 +20,9 @@
       "meeting.handoff",
       "meeting.minutes",
       "meeting.pdf",
-      "meeting.handoff_recovery"
+      "meeting.handoff_recovery",
+      "meeting.capture",
+      "provider.speech"
     ],
     "documentation-system": [
       "catalog.accept",
@@ -141,6 +143,9 @@
     ],
     "provider.embed": [
       "input_tokens"
+    ],
+    "provider.speech": [
+      "submitted_audio_ms"
     ]
   },
   "routes": [
@@ -270,6 +275,11 @@
       "openai": [
         "openai-embed-3-small",
         "openai-embed-3-large"
+      ]
+    },
+    "provider.speech": {
+      "aws-transcribe": [
+        "standard-streaming"
       ]
     }
   }

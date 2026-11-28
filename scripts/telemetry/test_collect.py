@@ -134,10 +134,45 @@ class CollectorTest(unittest.TestCase):
             {"measures": {"input_tokens": 2**53}},
             {"measures": {"output_tokens": 10}},
         ]
-        self.write(outer(good), *(outer({**good, **change}) for change in invalid))
+        self.write(
+            outer(good),
+            *(
+                outer(
+                    {**good, **change, "event_id": f"{i:032x}", "span_id": f"{i:016x}"}
+                )
+                for i, change in enumerate(invalid, start=1)
+            ),
+        )
         counts = self.read()
         self.assertEqual((counts["added"], counts["rejected"]), (1, len(invalid)))
         self.assertNotIn("private-canary", " ".join(self.db.iterdump()))
+
+    def test_speech_usage_rejects_unobserved_billing_and_private_fields(self):
+        good = event(
+            operation="provider.speech",
+            provider="aws-transcribe",
+            model="standard-streaming",
+            measures={"submitted_audio_ms": 0},
+        )
+        invalid = [
+            {"measures": {"billed_audio_ms": 0}},
+            {"measures": {"submitted_audio_ms": 0.5}},
+            {"speaker_id": "private-speaker"},
+            {"transcript": "private-text"},
+            {"provider": "openai"},
+        ]
+        self.write(
+            outer(good),
+            *(
+                outer(
+                    {**good, **change, "event_id": f"{i:032x}", "span_id": f"{i:016x}"}
+                )
+                for i, change in enumerate(invalid, start=1)
+            ),
+        )
+        counts = self.read()
+        self.assertEqual((counts["added"], counts["rejected"]), (1, len(invalid)))
+        self.assertNotIn("private-", " ".join(self.db.iterdump()))
 
     def test_failed_window_rolls_back_receipts_and_last_good_summary(self):
         self.write(outer(event()))
