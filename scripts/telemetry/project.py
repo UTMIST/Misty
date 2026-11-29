@@ -105,6 +105,8 @@ def prune_snapshot(output, env, now=None):
         # An older snapshot can contain data for a workflow no longer installed.
         # Expire its rows even when its projection and the raw store are absent.
         for table, stamp in (
+            ("recording_windows", "end"),
+            ("recording_classes", "last_seen"),
             ("attempts", "cohort"),
             ("spans", "start"),
             ("health_runs", "started"),
@@ -115,6 +117,15 @@ def prune_snapshot(output, env, now=None):
         ):
             if table in tables:
                 db.execute(f"delete from {table} where {stamp} < ?", (cutoff,))
+        if "recording_classes" in tables:
+            db.execute(
+                "update recording_classes set first_seen=? where first_seen<?",
+                (cutoff, cutoff),
+            )
+        if "recording_windows" in tables:
+            db.execute(
+                "update recording_windows set start=? where start<?", (cutoff, cutoff)
+            )
         db.commit()
 
 

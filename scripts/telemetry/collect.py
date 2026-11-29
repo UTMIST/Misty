@@ -12,6 +12,7 @@ import sys
 from urllib.error import URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from source_store import record_window
 from store import (
     ENVIRONMENTS,
     LEGACY,
@@ -154,8 +155,11 @@ def unpack(row):
 def pull(db, args, now):
     prune(db, now)
     observed = iso(now)
+    source_id = args.service_id if args.command == "railway" else ""
+    legacy_traffic = args.traffic if args.service == "discord-bot" else None
     counts = Counter()
     drops = 0
+    reported_loss = False
     try:
         end = utc(args.until) if args.until else now - timedelta(seconds=5)
         if end > now or end < now - RETENTION:
@@ -168,30 +172,47 @@ def pull(db, args, now):
         if floor > end:
             raise ValueError("available-since exceeds window")
         if args.command == "railway":
+            if not re.fullmatch(UUID, source_id) or not re.fullmatch(
+                UUID, args.environment_id
+            ):
+                raise ValueError("invalid Railway source")
             # Remember where coverage was supposed to begin even if the first
             # provider call fails. A later retry must not slide past an unread page.
             with db:
                 bind(db, "railway_environment", args.environment_id)
-                bind(db, "railway_service/" + args.service, args.service_id)
-                key = "railway_start/" + args.service
+                bound = db.execute(
+                    "select service,legacy_traffic from sources where source_id=?",
+                    (source_id,),
+                ).fetchone()
+                if bound and (
+                    bound[0] != args.service or bound[1] not in (None, legacy_traffic)
+                ):
+                    raise ValueError("source binding mismatch")
                 db.execute(
-                    "insert or ignore into meta values(?,?)",
-                    (key, iso(end - timedelta(seconds=args.window_seconds))),
-                )
-                first = utc(
-                    db.execute("select value from meta where key=?", (key,)).fetchone()[
-                        0
-                    ]
+                    """insert into sources(service,source_id,first_start,legacy_traffic) values(?,?,?,?)
+                       on conflict(service,source_id) do update set first_start=coalesce(sources.first_start,excluded.first_start),
+                         legacy_traffic=coalesce(sources.legacy_traffic,excluded.legacy_traffic)
+                       where sources.first_start is null or (sources.legacy_traffic is null and excluded.legacy_traffic is not null)""",
+                    (
+                        args.service,
+                        source_id,
+                        iso(end - timedelta(seconds=args.window_seconds)),
+                        legacy_traffic,
+                    ),
                 )
         db.execute("begin immediate")
-        db.execute("insert or ignore into sources(service) values(?)", (args.service,))
-        last = db.execute(
-            "select checkpoint from sources where service=?", (args.service,)
-        ).fetchone()[0]
+        db.execute(
+            "insert into sources(service,source_id) values(?,?) on conflict(service,source_id) do nothing",
+            (args.service, source_id),
+        )
+        last, first = db.execute(
+            "select checkpoint,first_start from sources where service=? and source_id=?",
+            (args.service, source_id),
+        ).fetchone()
         prior = utc(last) if last else None
         gap = prior is not None and prior < floor
         if args.command == "railway":
-            covered_from = prior or first
+            covered_from = prior or utc(first)
             gap = covered_from < floor
             end = min(
                 end, max(covered_from, floor) + timedelta(seconds=args.window_seconds)
@@ -239,11 +260,33 @@ def pull(db, args, now):
                 continue
             status, lost = insert(db, p, args.service, args.traffic, iso(received))
             counts[status] += 1
+            if (
+                source_id
+                and status != "rejected"
+                and p["schema"] == LEGACY
+                and p.get("traffic") in TRAFFIC
+            ):
+                db.execute(
+                    """insert into recording_source_classes values(?,?,?,?)
+                       on conflict(source_id,traffic) do update set first_seen=min(first_seen,excluded.first_seen),
+                         last_seen=max(last_seen,excluded.last_seen)""",
+                    (source_id, p["traffic"], iso(received), iso(received)),
+                )
+            reported_loss |= p["dropped_before"] > 0
             drops += lost
+        if args.command == "railway":
+            record_window(
+                db,
+                args.service,
+                source_id,
+                iso(start),
+                iso(end),
+                reported_loss or counts["rejected"] > 0,
+            )
         checkpoint = iso(max(prior, end) if prior else end)
         db.execute(
             """update sources set checkpoint=?,observed_at=?,last_success=?,last_error=?,
-                   gaps=gaps+?,rejected=rejected+?,drops=drops+? where service=?""",
+                   gaps=gaps+?,rejected=rejected+?,drops=drops+? where service=? and source_id=?""",
             (
                 checkpoint,
                 observed,
@@ -253,6 +296,7 @@ def pull(db, args, now):
                 counts["rejected"],
                 drops,
                 args.service,
+                source_id,
             ),
         )
         db.commit()
@@ -261,10 +305,10 @@ def pull(db, args, now):
         error = str(exc) if isinstance(exc, ReadFailure) else "read_failed"
         with db:
             db.execute(
-                """insert into sources(service,observed_at,last_error) values(?,?,?)
-                       on conflict(service) do update set observed_at=excluded.observed_at,
+                """insert into sources(service,source_id,observed_at,last_error) values(?,?,?,?)
+                       on conflict(service,source_id) do update set observed_at=excluded.observed_at,
                        last_error=excluded.last_error where sources.observed_at is null or sources.observed_at<=excluded.observed_at""",
-                (args.service, observed, error),
+                (args.service, source_id, observed, error),
             )
         raise ReadFailure(error) from None
     finally:
@@ -275,11 +319,11 @@ def pull(db, args, now):
 
 def status(db, now):
     db.row_factory = sqlite3.Row
-    for service in SERVICES:
-        row = db.execute("select * from sources where service=?", (service,)).fetchone()
-        if not row:
-            yield {"service": service, "state": "unknown", "age_seconds": None}
-            continue
+    rows = db.execute("select * from sources order by service,source_id").fetchall()
+    seen = {r["service"] for r in rows}
+    for service in sorted(set(SERVICES) - seen):
+        yield {"service": service, "state": "unknown", "age_seconds": None}
+    for row in rows:
         age = (
             max(0, int((now - utc(row["last_success"])).total_seconds()))
             if row["last_success"]

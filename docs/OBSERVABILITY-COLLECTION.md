@@ -55,7 +55,22 @@ python3 scripts/telemetry/collect.py railway \
   --service-id "$PILOT_MEETING_UUID" --traffic synthetic
 ```
 
-Schedule a poll for each participating service at least once a minute. A poll
+Schedule one poll per physical Railway service UUID at least once a minute.
+For the catalog API, discovery cron and refresh cron, use the same
+`--service documentation-system` and a different `--service-id` for each.
+All three use the same environment database. Each UUID has its own first
+window, checkpoint, failures and loss counters. A UUID is bound to one
+logical service. A live Discord bot UUID also binds its legacy recording traffic
+fallback class from `--traffic` for older marks that omit it. File imports have
+a separate status row per logical service and leave every live cursor untouched.
+
+Opening an older database assigns its existing history to the Railway UUID
+previously bound to that logical service. Unbound history stays with file
+imports. Older stores shared one checkpoint across imports and polls, so that
+history cannot identify which input last moved it. New physical feeds begin
+at their own first window.
+
+A poll
 covers up to 60 seconds, ending five seconds behind wall time, with five seconds
 of overlap. Poll more frequently to catch up after downtime. The first poll starts
 one window before its target end. The store pins that starting position before
@@ -100,8 +115,10 @@ the producer's wall time. `received_at` is the Railway receipt timestamp.
 `process_id`. Shared emitters also report process start, offered sequence and
 drops since the preceding successful write. Every field, result, operation,
 numeric measure and route must be recognized. Independent recording marks use
-`misty.recording.v1` from the selected bot source. Their traffic class is the
-operator's `--traffic` value. Keep separate sources for mixed test/member runs.
+`misty.recording.v1` from the selected bot source. The reader honors the recording's
+origin traffic class when the mark includes it. For older marks without a class, the reader uses the
+trusted physical source's `--traffic` value. Historical mixed traffic on a
+classless source cannot be separated.
 [Wire labels](../packages/auth/platform_auth/telemetry_contract.json) ·
 [Record validation and store schema](../scripts/telemetry/store.py)
 
@@ -138,7 +155,13 @@ unknown while preserving any agreed result.
 `events` contains private attempt detail. `summaries` counts shared span ends
 once. It stores hours in UTC and has no trace IDs. `sources.checkpoint` and
 `last_success` are the latest committed coverage times. `observed_at` is the last
-poll attempt. An unseen source is unknown. A failed read retains last success.
+poll attempt. An unseen source is unknown. A failed read retains that feed’s
+last success. `status` and the workflow health page list every participating
+feed, including dependencies outside the default workflow list. File imports
+have an empty `source_id` in CLI output. Successful Railway windows record
+their exact read bounds. Windows containing dropped or rejected observations
+carry a partial-coverage flag. File imports and pre-upgrade checkpoints do
+not certify complete historical windows.
 
 ## Offline replay
 

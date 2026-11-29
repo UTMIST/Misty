@@ -176,7 +176,8 @@ class DashboardTests(unittest.TestCase):
         status, lead = self.request("/local/overview", "lead")
         self.assertEqual(status, 200)
         self.assertNotIn(self.trace, lead)
-        self.assertIn("50.0%", lead)
+        self.assertIn("2 observed", lead)
+        self.assertNotIn("50.0%", lead)  # File replays cannot certify the denominator.
         for user in ("dev", "admin"):
             status, detail = self.request(url, user)
             self.assertEqual(status, 200)
@@ -590,9 +591,9 @@ class DashboardTests(unittest.TestCase):
             )
 
     def test_no_activity_and_unknown_states(self):
-        self.assertIn(
-            "No activity", self.request("/local/overview?traffic=member", "dev")[1]
-        )
+        page = self.request("/local/overview?traffic=member", "dev")[1]
+        self.assertIn("Selected period coverage is incomplete", page)
+        self.assertNotIn("No activity in this period", page)
         with closing(sqlite3.connect(self.raw)) as db:
             db.execute("update sources set last_error='read_failed'")
             db.commit()

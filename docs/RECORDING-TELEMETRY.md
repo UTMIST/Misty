@@ -40,7 +40,7 @@ Open `http://127.0.0.1:8090/local/overview` and use the generated credentials. S
 ## Investigate a recording
 
 1. Start with the requested output, started count and completion rate. The cohort is the UTC time of capture start. A request that failed before capture appears in the outcome counts. A recovered link updates its original cohort. A Discord message receipt counts as confirmed delivery even if the subsequent catalog receipt write needs a retry. Filters preserve the selected traffic class, end time, period and previous period.
-2. Open the interrupted attempt. Check the capture stop reason, service drain result, save, link and PDF independently. A voice loss stays interrupted after successful delivery. A normal stop requires linked stop and confirmed drain evidence plus all requested acknowledgments. An old client can leave the drain unknown.
+2. Open the interrupted attempt. The dashboard combines bot marks with terminal spans from the same traffic class and recording trace, or an explicit link to an observed span in that trace. Catalog acceptance confirms the handoff. A confirmed catalog advance establishes that the requested Doc was saved, including when the bot later receives stale pending data or cannot reach the catalog. This is historical evidence. Later removal and present access must be checked in the catalog. Writer attempts and generic catalog failures can still be retried. Exhausted meeting handoff recovery is an observed failure until the catalog or bot supplies evidence of durability. Conflicting results on a single span supply no confirmation. Discord must still acknowledge the requested PDF and link. Check the capture stop reason, service drain result, save, link and PDF independently. A voice loss stays interrupted after successful delivery. A normal stop requires linked stop and confirmed drain evidence plus all requested acknowledgments. An old client can leave the drain unknown.
 3. Follow the nested operation in the call tree. Compare its results and elapsed times with the previous window. A retry is a separate call. The component view groups calls by start time and uses only terminal evidence dated before the end of each period. Conflicting retained results count once as unknown. Disputed durations have no timing sample, even when the results agree. The median uses the remaining timed calls, and p95 requires at least 20 samples. The component page links the incident owner’s service runbook.
 4. For a lost Google create reply, inspect catalog reconciliation and the connector search before diagnosing another create. For Discord acknowledgment failures use the [delivery recovery procedure](../discord-bot/docs/meeting-delivery.md#recovery). For speech loss or drain timeout use [meeting troubleshooting](../services/meeting/docs/DEPLOYMENT.md#troubleshooting).
 
@@ -48,7 +48,22 @@ The overview refreshes every minute on a rolling window. An explicit end time pi
 
 ## Collect, project and recover
 
-Schedule the #416 reader once per minute for each trusted service, then run the projection and alert evaluation. Use `collect.py railway --help` for the required source, environment and token parameters. Keep synthetic and member traffic separate. In particular, a legacy bot record derives its traffic class from the configured source. Use an isolated synthetic bot/log source for a pilot. Do not label a mixed-traffic source synthetic.
+Schedule the #416 reader once per minute for each trusted service, then run the projection and alert evaluation. Use `collect.py railway --help` for the required source, environment and token parameters. New bot marks carry the origin class from trusted recording context or the bot's
+`TELEMETRY_TRAFFIC` setting (default `member`). Earlier classless marks inherit
+the reader's source-bound `--traffic` setting. An older mixed source cannot
+reconstruct its historical class split.
+
+The bot keeps the recording context through stop, reference reads and delivery
+acknowledgements. A restarted worker recreates the same trace ID from the
+recording UUID and reads the saved origin class from the authenticated catalog
+delivery list. If a legacy or expired record has no retained class, recovery uses
+the in-memory retry class when available, then its trusted local context or
+configured source class. The original class of such a record is unknown.
+Set `TELEMETRY_TRUSTED_TRAFFIC_KEYS` on both meeting and catalog to the issued
+internal callers allowed to carry the class. With shared telemetry disabled,
+recording-only tracing still sends its parent to the private stop and delivery
+endpoints, without shared HTTP spans. With recording tracing disabled the bot
+emits no recording marks and recovery requests no saved class.
 
 ```sh
 python3 scripts/telemetry/project.py --environment local \
@@ -93,3 +108,24 @@ With the producer disabled and enabled, measure the same synthetic audio workloa
 ```sh
 python3 -m unittest discover -s scripts/telemetry -p test_dashboard.py
 ```
+
+### Historical collection coverage
+
+The selected period and its comparison have separate coverage checks. An empty
+recording period shows zero only when the same snapshot contains successful
+Railway reads covering that entire interval for every configured bot feed.
+The selected traffic class must be configured on a feed or explicitly observed
+on a live feed before the end of the period. Expired provider history, an unread window,
+a reported drop or rejected event leaves coverage incomplete. An incomplete
+period shows positive counts as observed, and empty counts and completion
+rates as unknown. Denials before capture have their own count. They do not
+enter the started or completion denominator. File replays supply individual
+observations but cannot establish that an interval was empty. Older databases
+and snapshots have no historical coverage evidence until new polls are recorded.
+
+
+A fresh snapshot can still prove a recording failure while one source is down.
+Recovery requires a full recent window of verified bot coverage through the
+oldest participating feed’s checkpoint in the snapshot. An unresolved window
+keeps the existing incident open. The collection alert checks all participating
+feeds for each required service.

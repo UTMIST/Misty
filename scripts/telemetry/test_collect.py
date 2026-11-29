@@ -1,5 +1,6 @@
 """Offline reader and writer acceptance. No Railway network traffic."""
 
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import io
 import json
@@ -134,15 +135,15 @@ class CollectorTest(unittest.TestCase):
         )
 
     def test_empty_fresh_source_and_expired_gap(self):
-        self.write()
-        self.read()
+        self.args.command = "railway"
+        with patch.object(collect, "railway_rows", return_value=[]):
+            self.read()
         self.assertEqual(
             self.db.execute(
                 "select last_success,last_error,drops from sources"
             ).fetchone(),
             (iso(NOW), None, 0),
         )
-        self.args.command = "railway"
         self.args.until = None
         self.args.available_since = iso(NOW + timedelta(minutes=2))
         with patch.object(collect, "railway_rows", return_value=[]) as query:
@@ -230,6 +231,184 @@ class CollectorTest(unittest.TestCase):
         )
         self.assertEqual(result["added"], 1)
         self.assertEqual(result["checkpoint"], iso(start + timedelta(seconds=30)))
+
+    def test_three_physical_feeds_do_not_share_anchors_errors_or_cursors(self):
+        api, discovery, refresh = (SOURCE[:-1] + n for n in ("1", "2", "3"))
+        self.args.command = "railway"
+        self.args.service = "documentation-system"
+        self.args.overlap_seconds = 0
+        starts = {}
+
+        def poll(source, minute, rows):
+            self.args.service_id = source
+            self.args.until = iso(NOW + timedelta(minutes=minute))
+
+            def receive(args, start, end):
+                starts[source] = (iso(start), iso(end))
+                if isinstance(rows, Exception):
+                    raise rows
+                return rows
+
+            with patch.object(collect, "railway_rows", side_effect=receive):
+                return self.read(NOW + timedelta(minutes=minute))
+
+        def row(code, operation):
+            return outer(
+                event(
+                    service=self.args.service,
+                    operation=operation,
+                    trace_id=code * 32,
+                    event_id=code * 32,
+                    dropped_before=0,
+                )
+            )
+
+        api_row = row("a", "http.request")
+        discovery_row = row("b", "catalog.discovery")
+        refresh_row = row("c", "catalog.refresh")
+        self.assertEqual(poll(api, 0, [api_row])["added"], 1)
+        with self.assertRaises(collect.ReadFailure):
+            poll(discovery, 0, collect.ReadFailure("saturated"))
+        self.assertEqual(poll(refresh, 0, [refresh_row])["added"], 1)
+        anchor = starts[discovery]
+        self.assertEqual(
+            poll(api, 1, [])["checkpoint"], iso(NOW + timedelta(minutes=1))
+        )
+        # A successful file import cannot clear the failed live source or move its window.
+        self.write(discovery_row)
+        self.args.command = "import"
+        self.read(NOW + timedelta(minutes=1))
+        self.db.close()
+        self.db = connect(self.path / "data.sqlite", "local")
+        self.addCleanup(self.db.close)
+        self.assertEqual(
+            self.db.execute(
+                "select checkpoint,last_success,last_error from sources where source_id=?",
+                (discovery,),
+            ).fetchone(),
+            (None, None, "saturated"),
+        )
+        self.args.command = "railway"
+        self.assertEqual(poll(discovery, 2, [discovery_row])["duplicate"], 1)
+        self.assertEqual(starts[discovery], anchor)
+        self.assertEqual(
+            poll(refresh, 2, [])["checkpoint"], iso(NOW + timedelta(minutes=1))
+        )
+        states = {
+            r["source_id"]: r
+            for r in collect.status(self.db, NOW + timedelta(minutes=2))
+            if r["service"] == "documentation-system"
+        }
+        self.assertEqual(set(states), {"", api, discovery, refresh})
+        self.assertEqual(states[discovery]["checkpoint"], iso(NOW))
+        self.assertEqual(
+            self.db.execute("select sum(count) from summaries").fetchone()[0], 3
+        )
+        self.args.service = "meeting"
+        with self.assertRaisesRegex(ValueError, "binding mismatch"):
+            poll(api, 3, [])
+
+    def test_live_recording_source_keeps_its_legacy_traffic_class(self):
+        self.args.command = "railway"
+        self.args.service = "discord-bot"
+        with patch.object(collect, "railway_rows", return_value=[]):
+            self.read()
+            self.args.traffic = "member"
+            with self.assertRaisesRegex(ValueError, "source binding mismatch"):
+                self.read()
+        self.assertEqual(
+            self.db.execute("select legacy_traffic from sources").fetchone(),
+            ("synthetic",),
+        )
+
+    def test_only_valid_live_explicit_classes_qualify_their_physical_source(self):
+        self.args.command = "railway"
+        self.args.service = "discord-bot"
+        self.args.traffic = "member"
+        sample = dict(
+            schema="misty.recording.v1",
+            trace_id="a" * 32,
+            span_id="b" * 16,
+            ts=TS,
+            event_name="capture.started",
+            elapsed_ms=0,
+            dropped_before=0,
+        )
+        with patch.object(
+            collect,
+            "railway_rows",
+            return_value=[
+                outer(sample),
+                outer(dict(sample, traffic="synthetic")),
+                outer(dict(sample, traffic="invalid")),
+            ],
+        ):
+            self.assertEqual(self.read()["added"], 2)
+        self.assertEqual(
+            self.db.execute(
+                "select source_id,traffic from recording_source_classes"
+            ).fetchall(),
+            [(SOURCE, "synthetic")],
+        )
+        collect.prune(self.db, NOW + timedelta(days=30))
+        self.assertFalse(
+            self.db.execute("select * from recording_source_classes").fetchall()
+        )
+
+    def test_migrate_single_source_keeps_bound_cursor_failure_and_first_unread_window(
+        self,
+    ):
+        self.db.close()
+        with closing(sqlite3.connect(self.path / "data.sqlite")) as db, db:
+            db.executescript("""drop table sources; create table sources(service text primary key,
+                checkpoint text,observed_at text,last_success text,last_error text,gaps integer default 0,
+                rejected integer default 0,drops integer default 0);""")
+            db.executemany(
+                "insert into meta values(?,?)",
+                [
+                    ("railway_environment", ENV),
+                    ("railway_service/meeting", SOURCE),
+                    ("railway_start/meeting", TS),
+                    ("railway_service/llm", SOURCE[:-1] + "4"),
+                    ("railway_start/llm", TS),
+                ],
+            )
+            db.execute(
+                "insert into sources values(?,?,?,?,?,?,?,?)",
+                ("meeting", TS, TS, TS, "read_failed", 2, 3, 4),
+            )
+            db.execute(
+                "insert into sources(service,last_success) values('gateway',?)", (TS,)
+            )
+        self.db = connect(self.path / "data.sqlite", "local")
+        self.addCleanup(self.db.close)
+        self.assertEqual(
+            self.db.execute(
+                "select checkpoint,first_start,last_error,gaps,rejected,drops from sources where source_id=?",
+                (SOURCE,),
+            ).fetchone(),
+            (TS, TS, "read_failed", 2, 3, 4),
+        )
+        self.assertEqual(
+            self.db.execute(
+                "select source_id,last_success from sources where service='gateway'"
+            ).fetchone(),
+            ("", TS),
+        )
+        self.assertEqual(
+            self.db.execute(
+                "select checkpoint,first_start from sources where service='llm'"
+            ).fetchone(),
+            (None, TS),
+        )
+        self.assertEqual(
+            self.db.execute("select count(*) from source_windows").fetchone(), (0,)
+        )
+        self.args.command = "railway"
+        self.args.overlap_seconds = 0
+        with patch.object(collect, "railway_rows", return_value=[]) as logs:
+            self.read()
+        self.assertEqual(iso(logs.call_args.args[1]), TS)
 
     def test_retention_and_private_mode(self):
         self.write(outer(event()))

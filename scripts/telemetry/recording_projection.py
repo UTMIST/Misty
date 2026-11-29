@@ -5,15 +5,17 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+import recording_coverage
 from store import utc
 
 READER = Path(__file__).resolve().parents[2] / "discord-bot/scripts/recording-report.js"
 
 
 def materialize(raw, snap, cutoff):
+    recording_coverage.materialize(raw, snap, cutoff)
     snap.executescript("""
         create table attempts(trace_id text, traffic text, cohort text, started integer,
-          mode text, outcome text, stop text, drain text, save text, link text, pdf text, latency_ms integer,last_seen text,primary key(traffic,trace_id));
+          mode text, outcome text, stop text, drain text, save text, link text, pdf text, latency_ms integer,last_seen text,handoff text,primary key(traffic,trace_id));
         create index cohort on attempts(traffic,cohort);
         create table spans(trace_id text,span_id text,parent text,link_trace text,link_span text,
           service text, operation text,traffic text,start text,finish text,result text,elapsed_ms integer,
@@ -83,13 +85,32 @@ def materialize(raw, snap, cutoff):
 
 def project_recordings(raw, snap, traffic, cutoff, bot_boot):
     with tempfile.TemporaryFile() as events, tempfile.TemporaryFile() as reports:
-        # Raw messages already passed the collector allowlist. Replay the bot
-        # schema through the same reducer as the single-trace investigation CLI.
-        for (payload,) in raw.execute(
-            """select payload from events where service='discord-bot'
-                and traffic=? and ts>=? and json_extract(payload,'$.schema')='misty.recording.v1'
-                order by trace_id""",
-            (traffic, cutoff),
+        # Each shared span supplies at most one agreed terminal. A writer call or
+        # an acknowledged handoff alone does not establish a saved Google Doc.
+        for _, payload in raw.execute(
+            """with terminals as (
+                select trace_id,span_id,service,operation,min(result) result,min(ts) ts,
+                       min(link_trace_id) origin,min(link_span_id) origin_span
+                from events where traffic=:traffic and ts>=:cutoff and event_name='end'
+                 and ((service='meeting' and operation in ('meeting.handoff','meeting.handoff_recovery'))
+                   or (service='documentation-system' and operation in ('catalog.accept','catalog.advance')))
+                group by trace_id,span_id,service,operation having min(result)=max(result)
+                 and count(distinct coalesce(link_trace_id,''))=1 and count(distinct coalesce(link_span_id,''))=1
+            ), evidence as (
+                select coalesce(origin,trace_id) target,ts,
+                  case when operation='catalog.advance' and result='confirmed' then 'saved'
+                       when operation='catalog.accept' and result='success' then 'accepted'
+                       when operation in ('meeting.handoff','meeting.handoff_recovery') and result='confirmed' then 'accepted'
+                       when operation='meeting.handoff_recovery' and result='failed' then 'exhausted' end state
+                from terminals where origin is null or origin=trace_id or exists (
+                  select 1 from events parent where parent.trace_id=terminals.origin
+                    and parent.span_id=terminals.origin_span and parent.traffic=:traffic and parent.ts>=:cutoff)
+            )
+            select trace_id,payload from events where service='discord-bot' and traffic=:traffic
+                and ts>=:cutoff and json_extract(payload,'$.schema')='misty.recording.v1'
+            union all select target,json_object('trace_id',target,'ts',ts,'persistence',state)
+                from evidence where state is not null order by 1""",
+            {"traffic": traffic, "cutoff": cutoff},
         ):
             events.write(payload.encode() + b"\n")
         events.seek(0)
@@ -106,13 +127,14 @@ def project_recordings(raw, snap, traffic, cutoff, bot_boot):
                 """select
                min(case when event_name like 'record.%requested' then ts end) requested,
                min(case when event_name='capture.started' then ts end) started,
+               min(case when event_name='capture.start_denied' then ts end) denied,
                min(case when event_name in ('capture.stop_requested','capture.empty_channel') then ts end) stopped,
                min(case when event_name='pdf.posted' then ts end) pdf,
                min(case when event_name in ('link.acknowledged','link.posted') then ts end) link,max(ts) last_seen
                from events where trace_id=? and service='discord-bot' and traffic=? and ts>=?""",
                 (r["trace_id"], traffic, cutoff),
             ).fetchone()
-            cohort = row["started"] or row["requested"]
+            cohort = row["started"] or row["requested"] or row["denied"]
             if not cohort:  # orphan recovery cannot create a second recording
                 continue
             latency = None
@@ -129,6 +151,7 @@ def project_recordings(raw, snap, traffic, cutoff, bot_boot):
                 outcome == "unconfirmed"
                 and row["started"]
                 and r["stop"] == "unknown"
+                and not r.get("last_persistence")
                 and set(r["events"])
                 <= {
                     "record.saved_requested",
@@ -140,7 +163,7 @@ def project_recordings(raw, snap, traffic, cutoff, bot_boot):
             ):
                 outcome = "open"
             snap.execute(
-                "insert into attempts values(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "insert into attempts values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     r["trace_id"],
                     traffic,
@@ -154,6 +177,9 @@ def project_recordings(raw, snap, traffic, cutoff, bot_boot):
                     r["link"],
                     r["pdf"],
                     latency,
-                    row["last_seen"],
+                    max(
+                        row["last_seen"], r.get("last_persistence") or row["last_seen"]
+                    ),
+                    r["handoff"],
                 ),
             )

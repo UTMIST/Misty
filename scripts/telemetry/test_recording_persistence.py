@@ -1,0 +1,288 @@
+"""Replay bot recording marks and independent owner receipts through the collector and UI."""
+
+from argparse import Namespace
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+from alerts import evaluate
+from collect import pull
+from dashboard import report_page
+from pilot import fixture
+from project import build, readonly
+from store import connect, iso
+
+
+class RecordingPersistenceTest(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.raw = Path(temp.name) / "events"
+        self.snapshot = Path(temp.name) / "snapshot"
+        self.now = datetime(2026, 11, 20, 12, tzinfo=timezone.utc)
+        self.trace = f"{3:032x}"
+        self.bot = []
+        for service, envelope in fixture(self.now):
+            item = json.loads(envelope["message"])
+            if item["trace_id"] == self.trace and service == "discord-bot":
+                if item["event_name"] not in ("save.confirmed", "link.posted"):
+                    self.bot.append(item)
+        self.write("discord-bot", self.bot)
+        # A clean physical bot poll certifies the complete alert window. An
+        # offline import alone is enough to prove an error but cannot clear it.
+        args = Namespace(
+            command="railway",
+            service="discord-bot",
+            environment="local",
+            environment_id=str(uuid4()),
+            service_id=str(uuid4()),
+            traffic="synthetic",
+            until=iso(self.now),
+            available_since=None,
+            window_seconds=3600,
+            overlap_seconds=0,
+        )
+        with (
+            closing(connect(self.raw, "local")) as db,
+            patch("collect.railway_rows", return_value=[]),
+        ):
+            pull(db, args, self.now)
+
+    def write(self, service, events):
+        path = self.raw.with_suffix(".jsonl")
+        path.write_text(
+            "".join(
+                json.dumps({"timestamp": e["ts"], "message": json.dumps(e)}) + "\n"
+                for e in list(reversed(events)) + events
+            )
+        )
+        args = Namespace(
+            command="import",
+            service=service,
+            environment="local",
+            traffic="synthetic",
+            until=iso(self.now),
+            available_since=None,
+            input=path,
+        )
+        with closing(connect(self.raw, "local")) as db:
+            counts = pull(db, args, self.now)
+            self.assertEqual(counts.get("rejected", 0), 0)
+            self.assertGreaterEqual(counts["duplicate"], len(events))
+
+    def end(self, service, operation, result, **fields):
+        return dict(
+            dict(
+                schema="misty.telemetry.v1",
+                service=service,
+                operation=operation,
+                result=result,
+                event_name="end",
+                event_id=uuid4().hex,
+                span_id=uuid4().hex[:16],
+                trace_id=self.trace,
+                traffic="synthetic",
+                process_id="1" * 16,
+                environment="local",
+                deployment="unknown",
+                elapsed_ms=12,
+                dropped_before=0,
+                ts=iso(self.now - timedelta(seconds=2)),
+            ),
+            **fields,
+        )
+
+    def state(self):
+        build(self.raw, self.snapshot, "local", self.now)
+        with (
+            closing(readonly(self.raw, "local")) as raw,
+            closing(readonly(self.snapshot, "local")) as snap,
+        ):
+            [row] = snap.execute(
+                "select outcome,save,handoff,link,pdf,cohort from attempts"
+            ).fetchall()
+            signal = evaluate(raw, snap, "synthetic", self.now, 60, 1, 1, 300)[
+                "recording"
+            ][0]
+            context = {"traffic": "synthetic", "hours": "1"}
+            detail = report_page(
+                snap,
+                raw,
+                "local",
+                "attempt/" + self.trace,
+                context,
+                "developer",
+                self.now,
+                300,
+            )
+            # Raw milestones remain visible. Each actual link targets an operator view.
+            self.assertNotIn("operation=recording", detail)
+            self.assertIn("capture.started", detail)
+            return tuple(row), signal
+
+    def test_exhausted_handoff_alerts_until_durability_is_observed(self):
+        meeting, catalog = "meeting", "documentation-system"
+        initial, signal = self.state()
+        self.assertEqual(
+            (initial[0], initial[1], signal), ("unconfirmed", "save.pending", "unknown")
+        )
+        self.write(meeting, [self.end(meeting, "meeting.handoff_recovery", "failed")])
+        exhausted, signal = self.state()
+        self.assertEqual(
+            exhausted[:5],
+            ("observed_error", "unknown", "exhausted", "link.pending", "pdf.posted"),
+        )
+        self.assertEqual(signal, "breach")
+        self.write(catalog, [self.end(catalog, "catalog.accept", "success")])
+        accepted, signal = self.state()
+        self.assertEqual(
+            (accepted[0], accepted[1], accepted[2], signal),
+            ("unconfirmed", "save.pending", "accepted", "unknown"),
+        )
+        self.write(catalog, [self.end(catalog, "catalog.advance", "confirmed")])
+        self.write(
+            "discord-bot",
+            [
+                dict(
+                    self.bot[-1],
+                    event_name=mark,
+                    ts=iso(self.now - timedelta(seconds=1)),
+                )
+                for mark in ("save.pending", "save.unavailable")
+            ],
+        )
+        saved, signal = self.state()
+        self.assertEqual(
+            saved[:5],
+            ("unconfirmed", "save.confirmed", "accepted", "link.pending", "pdf.posted"),
+        )
+        self.assertEqual(signal, "unknown")
+        self.write(
+            "discord-bot",
+            [
+                dict(
+                    self.bot[-1],
+                    event_name="link.acknowledged",
+                    ts=iso(self.now - timedelta(seconds=1)),
+                )
+            ],
+        )
+        delivered, signal = self.state()
+        self.assertEqual(
+            (delivered[0], delivered[3], delivered[5], signal),
+            ("complete", "link.acknowledged", initial[5], "healthy"),
+        )
+
+    def test_unrelated_calls_and_disputed_spans_do_not_prove_a_save(self):
+        catalog = "documentation-system"
+        disputed = self.end(catalog, "catalog.advance", "confirmed")
+        self.write(
+            catalog,
+            [
+                self.end(catalog, "catalog.advance", "confirmed", traffic="member"),
+                self.end(catalog, "catalog.advance", "confirmed", trace_id="c" * 32),
+                self.end(
+                    catalog,
+                    "catalog.advance",
+                    "confirmed",
+                    trace_id="b" * 32,
+                    link_trace_id=self.trace,
+                    link_span_id="f" * 16,
+                ),
+                self.end(catalog, "catalog.writer_create", "success"),
+                self.end(catalog, "catalog.advance", "failed"),
+                disputed,
+                dict(disputed, result="failed", event_id=uuid4().hex),
+            ],
+        )
+        ambiguous, signal = self.state()
+        self.assertEqual(
+            (ambiguous[0], ambiguous[1], signal),
+            ("unconfirmed", "save.pending", "unknown"),
+        )
+        self.write(
+            catalog,
+            [
+                self.end(
+                    catalog,
+                    "catalog.advance",
+                    "confirmed",
+                    trace_id="a" * 32,
+                    link_trace_id=self.trace,
+                    link_span_id=self.bot[0]["span_id"],
+                )
+            ],
+        )
+        recovered, _ = self.state()
+        self.assertEqual(
+            (recovered[0], recovered[1], recovered[3]),
+            ("unconfirmed", "save.confirmed", "link.pending"),
+        )
+
+    def test_tree_only_links_to_spans_in_its_component_view(self):
+        service = "documentation-system"
+        earlier = iso(self.now - timedelta(minutes=8))
+        later = iso(self.now - timedelta(minutes=2))
+        self.write(
+            service,
+            [
+                self.end(service, "catalog.advance", "confirmed", ts=earlier),
+                self.end(service, "catalog.writer_create", "success", ts=later),
+                self.end(
+                    service,
+                    "catalog.writer_search",
+                    "success",
+                    ts=earlier,
+                    traffic="background",
+                    trace_id="e" * 32,
+                    link_trace_id=self.trace,
+                    link_span_id=self.bot[0]["span_id"],
+                ),
+            ],
+        )
+        build(self.raw, self.snapshot, "local", self.now)
+        # The previous snapshot has no entry for this new receipt yet.
+        self.write(
+            service, [self.end(service, "catalog.writer_share", "success", ts=earlier)]
+        )
+        with (
+            closing(readonly(self.raw, "local")) as raw,
+            closing(readonly(self.snapshot, "local")) as snap,
+        ):
+            q = {"traffic": "synthetic", "end": iso(self.now - timedelta(minutes=4))}
+            detail = report_page(
+                snap,
+                raw,
+                "local",
+                "attempt/" + self.trace,
+                q,
+                "developer",
+                self.now,
+                300,
+            )
+            tree = detail.split("<h2>Call tree</h2>")[1]
+            self.assertIn("operation=catalog.advance", tree)
+            for op in (
+                "catalog.writer_create",
+                "catalog.writer_search",
+                "catalog.writer_share",
+            ):
+                self.assertIn(op, tree)
+                self.assertNotIn("operation=" + op, tree)
+            self.assertNotIn("operation=recording", tree)
+            page = report_page(
+                snap,
+                raw,
+                "local",
+                "component",
+                dict(q, service=service, operation="catalog.advance"),
+                "developer",
+                self.now,
+                300,
+            )
+            self.assertIn("1 observed calls", page)

@@ -48,12 +48,19 @@ for await (const line of eventLines(stdin)) {
   } catch {
     continue;
   }
-  if ((!grouped && r?.trace_id !== traceId) || !isRecordingEvent(r)) continue;
+  // The grouped collector stream also includes reconciled server observations.
+  const persistence =
+    grouped &&
+    /^[a-f0-9]{32}$/.test(r?.trace_id ?? '') &&
+    ['saved', 'accepted', 'exhausted'].includes(r?.persistence) &&
+    Number.isFinite(Date.parse(r.ts));
+  if ((!grouped && r?.trace_id !== traceId) || (!persistence && !isRecordingEvent(r))) continue;
   if (grouped && current && current !== r.trace_id) {
     output();
     projection = createRecordingProjection();
   }
   current = r.trace_id;
-  projection.observe(r);
+  if (persistence) projection.observePersistence(r.persistence, r.ts);
+  else projection.observe(r);
 }
 if (!grouped || current) output();

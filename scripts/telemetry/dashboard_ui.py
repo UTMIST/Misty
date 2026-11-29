@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from datetime import datetime
 from html import escape
+from itertools import groupby
 from urllib.parse import urlencode
 
 from project import iso, parsed
@@ -47,10 +48,9 @@ def link(path, params, title):
     )
 
 
-def sources(db, end, max_age):
-    rows = db.execute(
-        "select service,last_success,last_error,gaps,drops,rejected from sources order by service"
-    ).fetchall()
+def sources(db, end, max_age, *, per_feed=False):
+    # Read older stores that still have one row per logical service as well.
+    rows = [dict(row) for row in db.execute("select * from sources order by service")]
 
     def condition(r):
         # window_expired accompanies a successful checkpoint; its unread
@@ -62,4 +62,23 @@ def sources(db, end, max_age):
         age = (end - parsed(r["last_success"])).total_seconds()
         return "Current" if -60 <= age <= max_age else "Stale"
 
-    return [(r, condition(r)) for r in rows]
+    if per_feed:
+        return [
+            (r, condition(r))
+            for r in sorted(rows, key=lambda r: (r["service"], r.get("source_id", "")))
+        ]
+
+    states = ("Read failed", "No successful read", "Stale", "Current")
+    result = []
+    for _, group in groupby(rows, key=lambda r: r["service"]):
+        feeds = list(group)
+        # A file replay has no authority over a live feed's freshness.
+        live = [r for r in feeds if r.get("source_id")] or feeds
+        state = min((condition(r) for r in live), key=states.index)
+        summary = dict(live[0])
+        stamps = [r["last_success"] for r in live]
+        summary["last_success"] = min(stamps) if all(stamps) else None
+        for counter in ("gaps", "drops", "rejected"):
+            summary[counter] = sum(r[counter] for r in feeds)
+        result.append((summary, state))
+    return result

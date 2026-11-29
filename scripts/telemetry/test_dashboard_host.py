@@ -32,12 +32,23 @@ KEY = "test-secret"
 def install_workflow(root, feature):
     files = [
         SCRIPTS / f
-        for f in ("dashboard.py", "dashboard_ui.py", "project.py", "store.py")
+        for f in (
+            "dashboard.py",
+            "dashboard_ui.py",
+            "project.py",
+            "store.py",
+            "source_store.py",
+        )
     ]
     files.append(Path("packages/auth/platform_auth/telemetry_contract.json"))
     if feature == "recording":
         files.extend(
-            SCRIPTS / f for f in ("recording_projection.py", "recording_view.py")
+            SCRIPTS / f
+            for f in (
+                "recording_projection.py",
+                "recording_view.py",
+                "recording_coverage.py",
+            )
         )
         files.extend(
             Path("discord-bot") / f
@@ -46,6 +57,8 @@ def install_workflow(root, feature):
                 "scripts/recording-report.js",
                 "src/meeting/recordingProjection.js",
                 "src/meeting/stopTrace.js",
+                "src/telemetry.js",
+                "src/telemetryContract.json",
             )
         )
     else:

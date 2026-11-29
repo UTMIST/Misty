@@ -1,10 +1,13 @@
 """Render stored recording outcomes, restricted timelines and component views."""
 
+from datetime import timedelta
+import json
 import math
 import re
 
 from dashboard_ui import DETAIL_ROLES, esc, link, table
 from project import iso
+from recording_coverage import covers
 
 RUNBOOK = "https://github.com/UTMIST/Misty/blob/staging/docs/RECORDING-TELEMETRY.md"
 RUNBOOKS = {
@@ -24,6 +27,12 @@ def percentiles(values):
     return n, median, values[math.ceil(n * 0.95) - 1] if n >= 20 else None
 
 
+def observed_count(value, covered):
+    if covered:
+        return value
+    return f"{value} observed" if value else "Unknown"
+
+
 def render_recording(db, raw, view, params, role, base, period, flags, aged):
     traffic = period.traffic
     start, end, previous = period.start, period.end, period.previous
@@ -39,10 +48,21 @@ def render_recording(db, raw, view, params, role, base, period, flags, aged):
 
     if view == "overview":
         counts = []
+        coverage = {}
         for name, left, right in [
             ("Selected", start, end),
             ("Previous", previous, start),
         ]:
+            covered = covers(
+                db,
+                raw,
+                "discord-bot",
+                left,
+                right,
+                traffic=traffic,
+                duration=timedelta(hours=period.hours),
+            )
+            coverage[name] = covered
             for mode, title in [
                 ("record.saved_requested", "Saved Doc, link and PDF"),
                 ("record.pdf_requested", "PDF only"),
@@ -67,10 +87,17 @@ def render_recording(db, raw, view, params, role, base, period, flags, aged):
                     [
                         name,
                         title,
-                        started if rows or healthy else "Unknown",
-                        delivered if rows or healthy else "Unknown",
-                        done if rows or healthy else "Unknown",
-                        f"{done / started:.1%}" if started else "—",
+                        observed_count(
+                            sum(
+                                not r["started"] and r["outcome"] == "denied"
+                                for r in rows
+                            ),
+                            covered,
+                        ),
+                        observed_count(started, covered),
+                        observed_count(delivered, covered),
+                        observed_count(done, covered),
+                        f"{done / started:.1%}" if started and covered else "—",
                         ms(median),
                         ms(p95),
                         n,
@@ -81,15 +108,22 @@ def render_recording(db, raw, view, params, role, base, period, flags, aged):
             body += '<p class="note">No measurements configured.</p>'
         elif not healthy:
             body += '<p class="note">Recording source unavailable or stale. Current activity is unknown.</p>'
-        elif not db.execute(
-            "select 1 from attempts where traffic=? and cohort>=? and cohort<? limit 1",
-            (traffic, iso(start), iso(end)),
-        ).fetchone():
+        if (
+            coverage["Selected"]
+            and not db.execute(
+                "select 1 from attempts where traffic=? and cohort>=? and cohort<? limit 1",
+                (traffic, iso(start), iso(end)),
+            ).fetchone()
+        ):
             body += "<p>No activity in this period.</p>"
+        for name, covered in coverage.items():
+            if not covered:
+                body += f'<p class="note">{name} period coverage is incomplete. Recording activity is unknown where evidence is missing.</p>'
         body += table(
             [
                 "Period",
                 "Output",
+                "Denied before capture",
                 "Started",
                 "Discord delivery confirmed",
                 "Complete",
@@ -193,26 +227,34 @@ def render_recording(db, raw, view, params, role, base, period, flags, aged):
             + esc(trace)
             + "</code></p>"
             + table(
-                ["Outcome", "Capture stop", "Server drain", "Save", "Link", "PDF"],
+                [
+                    "Outcome",
+                    "Capture stop",
+                    "Server drain",
+                    "Handoff",
+                    "Save",
+                    "Link",
+                    "PDF",
+                ],
                 [
                     [
                         esc(outcome),
-                        *(
-                            esc(row[k])
-                            for k in ("stop", "drain", "save", "link", "pdf")
-                        ),
+                        esc(row["stop"]),
+                        esc(row["drain"]),
+                        esc(row["handoff"] if "handoff" in row.keys() else "unknown"),
+                        *(esc(row[k]) for k in ("save", "link", "pdf")),
                     ]
                 ],
             )
         )
-        body += "<p>Last recording milestone at " + esc(row["last_seen"]) + ".</p>"
+        body += "<p>Last recording observation at " + esc(row["last_seen"]) + ".</p>"
         # Follow async links from the recording in this environment. UNION also
         # terminates cycles. The collector has already validated the payload.
         rows = raw.execute(
             """with recursive traces(id) as (
             values(?) union select e.trace_id from events e join traces on e.link_trace_id=traces.id
               where e.ts>=? and e.traffic in (?,'background') limit 101)
-            select ts,service,operation,event_name,result,trace_id,span_id,parent_span_id,link_span_id,link_trace_id,elapsed_ms
+            select ts,service,operation,event_name,result,trace_id,span_id,parent_span_id,link_span_id,link_trace_id,elapsed_ms,traffic
               from events where trace_id in (select id from traces) and ts>=? and traffic in (?,'background')
               order by ts,event_id limit 501""",
             (
@@ -241,7 +283,7 @@ def render_recording(db, raw, view, params, role, base, period, flags, aged):
                 for r in rows
             ],
         )
-        body += "<h2>Call tree</h2>" + span_tree(rows, base, q)
+        body += "<h2>Call tree</h2>" + span_tree(rows, db, base, period)
     elif view == "component":
         service = params.get("service", "")
         op = params.get("operation", "")
@@ -278,8 +320,21 @@ def render_recording(db, raw, view, params, role, base, period, flags, aged):
                 if elapsed is not None:
                     times.append(elapsed)
             n, p50, p95 = percentiles(times)
+            count = (
+                str(sum(outcomes.values()))
+                if outcomes
+                or covers(
+                    db,
+                    raw,
+                    service,
+                    left,
+                    right,
+                    duration=timedelta(hours=period.hours),
+                )
+                else "Unknown number of"
+            )
             body += (
-                f"<h3>{name} period</h3><p>{sum(outcomes.values())} observed calls · Median {ms(p50)} · p95 {ms(p95)} · {n} timed samples.</p>"
+                f"<h3>{name} period</h3><p>{count} observed calls · Median {ms(p50)} · p95 {ms(p95)} · {n} timed samples.</p>"
                 + table(
                     ["Result", "Calls"],
                     [(esc(k), v) for k, v in sorted(outcomes.items())],
@@ -310,7 +365,8 @@ def component_at(row, until, current):
     return row["first_result"], row["first_elapsed_ms"]
 
 
-def span_tree(rows, base, q):
+def span_tree(rows, db, base, period):
+    q = period.query
     spans = {}
     disputed = set()
     children = {}
@@ -325,6 +381,29 @@ def span_tree(rows, base, q):
                 disputed.add(key)
         if previous is None or r["event_name"] == "end":
             spans[key] = r
+    # Only link to a component if this snapshot actually lists that specific
+    # span in the selected period and traffic class. The raw timeline can lead
+    # the snapshot and can also contain late or background recovery work.
+    candidates = [
+        (r["service"], r["operation"], r["trace_id"], r["span_id"])
+        for r in spans.values()
+        if r["traffic"] == period.traffic and r["operation"] != "recording"
+    ]
+    linked = set(
+        tuple(pair)
+        for pair in db.execute(
+            """select s.trace_id,s.span_id from json_each(?) v join spans s on
+           s.service=json_extract(v.value,'$[0]') and s.operation=json_extract(v.value,'$[1]')
+           and s.trace_id=json_extract(v.value,'$[2]') and s.span_id=json_extract(v.value,'$[3]')
+           where s.traffic=? and s.start>=? and s.start<?""",
+            (
+                json.dumps(candidates),
+                period.traffic,
+                iso(period.start),
+                iso(period.end),
+            ),
+        )
+    )
     roots = []
     for key, r in spans.items():
         parent = (
@@ -349,11 +428,16 @@ def span_tree(rows, base, q):
                 continue
             visited.add(key)
             r = spans[key]
-            op = link(
-                base + "component",
-                {**q, "service": r["service"], "operation": r["operation"]},
-                r["operation"],
-            )
+            if r["service"] == "discord-bot" and r["operation"] == "recording":
+                op = esc(r["event_name"])
+            elif key not in linked:
+                op = esc(r["operation"])
+            else:
+                op = link(
+                    base + "component",
+                    {**q, "service": r["service"], "operation": r["operation"]},
+                    r["operation"],
+                )
             visible.append(
                 [
                     '<span style="padding-left:'

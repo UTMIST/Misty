@@ -2,6 +2,12 @@
 export function createRecordingProjection() {
   const events = new Set();
   const latestTimes = new Map();
+  const persistence = new Set();
+  let lastPersistence;
+  function observePersistence(state, ts) {
+    persistence.add(state);
+    if (lastPersistence === undefined || ts > lastPersistence) lastPersistence = ts;
+  }
   let recordingSpan;
   let stopSpan;
   let stopParent;
@@ -76,13 +82,25 @@ export function createRecordingProjection() {
       }
       return label;
     }
-    const save = latest(
+    let save = latest(
       'save.pending',
       'save.unavailable',
       'save.failed',
       'save.uncertain',
       'save.confirmed',
     );
+    let handoff = 'unknown';
+    if (mode === 'record.saved_requested') {
+      // This is historical proof of the save. A bot status read can be stale
+      // or unavailable, and later access revocation is a separate operation.
+      if (persistence.has('saved')) save = 'save.confirmed';
+      if (save === 'save.confirmed' || persistence.has('accepted')) {
+        handoff = 'accepted';
+      } else if (persistence.has('exhausted')) {
+        handoff = 'exhausted';
+        if (save === 'save.pending') save = 'unknown';
+      }
+    }
     // Discord acceptance and the catalog receipt write are distinct. Once
     // members received the link, a failed bookkeeping retry cannot undo it.
     const acknowledged = first('link.posted', 'link.acknowledged');
@@ -98,7 +116,8 @@ export function createRecordingProjection() {
         acknowledged !== 'unknown');
     const normal = ['capture.empty_channel', 'capture.stop_requested'].includes(stop);
     let outcome = 'unconfirmed';
-    if (
+    if (events.has('capture.start_denied') && !events.has('capture.started')) outcome = 'denied';
+    else if (
       ['capture.voice_lost', 'capture.stream_lost', 'capture.moved'].includes(stop) ||
       drain === 'disconnected'
     )
@@ -110,6 +129,7 @@ export function createRecordingProjection() {
       drain === 'timed_out' ||
       pdf === 'pdf.error' ||
       save === 'save.failed' ||
+      handoff === 'exhausted' ||
       link === 'link.failed' ||
       events.has('notice.error')
     )
@@ -119,6 +139,7 @@ export function createRecordingProjection() {
       events.has('capture.started') &&
       events.has('capture.drained') &&
       !events.has('capture.end_signal_error') &&
+      !events.has('capture.start_denied') &&
       drain === 'confirmed' &&
       !(events.has('record.saved_requested') && events.has('record.pdf_requested')) &&
       outputs &&
@@ -133,10 +154,12 @@ export function createRecordingProjection() {
       finalized,
       drain,
       save,
+      handoff,
+      last_persistence: mode === 'record.saved_requested' ? lastPersistence : undefined,
       link,
       pdf,
       events: [...events].sort(),
     };
   }
-  return { observe, report };
+  return { observe, observePersistence, report };
 }

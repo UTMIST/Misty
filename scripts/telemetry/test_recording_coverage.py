@@ -1,0 +1,227 @@
+"""Certify historical empty periods through a real collector and projected SQLite snapshot."""
+
+from argparse import Namespace
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import collect
+from alerts import evaluate
+from dashboard import report_page
+from project import build, prune_snapshot, readonly
+from store import RETENTION, connect, iso
+
+T0 = datetime(2026, 11, 20, 12, tzinfo=timezone.utc)
+HOUR = timedelta(hours=1)
+ENV = "12345678-abcd-abcd-abcd-000000000001"
+BOT = "12345678-abcd-abcd-abcd-000000000002"
+OTHER = "12345678-abcd-abcd-abcd-000000000003"
+
+
+def wire(name, when, *, drops=0):
+    record = dict(
+        schema="misty.recording.v1",
+        trace_id="e" * 32,
+        span_id="a" * 16,
+        event_name=name,
+        ts=iso(when),
+        elapsed_ms=2,
+        dropped_before=drops,
+    )
+    return {"timestamp": record["ts"], "message": json.dumps(record)}
+
+
+class RecordingCoverage(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.raw = Path(tmp.name) / "events"
+        self.snap = Path(tmp.name) / "snapshot"
+        self.db = connect(self.raw, "local")
+        self.addCleanup(self.db.close)
+
+    def poll(self, end, rows, *, lower=None, source=BOT, traffic="member"):
+        args = Namespace(
+            command="railway",
+            service="discord-bot",
+            environment="local",
+            environment_id=ENV,
+            service_id=source,
+            traffic=traffic,
+            until=iso(end),
+            available_since=iso(lower) if lower else None,
+            window_seconds=3600,
+            overlap_seconds=0,
+        )
+        with patch.object(
+            collect,
+            "railway_rows",
+            side_effect=rows if isinstance(rows, Exception) else None,
+            return_value=rows,
+        ):
+            return collect.pull(self.db, args, end)
+
+    def page(self, end, *, now=None, traffic="member", rebuild=True):
+        now = now or end
+        if rebuild:
+            build(self.raw, self.snap, "local", now)
+        with (
+            closing(readonly(self.raw, "local")) as raw,
+            closing(readonly(self.snap, "local")) as snap,
+        ):
+            return report_page(
+                snap,
+                raw,
+                "local",
+                "overview",
+                {"traffic": traffic, "end": iso(end), "hours": 1},
+                "lead",
+                now,
+                300,
+            )
+
+    def test_periods_before_first_read_through_failure_gap_and_verified_recovery(self):
+        first = T0 + HOUR
+        second = first + HOUR
+        self.poll(first, [])
+        first_page = self.page(first)
+        self.assertIn("No activity in this period.", first_page)
+        self.assertIn("Previous period coverage is incomplete", first_page)
+        self.assertNotIn("Selected period coverage is incomplete", first_page)
+        self.assertNotIn(
+            "No activity in this period.", self.page(first, traffic="synthetic")
+        )
+        with self.assertRaises(collect.ReadFailure):
+            self.poll(second, collect.ReadFailure("read_failed"))
+        outage = self.page(second)
+        self.assertIn("Selected period coverage is incomplete", outage)
+        self.assertNotIn("Previous period coverage is incomplete", outage)
+        self.assertNotIn("No activity in this period.", outage)
+        self.assertIn("No activity in this period.", self.page(first, now=second))
+        repaired = self.poll(second, [], lower=first + timedelta(minutes=5))
+        self.assertEqual(repaired["gaps"], 1)
+        self.assertNotIn("No activity in this period.", self.page(second))
+        self.poll(second + HOUR, [])
+        continuous = self.page(second + HOUR)
+        self.assertIn("No activity in this period.", continuous)
+        self.assertIn("Previous period coverage is incomplete", continuous)
+
+    def test_read_partial_or_outside_snapshot_cannot_certify_empty(self):
+        end = T0 + HOUR
+        self.poll(end, [])
+        build(self.raw, self.snap, "local", end)
+        with self.assertRaises(collect.ReadFailure):
+            self.poll(end, collect.ReadFailure("saturated"), source=OTHER)
+        self.assertNotIn("No activity in this period.", self.page(end, rebuild=False))
+        self.assertNotIn("No activity in this period.", self.page(end))
+        self.poll(end, [], source=OTHER)
+        self.assertNotIn("No activity in this period.", self.page(end, rebuild=False))
+        self.assertIn("No activity in this period.", self.page(end))
+        after = end + HOUR
+        rejected = wire("arbitrary-unrecognized-event", end + timedelta(seconds=5))
+        self.poll(after, [rejected])
+        self.poll(after, [], source=OTHER)
+        self.assertNotIn("No activity in this period.", self.page(after))
+        later = after + HOUR
+        self.poll(
+            later, [wire("record.pdf_requested", after + timedelta(minutes=2), drops=2)]
+        )
+        self.poll(later, [], source=OTHER)
+        page = self.page(later)
+        self.assertIn("Selected period coverage is incomplete", page)
+        self.assertIn("Historical gaps", page)
+        # Both raw and snapshot aging trim the first interval at the cutoff.
+        at = T0 + RETENTION + timedelta(minutes=5)
+        collect.prune(self.db, at)
+        prune_snapshot(self.snap, "local", at)
+        with closing(readonly(self.snap, "local")) as snapshot:
+            self.assertEqual(
+                snapshot.execute("select min(start) from recording_windows").fetchone()[
+                    0
+                ],
+                iso(T0 + timedelta(minutes=5)),
+            )
+
+    def test_denial_is_observed_separately_from_started_and_completion(self):
+        end = T0 + HOUR
+        rows = [
+            wire("record.pdf_requested", T0 + timedelta(minutes=1)),
+            wire("capture.start_denied", T0 + timedelta(minutes=1, seconds=1)),
+        ]
+        self.assertEqual(self.poll(end, rows)["added"], 2)
+        page = self.page(end)
+        self.assertIn("<th>Denied before capture</th>", page)
+        self.assertIn(
+            "<td>Selected</td><td>PDF only</td><td>1</td><td>0</td><td>0</td><td>0</td><td>—</td>",
+            page,
+        )
+
+    def test_sibling_outage_still_allows_a_proven_breach_but_cannot_clear_one(self):
+        end = T0 + HOUR
+        batch = [
+            wire(name, T0 + timedelta(minutes=5, seconds=i))
+            for i, name in enumerate(
+                ("record.pdf_requested", "capture.started", "capture.voice_lost")
+            )
+        ]
+        self.poll(end, batch)
+        self.poll(end, [], source=OTHER)
+        # The legacy statuses of the other required services are current.
+        with self.db:
+            self.db.executemany(
+                "insert into sources(service,last_success) values(?,?)",
+                [
+                    (s, iso(end))
+                    for s in ("meeting", "documentation-system", "connectors")
+                ],
+            )
+        build(self.raw, self.snap, "local", end)
+
+        def check(threshold):
+            with (
+                closing(readonly(self.raw, "local")) as raw,
+                closing(readonly(self.snap, "local")) as snap,
+            ):
+                state = evaluate(
+                    raw,
+                    snap,
+                    "member",
+                    end + timedelta(seconds=15),
+                    60,
+                    1,
+                    threshold,
+                    180,
+                )
+                return state["collection"][0], state["recording"][0]
+
+        self.assertIn("<td>0.0%</td>", self.page(end))
+        self.assertEqual(check(2), ("healthy", "healthy"))
+        with self.assertRaises(collect.ReadFailure):
+            self.poll(end, collect.ReadFailure("read_failed"), source=OTHER)
+        self.assertEqual(check(2), ("breach", "unknown"))
+        self.assertEqual(check(1), ("breach", "breach"))
+        self.poll(end, [], source=OTHER)
+        self.assertEqual(check(2), ("healthy", "healthy"))
+
+    def test_explicit_synthetic_marks_on_member_feed_qualify_only_certified_windows(
+        self,
+    ):
+        end = T0 + HOUR
+        row = wire("record.pdf_requested", T0 + timedelta(minutes=1))
+        record = json.loads(row["message"])
+        record["traffic"] = "synthetic"
+        row["message"] = json.dumps(record)
+        self.assertEqual(self.poll(end, [row])["added"], 1)
+        self.poll(end + HOUR, [])
+        self.assertIn(
+            "No activity in this period.", self.page(end + HOUR, traffic="synthetic")
+        )
+        with self.assertRaises(collect.ReadFailure):
+            self.poll(end + HOUR, collect.ReadFailure("read_failed"), source=OTHER)
+        self.assertNotIn(
+            "No activity in this period.", self.page(end + HOUR, traffic="synthetic")
+        )
