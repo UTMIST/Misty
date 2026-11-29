@@ -219,3 +219,7 @@ finalize span counts omitted speaker flushes separately from discarded frames.
 The handoff spans each authenticated catalog PUT, including retries. A
 confirmed PUT means the catalog accepted responsibility for the record.
 The catalog reports when the document itself has been saved.
+
+The `meeting.speech_flush` span covers all speakers. A final flush timeout keeps
+the words received so far and records `timed_out`. A failed speaker takes
+precedence over a timeout when both happen. The report can still succeed.

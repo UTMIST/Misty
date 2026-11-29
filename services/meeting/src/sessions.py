@@ -485,8 +485,16 @@ class MeetingSession:
                     *(buf.finalize(anchors) for buf, _, anchors in snapshot),
                     return_exceptions=True,
                 )
-                if any(isinstance(words, BaseException) for words in per_speaker):
+                outcomes = {
+                    "failed"
+                    if isinstance(words, BaseException)
+                    else getattr(buf.stream, "flush_outcome", "success")
+                    for (buf, _, _), words in zip(snapshot, per_speaker)
+                }
+                if "failed" in outcomes:
                     flush.outcome("failed")
+                elif "timed_out" in outcomes:
+                    flush.outcome("timed_out")
             for (buf, display_name, _anchors), words in zip(snapshot, per_speaker):
                 if isinstance(words, BaseException):
                     # One speaker's stream failing must not lose everyone else's

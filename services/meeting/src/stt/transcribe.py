@@ -82,6 +82,7 @@ class _StreamingTranscription:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._task: asyncio.Task | None = None
         self._words: list[dict] = []
+        self.flush_outcome = "success"
         self._closing = False
         # Distinct from ``_closing``: abort() is a hard teardown, and it can
         # land BEFORE the scheduled _spawn() has run. ``_spawn`` checks this so
@@ -215,6 +216,7 @@ class _StreamingTranscription:
                 if not (self._aborted and self._task.cancelled()):
                     raise
             except Exception as exc:  # noqa: BLE001 -- finalize must not raise
+                self.flush_outcome = "failed"
                 _logger.warning("transcription stream ended with an error: %s", exc)
         return list(self._words)
 
@@ -222,6 +224,7 @@ class _StreamingTranscription:
         """Synchronous teardown for an abrupt disconnect (``discard()``). Cancels
         the pump so the AWS stream is released instead of lingering until its
         idle timeout. Fire-and-forget: no results are collected."""
+        self.flush_outcome = "failed"
         self._aborted = True
         self._closing = True
         if self._task is not None and not self._task.done():
@@ -278,6 +281,7 @@ class _StreamingTranscription:
                         exc,
                     )
                     # Keep draining so send() never backs up.
+                    self.flush_outcome = "failed"
                     await self._drain_remaining()
                     return
                 _logger.warning("transcription session failed, retrying: %s", exc)
@@ -295,6 +299,7 @@ class _StreamingTranscription:
                         barren_sessions,
                     )
                     pending.clear()
+                    self.flush_outcome = "failed"
                     await self._drain_remaining()
                     return
             else:
@@ -306,6 +311,20 @@ class _StreamingTranscription:
             chunk = await self._queue.get()
             if chunk is None:
                 return
+
+    async def _flush(self, stream, consume_task):
+        # The close sentinel is spent. Finish within one deadline, keeping
+        # already finalized words even if the provider stalls or fails.
+        try:
+            async with asyncio.timeout(FINAL_FLUSH_TIMEOUT_S):
+                await stream.input_stream.end_stream()
+                await consume_task
+        except TimeoutError:
+            self.flush_outcome = "timed_out"
+            _logger.warning("timed out waiting for final Transcribe results")
+        except Exception:
+            self.flush_outcome = "failed"
+            _logger.warning("failed to flush final Transcribe results")
 
     async def _run_session(self, pending: list[bytes]) -> bool:
         """Run ONE AWS streaming session until it ends, feeding it queued audio.
@@ -362,7 +381,8 @@ class _StreamingTranscription:
                     if get_next.done() and not get_next.cancelled():
                         chunk = get_next.result()
                         if chunk is None:
-                            await consume_task
+                            ended = True
+                            await self._flush(stream, consume_task)
                             return True  # sentinel: nothing more is coming
                         pending.append(chunk)
                     else:
@@ -374,20 +394,8 @@ class _StreamingTranscription:
 
                 chunk = get_next.result()
                 if chunk is None:  # sentinel from aclose()
-                    await stream.input_stream.end_stream()
                     ended = True
-                    # AWS flushes its last results and closes the output stream
-                    # in response to end_stream(). Bound the wait anyway: a
-                    # service that never closes would otherwise hang stop() --
-                    # and with it the whole meeting finalize -- indefinitely.
-                    # Words already finalized are kept.
-                    try:
-                        await asyncio.wait_for(consume_task, FINAL_FLUSH_TIMEOUT_S)
-                    except asyncio.TimeoutError:
-                        _logger.warning(
-                            "timed out waiting %ss for final Transcribe results",
-                            FINAL_FLUSH_TIMEOUT_S,
-                        )
+                    await self._flush(stream, consume_task)
                     return True
                 await stream.input_stream.send_audio_event(audio_chunk=chunk)
                 self._delivered_bytes += len(chunk)

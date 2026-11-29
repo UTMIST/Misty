@@ -2,6 +2,7 @@
 
 import asyncio
 
+import pytest
 from amazon_transcribe.model import Alternative, Item, Result, Transcript, TranscriptEvent
 
 from src.stt.transcribe import create_transcription_stream
@@ -530,6 +531,58 @@ def test_aclose_gives_up_on_a_stream_that_never_closes():
             {"text": "hello", "start_ms": 100},
             {"text": "world", "start_ms": 512},
         ]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("close_behavior", "outcome"),
+    [
+        ("normal", "success"),
+        ("silent_output", "timed_out"),
+        ("stalled_input", "timed_out"),
+        ("failure", "failed"),
+    ],
+)
+def test_session_reports_final_flush_and_preserves_the_transcript(
+    monkeypatch, close_behavior, outcome
+):
+    from platform_auth import telemetry
+    from src.sessions import SessionRegistry
+    from tests.test_sessions import _make_deps, _pcm
+
+    events = []
+    monkeypatch.setenv("TELEMETRY_ENABLED", "true")
+    monkeypatch.setenv("TELEMETRY_ENV", "local")
+    monkeypatch.setattr(telemetry._emitter, "offer", events.append)
+    monkeypatch.setattr("src.stt.transcribe.FINAL_FLUSH_TIMEOUT_S", 0.03)
+
+    async def scenario():
+        client = _LiveClient()
+        stream = create_transcription_stream("us-east-1", client=client)
+        session = SessionRegistry(_make_deps([stream])).create("fixture-session", "guild")
+        session.feed("fixture-speaker", "speaker", _pcm(20), ts_ms=0)
+        await drain(stream)
+        client.streams[0].output_stream.push(_final_event())
+        await drain(stream)
+
+        async def interrupted_close():
+            if close_behavior == "stalled_input":
+                await asyncio.Future()
+            if close_behavior == "failure":
+                raise RuntimeError("fixture provider failure")
+            # For silent_output, input closure succeeds without a final output.
+
+        if close_behavior != "normal":
+            client.streams[0].input_stream.end_stream = interrupted_close
+        session.mark_audio_complete()
+        result = await asyncio.wait_for(session.stop(), timeout=2)
+        assert "hello world" in result.transcript
+        assert result.audio_drain == "confirmed"
+        ends = {e["operation"]: e["result"] for e in events if e["event_name"] == "end"}
+        assert ends["meeting.speech_flush"] == outcome
+        assert ends["meeting.report"] == "success"
+        assert "hello" not in str(events) and "fixture-speaker" not in str(events)
 
     asyncio.run(scenario())
 
