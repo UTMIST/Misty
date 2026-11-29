@@ -32,7 +32,13 @@ KEY = "test-secret"
 def install_workflow(root, feature):
     files = [
         SCRIPTS / f
-        for f in ("dashboard.py", "dashboard_ui.py", "project.py", "store.py")
+        for f in (
+            "dashboard.py",
+            "dashboard_ui.py",
+            "project.py",
+            "store.py",
+            "source_store.py",
+        )
     ]
     files.append(Path("packages/auth/platform_auth/telemetry_contract.json"))
     if feature == "recording":

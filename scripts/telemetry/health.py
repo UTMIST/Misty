@@ -315,38 +315,40 @@ def render_health(
 ):
     parts = ["<h2>Workflow health</h2>"]
     source_status = []
-    receipts = {
-        row["service"]: (row, status)
-        for row, status in sources(
-            source_db or db,
-            datetime.fromisoformat(now.replace("Z", "+00:00")),
-            stale_seconds,
-        )
-    }
-    for service in (
+    feeds = sources(
+        source_db or db,
+        datetime.fromisoformat(now.replace("Z", "+00:00")),
+        stale_seconds,
+        per_feed=True,
+    )
+    expected = {
         "discord-bot",
         "documentation-system",
         "gateway",
         "team-tracking",
         "verification",
-    ):
-        row, status = receipts.get(service, (None, "No receipt"))
+    }
+    for row, status in feeds:
+        service = row["service"]
+        expected.discard(service)
+        label = f"{service} / {row['source_id']}" if row.get("source_id") else service
         source_status.append(
             (
-                service,
-                (row["last_success"] if row else None) or "Unknown",
+                label,
+                row["last_success"] or "Unknown",
                 status,
-                *(
-                    (row["gaps"], row["drops"], row["rejected"])
-                    if row
-                    else ("—", "—", "—")
-                ),
+                row["gaps"],
+                row["drops"],
+                row["rejected"],
             )
         )
+    for service in expected:
+        source_status.append((service, "Unknown", "No receipt", "—", "—", "—"))
+    source_status.sort()
     parts.append(
         _table(
             (
-                "Service",
+                "Service / Railway source",
                 "Last successful collection UTC",
                 "Collection state",
                 "Historical gaps",

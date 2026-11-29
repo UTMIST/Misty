@@ -9,6 +9,8 @@ import re
 import sqlite3
 import stat
 
+from source_store import configure_sources, prune_windows
+
 CONTRACT = json.loads(
     (
         Path(__file__).resolve().parents[2]
@@ -152,10 +154,6 @@ CREATE TABLE IF NOT EXISTS events(
 CREATE INDEX IF NOT EXISTS event_time ON events(ts);
 CREATE INDEX IF NOT EXISTS trace ON events(trace_id,span_id);
 CREATE UNIQUE INDEX IF NOT EXISTS span_start ON events(trace_id,span_id) WHERE event_name='start';
-CREATE TABLE IF NOT EXISTS sources(
- service TEXT PRIMARY KEY, checkpoint TEXT,observed_at TEXT,last_success TEXT,last_error TEXT,
- gaps INTEGER NOT NULL DEFAULT 0,rejected INTEGER NOT NULL DEFAULT 0,drops INTEGER NOT NULL DEFAULT 0
-);
 CREATE TABLE IF NOT EXISTS summaries(
  service TEXT NOT NULL,traffic TEXT NOT NULL,operation TEXT NOT NULL,result TEXT NOT NULL,bucket TEXT NOT NULL,
  count INTEGER NOT NULL,total_ms INTEGER NOT NULL,max_ms INTEGER NOT NULL,latency_count INTEGER NOT NULL,
@@ -188,6 +186,7 @@ def connect(path, env):
         db.executescript(SCHEMA)
         with db:
             bind(db, "environment", env)
+            configure_sources(db)
             old = db.execute(
                 "select sql from sqlite_master where name='span_end_observation'"
             ).fetchone()
@@ -250,6 +249,7 @@ def prune(db, now):
             {"cutoff": cutoff, "hour": hour + ":00:00.000Z"},
         ).fetchall()
         db.execute("delete from events where ts < ?", (cutoff,))
+        prune_windows(db, cutoff)
         if db.execute(
             "select 1 from sqlite_master where type='table' and name='railway_samples'"
         ).fetchone():

@@ -301,6 +301,37 @@ class HealthTest(unittest.TestCase):
         self.assertNotIn("<td>content</td><td>1</td><td>1</td><td>1</td>", page)
         self.assertIn("<td>Current</td><td>2</td><td>3</td><td>4</td>", page)
 
+    def test_all_configured_physical_sources_contribute_to_coverage_warnings(self):
+        api, cron = (
+            "1" * 8 + "-aaaa-aaaa-aaaa-" + "1" * 12,
+            "2" * 8 + "-aaaa-aaaa-aaaa-" + "2" * 12,
+        )
+        with self.db:
+            self.db.executemany(
+                "insert into sources(service,source_id,last_success,last_error,gaps) values(?,?,?,?,?)",
+                [
+                    ("documentation-system", api, iso(END), None, 0),
+                    ("documentation-system", cron, None, "saturated", 1),
+                    ("llm", "", None, "read_failed", 0),
+                ],
+            )
+        page = self.page()
+        self.assertIn(
+            f"documentation-system / {api}</td><td>{iso(END)}</td><td>Current", page
+        )
+        self.assertIn(
+            f"documentation-system / {cron}</td><td>Unknown</td><td>Read failed", page
+        )
+        self.assertIn("<td>llm</td><td>Unknown</td><td>Read failed</td>", page)
+        self.assertIn("Historical gaps, drops and rejections", page)
+        from dashboard_ui import sources
+
+        aggregate = {
+            r["service"]: (r, state) for r, state in sources(self.db, END, 180)
+        }
+        self.assertEqual(aggregate["documentation-system"][1], "Read failed")
+        self.assertEqual(aggregate["documentation-system"][0]["gaps"], 1)
+
     def test_initial_read_failure_and_recovery(self):
         self.assertIn(
             "<td>gateway</td><td>Unknown</td><td>No receipt</td>", self.page()
