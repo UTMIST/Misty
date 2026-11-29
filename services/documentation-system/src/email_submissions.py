@@ -5,6 +5,7 @@ from uuid import UUID, uuid4
 
 from contracts.directory import DirectoryClient, DirectoryUnavailable
 from contracts.email import (
+    EmailInboxState,
     EmailPollResult,
     EmailSubmission,
     GmailClient,
@@ -109,17 +110,70 @@ class EmailSubmissions:
         )
 
         expected_mb = self._expected_mailbox()
-        watermark = self.storage.get_email_inbox_watermark(expected_mb) if expected_mb else None
-        if watermark is not None:
-            after_dt = watermark - timedelta(hours=self.settings.email_watermark_overlap_hours)
+        if expected_mb:
+            active_mailbox = expected_mb
         else:
-            # Persist the first scan's lower bound before processing so a deferred
-            # message on poll #1 stays inside the window even if recovery takes >24h.
-            initial_bound = now - timedelta(hours=self.settings.email_initial_lookback_hours)
-            if expected_mb:
-                self.storage.set_email_inbox_watermark(expected_mb, initial_bound, actor=actor)
-                watermark = initial_bound
-            after_dt = initial_bound
+            # Resolve the connector's mailbox identity BEFORE choosing the query
+            # boundary so a restarted poll with EMAIL_MAILBOX_IDENTITY unset still
+            # loads its saved watermark and scan continuation.
+            probe = self.gmail.list_messages(
+                after_epoch_s=max(0, int(now.timestamp())),
+                page_token=None,
+                page_size=1,
+            )
+            active_mailbox = probe.mailbox_address.strip().lower()
+            if not active_mailbox:
+                raise GmailError("mailbox_mismatch")
+
+        state = self.storage.get_email_inbox_state(active_mailbox)
+        if state is not None and state.scan_after_at is not None:
+            # Resume an in-progress (or pinned-after-deferral) scan with the exact
+            # lower boundary persisted when the scan began.
+            watermark_at = state.watermark_at
+            after_dt = state.scan_after_at
+            scan_started_at = state.scan_started_at or now
+            cursor_token: str | None = (
+                page_token if page_token is not None else state.scan_page_token
+            )
+            scan_had_failures = state.scan_had_failures
+            if state.scan_started_at is None:
+                self.storage.save_email_inbox_state(
+                    EmailInboxState(
+                        mailbox_identity=active_mailbox,
+                        watermark_at=watermark_at,
+                        scan_after_at=after_dt,
+                        scan_started_at=scan_started_at,
+                        scan_page_token=cursor_token,
+                        scan_had_failures=scan_had_failures,
+                    ),
+                    actor=actor,
+                )
+        else:
+            if state is not None:
+                watermark_at = state.watermark_at
+                after_dt = state.watermark_at - timedelta(
+                    hours=self.settings.email_watermark_overlap_hours
+                )
+            else:
+                # Persist the first scan's lower bound before processing so a deferred
+                # message on poll #1 stays inside the window without widening on batch 2.
+                after_dt = now - timedelta(hours=self.settings.email_initial_lookback_hours)
+                watermark_at = after_dt
+            scan_started_at = now
+            cursor_token = page_token
+            scan_had_failures = False
+            self.storage.save_email_inbox_state(
+                EmailInboxState(
+                    mailbox_identity=active_mailbox,
+                    watermark_at=watermark_at,
+                    scan_after_at=after_dt,
+                    scan_started_at=scan_started_at,
+                    scan_page_token=cursor_token,
+                    scan_had_failures=False,
+                ),
+                actor=actor,
+            )
+
         after_epoch = max(0, int(after_dt.timestamp()))
 
         counts: dict[str, int] = {
@@ -140,13 +194,11 @@ class EmailSubmissions:
             "expired_cleaned": cleaned,
         }
 
-        cursor_token: str | None = page_token
-        seen_tokens: set[str] = {page_token} if page_token is not None else set()
+        seen_tokens: set[str] = {cursor_token} if cursor_token is not None else set()
         resume_token: str | None = None
         inspected_unseen = 0
         pages = 0
         hit_budget = False
-        active_mailbox: str | None = expected_mb or None
 
         while pages < max_pages and inspected_unseen < limit:
             if disconnected and disconnected():
@@ -161,16 +213,8 @@ class EmailSubmissions:
             )
             pages += 1
             mailbox = page.mailbox_address.strip().lower()
-            if expected_mb and mailbox != expected_mb:
+            if mailbox != active_mailbox:
                 raise GmailError("mailbox_mismatch")
-            if active_mailbox is None:
-                active_mailbox = mailbox
-                existing_wm = self.storage.get_email_inbox_watermark(mailbox)
-                if existing_wm is not None:
-                    watermark = existing_wm
-                else:
-                    self.storage.set_email_inbox_watermark(mailbox, after_dt, actor=actor)
-                    watermark = after_dt
 
             counts["listed"] += len(page.messages)
             stopped_mid_page = False
@@ -199,14 +243,55 @@ class EmailSubmissions:
                 resume_token = cursor_token
                 break
 
-        all_clean = (
-            not hit_budget
-            and resume_token is None
-            and counts["directory_deferred"] == 0
-            and counts["inspect_failed"] == 0
-        )
-        if all_clean and advance_watermark and active_mailbox is not None:
-            self.storage.set_email_inbox_watermark(active_mailbox, now, actor=actor)
+        if counts["directory_deferred"] > 0 or counts["inspect_failed"] > 0:
+            scan_had_failures = True
+
+        reached_end = not hit_budget and resume_token is None
+        all_clean = reached_end and not scan_had_failures
+
+        if not reached_end:
+            # Persist continuation so the next batch or next scheduled run
+            # resumes at resume_token with the same fixed scan boundary and
+            # remembers any earlier deferral in this scan.
+            self.storage.save_email_inbox_state(
+                EmailInboxState(
+                    mailbox_identity=active_mailbox,
+                    watermark_at=watermark_at,
+                    scan_after_at=after_dt,
+                    scan_started_at=scan_started_at,
+                    scan_page_token=resume_token,
+                    scan_had_failures=scan_had_failures,
+                ),
+                actor=actor,
+            )
+        elif all_clean and advance_watermark:
+            self.storage.save_email_inbox_state(
+                EmailInboxState(
+                    mailbox_identity=active_mailbox,
+                    watermark_at=max(watermark_at, scan_started_at),
+                    scan_after_at=None,
+                    scan_started_at=None,
+                    scan_page_token=None,
+                    scan_had_failures=False,
+                ),
+                actor=actor,
+            )
+        else:
+            # Scan reached the final page with deferrals/failures (or caller
+            # suppressed watermark advance): keep scan_after_at pinned so the
+            # next scan restarts from page 1 without dropping deferred mail or
+            # widening the initial lookback.
+            self.storage.save_email_inbox_state(
+                EmailInboxState(
+                    mailbox_identity=active_mailbox,
+                    watermark_at=watermark_at,
+                    scan_after_at=after_dt,
+                    scan_started_at=None,
+                    scan_page_token=None,
+                    scan_had_failures=False,
+                ),
+                actor=actor,
+            )
 
         self.retry_due_notifications(limit=limit, actor=actor, counts=counts)
         return EmailPollResult(**counts, complete=all_clean, next_page_token=resume_token)
@@ -389,24 +474,19 @@ class EmailSubmissions:
         counts: dict[str, int] | None = None,
     ) -> None:
         now = self.now()
-        handled = 0
-        for sub in self.storage.list_email_submissions():
-            if handled >= limit:
-                break
+        for submission_id in self.storage.list_due_email_submission_ids(now=now, limit=limit):
+            sub = self.storage.get_email_submission(submission_id)
+            if sub is None:
+                continue
             if sub.next_attempt_at is not None and sub.next_attempt_at > now:
                 continue
-            did_work = False
             if self._slot_due(sub, kind="receipt", now=now):
                 self._advance_slot(sub.submission_id, kind="receipt", actor=actor, counts=counts)
-                did_work = True
                 sub = self.storage.get_email_submission(sub.submission_id) or sub
             if self._slot_due(sub, kind="failure_notice", now=now):
                 self._advance_slot(
                     sub.submission_id, kind="failure_notice", actor=actor, counts=counts
                 )
-                did_work = True
-            if did_work:
-                handled += 1
 
     def _slot_due(self, sub: EmailSubmission, *, kind: str, now: datetime) -> bool:
         status = getattr(sub, f"{kind}_status")

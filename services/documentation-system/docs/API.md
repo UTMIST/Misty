@@ -980,13 +980,17 @@ responses and audit logs omit message bodies, `untrusted_claimed_headers`,
    Unauthenticated, loop/bounce, non-inbox, unknown, and soft-retired senders
    are recorded in `email_processed_messages` and **never** receive an outbound
    email.
-2. **Directory outages defer safely:** before processing begins on a brand-new
-   mailbox, `poll` persists the initial lookback lower bound as the starting
-   watermark so deferred messages stay eligible even if recovery takes more
-   than 24 hours. If `team-tracking` is unreachable or returns 5xx, the message
-   is counted under `directory_deferred`, left unmarked in
-   `email_processed_messages`, and retried on the next poll without advancing
-   the watermark.
+2. **Directory outages and large backlogs resume safely:** `poll` resolves the
+   mailbox identity before choosing the query boundary (even when
+   `EMAIL_MAILBOX_IDENTITY` is unset) and persists the active scan's fixed
+   lower boundary, continuation `page_token`, and deferral flag in
+   `email_inbox_state`. Multi-batch and multi-run backlogs resume without
+   re-scanning earlier pages or widening the initial lookback window. If
+   `team-tracking` is unreachable or returns 5xx, the message is counted under
+   `directory_deferred`, left unmarked in `email_processed_messages`, and
+   retried on the next scan without advancing the watermark. Ambiguous proxy
+   timeouts (`504`/`408`) and transport timeouts retain the polling guard so a
+   second runner cannot overlap an active API request.
 3. **Deduplication vs. independent forwards:** provider/poll retries match on
    `(mailbox_identity, gmail_message_id)` and MTA duplicates from the same
    member match on `(mailbox_identity, submitter_person_id, outer_message_id)`.

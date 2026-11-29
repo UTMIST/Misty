@@ -61,7 +61,7 @@ from src.storage.schema import (
     sources,
     meeting_records,
 )
-from contracts.email import EmailSubmission
+from contracts.email import EmailInboxState, EmailSubmission
 from contracts.meeting import MeetingRecord
 from src.storage.email import changed_email_submission
 from src.storage.meeting import changed, catalog_values
@@ -430,6 +430,53 @@ class PostgresStorageAdapter:
                 is not None
             )
 
+    def get_email_inbox_state(self, mailbox_identity: str) -> EmailInboxState | None:
+        with self._engine.connect() as conn:
+            row = (
+                conn.execute(
+                    select(
+                        email_inbox_state.c.mailbox_identity,
+                        email_inbox_state.c.watermark_at,
+                        email_inbox_state.c.scan_after_at,
+                        email_inbox_state.c.scan_started_at,
+                        email_inbox_state.c.scan_page_token,
+                        email_inbox_state.c.scan_had_failures,
+                    ).where(email_inbox_state.c.mailbox_identity == mailbox_identity)
+                )
+                .mappings()
+                .one_or_none()
+            )
+            return EmailInboxState.model_validate(dict(row)) if row is not None else None
+
+    def save_email_inbox_state(self, state: EmailInboxState, *, actor: str) -> None:
+        now = _now()
+        with self._engine.begin() as conn:
+            conn.execute(
+                pg_insert(email_inbox_state)
+                .values(
+                    mailbox_identity=state.mailbox_identity,
+                    watermark_at=state.watermark_at,
+                    scan_after_at=state.scan_after_at,
+                    scan_started_at=state.scan_started_at,
+                    scan_page_token=state.scan_page_token,
+                    scan_had_failures=state.scan_had_failures,
+                    updated_at=now,
+                    updated_by=actor,
+                )
+                .on_conflict_do_update(
+                    index_elements=[email_inbox_state.c.mailbox_identity],
+                    set_={
+                        "watermark_at": state.watermark_at,
+                        "scan_after_at": state.scan_after_at,
+                        "scan_started_at": state.scan_started_at,
+                        "scan_page_token": state.scan_page_token,
+                        "scan_had_failures": state.scan_had_failures,
+                        "updated_at": now,
+                        "updated_by": actor,
+                    },
+                )
+            )
+
     def get_email_inbox_watermark(self, mailbox_identity: str) -> datetime | None:
         with self._engine.connect() as conn:
             return conn.execute(
@@ -587,6 +634,41 @@ class PostgresStorageAdapter:
             return [
                 EmailSubmission.model_validate(dict(row)) for row in conn.execute(stmt).mappings()
             ]
+
+    def list_due_email_submission_ids(self, *, now: datetime, limit: int) -> list[UUID]:
+        if limit <= 0:
+            return []
+        stmt = (
+            select(email_submissions.c.submission_id)
+            .where(
+                or_(
+                    email_submissions.c.next_attempt_at.is_(None),
+                    email_submissions.c.next_attempt_at <= now,
+                ),
+                or_(
+                    email_submissions.c.receipt_status.in_(("pending", "uncertain")),
+                    and_(
+                        email_submissions.c.receipt_status == "sending",
+                        or_(
+                            email_submissions.c.receipt_lease_until.is_(None),
+                            email_submissions.c.receipt_lease_until <= now,
+                        ),
+                    ),
+                    email_submissions.c.failure_notice_status.in_(("pending", "uncertain")),
+                    and_(
+                        email_submissions.c.failure_notice_status == "sending",
+                        or_(
+                            email_submissions.c.failure_notice_lease_until.is_(None),
+                            email_submissions.c.failure_notice_lease_until <= now,
+                        ),
+                    ),
+                ),
+            )
+            .order_by(email_submissions.c.created_at, email_submissions.c.submission_id)
+            .limit(limit)
+        )
+        with self._engine.connect() as conn:
+            return list(conn.execute(stmt).scalars().all())
 
     def change_email_submission(
         self,

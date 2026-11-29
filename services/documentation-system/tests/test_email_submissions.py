@@ -555,3 +555,92 @@ def test_email_poll_runner_releases_guard_on_completed_failures_and_resumes_pagi
     assert code == 0
     assert summary["batches"] == 2 and summary["accepted"] == 1 and summary["drained"] is True
     assert seen_tokens == [None, "125"]
+
+    # 6. Proxy 504 timeout retains the guard (API may still be executing).
+    events_504: list[str] = []
+
+    def handler_504(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api-keys/self":
+            return httpx.Response(200, json={"name": "poller", "scopes": ["emails:write"]})
+        if request.url.path.startswith("/email-submissions/poll-runs/"):
+            events_504.append(f"{request.method}:guard")
+            return httpx.Response(200, json={"run_id": str(uuid4())})
+        if request.url.path == "/email-submissions/poll":
+            return httpx.Response(504, text="<html>Gateway Timeout</html>")
+        return httpx.Response(404)
+
+    code, summary = run_poll(
+        [],
+        env=base_env,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler_504)),
+        monitor_client=httpx.Client(
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, text="OK"))
+        ),
+    )
+    assert code == 2
+    assert summary["guard_released"] is False
+    assert events_504 == ["POST:guard"]
+
+    # 7. Progressing partial page repeating the same page_token drains cleanly (e.g. 20 msgs, batch 3).
+    remaining = 20
+
+    def handler_partial(request: httpx.Request) -> httpx.Response:
+        nonlocal remaining
+        if request.url.path == "/api-keys/self":
+            return httpx.Response(200, json={"name": "poller", "scopes": ["emails:write"]})
+        if request.url.path.startswith("/email-submissions/poll-runs/"):
+            return httpx.Response(200, json={"run_id": str(uuid4())})
+        if request.url.path == "/email-submissions/poll":
+            take = min(3, remaining)
+            remaining -= take
+            if remaining > 0:
+                return httpx.Response(
+                    200,
+                    json=empty_batch(
+                        listed=20, accepted=take, complete=False, next_page_token="page2"
+                    ),
+                )
+            return httpx.Response(
+                200,
+                json=empty_batch(listed=20, accepted=take, complete=True, next_page_token=None),
+            )
+        return httpx.Response(404)
+
+    code, summary = run_poll(
+        ["--batch-size", "3"],
+        env=base_env,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler_partial)),
+        monitor_client=httpx.Client(
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, text="OK"))
+        ),
+    )
+    assert code == 0
+    assert summary["accepted"] == 20
+    assert summary["drained"] is True
+
+    # 8. Repeating the same page_token with zero progress fails as stalled.
+    def handler_stalled(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api-keys/self":
+            return httpx.Response(200, json={"name": "poller", "scopes": ["emails:write"]})
+        if request.url.path.startswith("/email-submissions/poll-runs/"):
+            return httpx.Response(200, json={"run_id": str(uuid4())})
+        if request.url.path == "/email-submissions/poll":
+            return httpx.Response(
+                200,
+                json=empty_batch(
+                    listed=5, directory_deferred=5, complete=False, next_page_token="page2"
+                ),
+            )
+        return httpx.Response(404)
+
+    code, summary = run_poll(
+        ["--batch-size", "3"],
+        env=base_env,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler_stalled)),
+        monitor_client=httpx.Client(
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, text="OK"))
+        ),
+    )
+    assert code == 2
+    assert "stalled" in summary["error"]
+    assert summary["guard_released"] is True

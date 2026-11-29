@@ -150,6 +150,17 @@ class EmailSubmission(StrictModel):
         )
 
 
+class EmailInboxState(StrictModel):
+    """Persisted mailbox watermark and in-progress scan continuation across runs."""
+
+    mailbox_identity: str = Field(min_length=3, max_length=320)
+    watermark_at: AwareDatetime
+    scan_after_at: AwareDatetime | None = None
+    scan_started_at: AwareDatetime | None = None
+    scan_page_token: str | None = Field(default=None, min_length=1, max_length=4096)
+    scan_had_failures: bool = False
+
+
 class EmailPollResult(StrictModel):
     listed: int = Field(default=0, strict=True, ge=0)
     accepted: int = Field(default=0, strict=True, ge=0)

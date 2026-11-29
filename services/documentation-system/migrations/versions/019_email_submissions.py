@@ -33,6 +33,15 @@ def upgrade() -> None:
         "email_inbox_state",
         sa.Column("mailbox_identity", sa.Text(), primary_key=True),
         sa.Column("watermark_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("scan_after_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("scan_started_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("scan_page_token", sa.Text(), nullable=True),
+        sa.Column(
+            "scan_had_failures",
+            sa.Boolean(),
+            nullable=False,
+            server_default=sa.text("false"),
+        ),
         sa.Column(
             "updated_at",
             sa.DateTime(timezone=True),

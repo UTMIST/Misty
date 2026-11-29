@@ -58,6 +58,7 @@ class FakeGmailClient:
         self.messages: dict[str, GmailInspectResult] = {}
         self.order: list[str] = []
         self.sent_replies: list[dict] = []
+        self.list_calls: list[dict] = []
         self.check_calls: list[dict] = []
         self.receipt_lookup: dict[tuple[str, UUID], str] = {}
         self.fail_send: GmailError | None = None
@@ -70,6 +71,13 @@ class FakeGmailClient:
             self.order.append(inspected.message_id)
 
     def list_messages(self, *, after_epoch_s, page_token, page_size) -> GmailListPage:
+        self.list_calls.append(
+            {
+                "after_epoch_s": after_epoch_s,
+                "page_token": page_token,
+                "page_size": page_size,
+            }
+        )
         eligible = [
             mid
             for mid in self.order
@@ -488,3 +496,194 @@ class EmailSubmissionCases:
         assert adapter.release_email_poll_run(first) is True
         assert adapter.acquire_email_poll_run(second, actor="runner-2") is True
         assert adapter.release_email_poll_run(second) is True
+
+    def test_persisted_continuation_drains_large_backlog_and_remembers_earlier_deferral(
+        self, email_flow
+    ):
+        svc, gmail, directory, clock = email_flow
+        # Seed 3 pages: page 0 (0..9), page 1 (10..19), page 2 (20).
+        for idx in range(21):
+            gmail.add(
+                make_candidate(
+                    f"msg_p_{idx}",
+                    thread_id=f"thr_p_{idx}",
+                    sender="alice@utmist.ca",
+                    outer_message_id=f"<p-{idx}@utmist.ca>",
+                )
+            )
+            if idx < 20:
+                svc.storage.record_processed_email_message(
+                    MAILBOX, f"msg_p_{idx}", outcome="ignored_non_inbox", processed_at=clock()
+                )
+
+        # Run 1 hits max_pages=1 -> stops at token "10" and persists continuation in DB.
+        run1 = svc.poll(limit=10, max_pages=1, actor="email-poller")
+        assert run1.complete is False
+        assert run1.next_page_token == "10"
+        state1 = svc.storage.get_email_inbox_state(MAILBOX)
+        assert state1 is not None
+        assert state1.scan_page_token == "10"
+        assert state1.scan_after_at is not None
+
+        # Run 2 starts fresh (page_token=None) and automatically resumes at "10" -> "20" -> done!
+        run2_a = svc.poll(limit=10, max_pages=1, actor="email-poller")
+        assert run2_a.complete is False
+        assert run2_a.next_page_token == "20"
+        run2_b = svc.poll(limit=10, max_pages=1, actor="email-poller")
+        assert run2_b.complete is True
+        assert run2_b.accepted == 1
+        assert svc.storage.is_email_message_processed(MAILBOX, "msg_p_20")
+        state_done = svc.storage.get_email_inbox_state(MAILBOX)
+        assert state_done is not None
+        assert state_done.scan_page_token is None
+        assert state_done.scan_after_at is None
+
+        # Earlier deferral in run A prevents watermark advance when run B reaches the last page.
+        clock.advance(hours=1)
+        prev_wm = svc.storage.get_email_inbox_watermark(MAILBOX)
+        gmail.order.clear()
+        gmail.messages.clear()
+        for idx in range(10):
+            gmail.add(
+                make_candidate(
+                    f"msg_d_{idx}",
+                    thread_id=f"thr_d_{idx}",
+                    sender="bob@utmist.ca",
+                    outer_message_id=f"<d-{idx}@utmist.ca>",
+                )
+            )
+        # Defer on first batch (directory unavailable), then recover before final page.
+        directory.down = True
+        b1 = svc.poll(limit=1, max_pages=1, actor="email-poller")
+        assert b1.directory_deferred == 1
+        assert b1.complete is False
+        state_def = svc.storage.get_email_inbox_state(MAILBOX)
+        assert state_def is not None and state_def.scan_had_failures is True
+
+        directory.down = False
+        b2 = svc.poll(limit=50, max_pages=10, actor="email-poller")
+        assert b2.complete is False  # Earlier deferral remembered across runs!
+        assert svc.storage.get_email_inbox_watermark(MAILBOX) == prev_wm
+
+    def test_unset_mailbox_identity_preserves_saved_watermark_after_outage(self, adapter):
+        clock = Clock()
+        t0 = clock()
+        gmail = FakeGmailClient()
+        directory = FakeDirectory()
+        settings = Settings(email_mailbox_identity="")
+        svc = EmailSubmissions(adapter, gmail, directory, settings, now=clock)
+
+        gmail.add(
+            make_candidate(
+                "msg_default_mb",
+                thread_id="thr_dm",
+                sender="alice@utmist.ca",
+                received_at=t0 - timedelta(hours=1),
+            )
+        )
+        directory.down = True
+        first = svc.poll(actor="email-poller")
+        assert first.directory_deferred == 1
+
+        # 25-hour outage: with EMAIL_MAILBOX_IDENTITY unset, poll must still resolve the
+        # mailbox first, load the persisted scan boundary, and recover the deferred forward.
+        clock.advance(hours=25)
+        directory.down = False
+        gmail.list_calls.clear()
+        second = svc.poll(actor="email-poller")
+        assert second.accepted == 1
+        assert second.complete is True
+        # Second list call (after 1-item probe) used the saved lower bound, not now-24h.
+        expected_bound = int((t0 - timedelta(hours=24)).timestamp())
+        assert any(call["after_epoch_s"] == expected_bound for call in gmail.list_calls)
+
+    def test_initial_lookback_stays_fixed_across_batches(self, email_flow):
+        svc, gmail, _, clock = email_flow
+        t0 = clock()
+        # Two recent messages (1h ago) + one 30h-old message outside the 24h initial lookback.
+        gmail.add(
+            make_candidate(
+                "msg_recent_1",
+                thread_id="thr_r1",
+                sender="alice@utmist.ca",
+                outer_message_id="<r1@utmist.ca>",
+                received_at=t0 - timedelta(hours=1),
+            )
+        )
+        gmail.add(
+            make_candidate(
+                "msg_recent_2",
+                thread_id="thr_r2",
+                sender="bob@utmist.ca",
+                outer_message_id="<r2@utmist.ca>",
+                received_at=t0 - timedelta(hours=1),
+            )
+        )
+        gmail.add(
+            make_candidate(
+                "msg_old_30h",
+                thread_id="thr_o30",
+                sender="alice@utmist.ca",
+                outer_message_id="<o30@utmist.ca>",
+                received_at=t0 - timedelta(hours=30),
+            )
+        )
+
+        # Batch 1 processes 1 message; batch 2 finishes the scan.
+        b1 = svc.poll(limit=1, max_pages=1, actor="email-poller")
+        assert b1.accepted == 1 and b1.complete is False
+        b2 = svc.poll(limit=10, max_pages=5, page_token=b1.next_page_token, actor="email-poller")
+        assert b2.accepted == 1 and b2.complete is True
+
+        expected_epoch = int((t0 - timedelta(hours=24)).timestamp())
+        assert [c["after_epoch_s"] for c in gmail.list_calls] == [expected_epoch, expected_epoch]
+        assert not svc.storage.is_email_message_processed(MAILBOX, "msg_old_30h")
+
+    def test_due_notification_ids_are_bounded_without_hydrating_all_submissions(
+        self, email_flow, monkeypatch
+    ):
+        svc, gmail, _, clock = email_flow
+        now = clock()
+        # Create 3 accepted submissions whose receipts are already sent (not due).
+        for idx in range(3):
+            gmail.add(
+                make_candidate(
+                    f"msg_sent_{idx}",
+                    thread_id=f"thr_s_{idx}",
+                    sender="alice@utmist.ca",
+                    outer_message_id=f"<s-{idx}@utmist.ca>",
+                )
+            )
+        svc.poll(actor="email-poller")
+        assert svc.storage.list_due_email_submission_ids(now=now, limit=10) == []
+
+        # Create 2 pending-receipt submissions (gmail fails send so they stay pending/due later).
+        gmail.fail_send = GmailError("gmail_403", uncertain=False)
+        for idx in range(2):
+            gmail.add(
+                make_candidate(
+                    f"msg_due_{idx}",
+                    thread_id=f"thr_due_{idx}",
+                    sender="bob@utmist.ca",
+                    outer_message_id=f"<due-{idx}@utmist.ca>",
+                )
+            )
+        svc.poll(actor="email-poller")
+        # Not due yet because backoff pushed next_attempt_at into the future.
+        assert svc.storage.list_due_email_submission_ids(now=now, limit=10) == []
+
+        # Advance past backoff: limit=1 returns exactly 1 due ID.
+        clock.advance(minutes=2)
+        due_one = svc.storage.list_due_email_submission_ids(now=clock(), limit=1)
+        due_all = svc.storage.list_due_email_submission_ids(now=clock(), limit=10)
+        assert len(due_one) == 1
+        assert len(due_all) == 2
+
+        # retry_due_notifications must NOT call list_email_submissions().
+        def forbid_full_list(*_args, **_kwargs):
+            raise AssertionError("retry_due_notifications must not load all submissions")
+
+        monkeypatch.setattr(svc.storage, "list_email_submissions", forbid_full_list)
+        gmail.fail_send = None
+        svc.retry_due_notifications(limit=1, actor="email-poller")
+        assert len(svc.storage.list_due_email_submission_ids(now=clock(), limit=10)) == 1

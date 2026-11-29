@@ -922,8 +922,13 @@ payloads or credentials. See the [platform rollout](../../../docs/RAILWAY-DEPLOY
 5. Deploy a dedicated cron service using
    `/services/documentation-system/railway.email-poll.json` with `DOCS_BASE_URL`,
    `DOCS_API_KEY`, and secret `EMAIL_POLL_MONITOR_URL` (no database or Google
-   credentials on the runner). Staging defaults to `0 * * * *` (hourly) so Neon
-   Postgres can sleep when idle; configure production as `*/5 * * * *` when
-   activating production rollout. PR previews remain disabled.
+   credentials on the runner). Staging defaults to `0 * * * *` (hourly) with
+   `python -m src.email_poll --require-monitor` so Neon Postgres can sleep when
+   idle. Outside `staging`, `railway.email-poll.json` defaults to a disabled
+   placeholder command that exits 0 without polling; when activating production
+   rollout, set **both** the start command (`python -m src.email_poll --require-monitor`)
+   and the schedule (`*/5 * * * *`) — either via an `environments.production`
+   block in `railway.email-poll.json` or in the Railway production service
+   settings. PR previews remain disabled.
 6. For stuck-guard recovery after confirming the old runner and API call have
    stopped, release the exact run UUID with `DELETE /email-submissions/poll-runs/{run_id}`.

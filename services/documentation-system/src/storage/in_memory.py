@@ -23,7 +23,7 @@ from src.content import content_hash
 from src.google_identity import google_file_id
 from src.retrieval import candidate_limit, fuse, keyword_density, validate_search
 from src.storage.chunks import validate_chunks_for_content, validate_doc_chunks
-from contracts.email import EmailSubmission
+from contracts.email import EmailInboxState, EmailSubmission
 from contracts.meeting import MeetingRecord
 from src.storage.email import changed_email_submission
 from src.storage.meeting import changed, catalog_values
@@ -57,7 +57,7 @@ class InMemoryStorageAdapter:
         self._email_poll_lock = Lock()
         self._email_poll_run: UUID | None = None
         self._email_lock = Lock()
-        self._email_watermarks: dict[str, datetime] = {}
+        self._email_inbox_states: dict[str, EmailInboxState] = {}
         self._email_processed: dict[tuple[str, str], tuple[str, datetime, UUID | None]] = {}
         self._email_submissions: dict[UUID, EmailSubmission] = {}
         self._email_outbound_sends: list[tuple[UUID, datetime]] = []
@@ -239,15 +239,34 @@ class InMemoryStorageAdapter:
             self._email_poll_run = None
             return True
 
+    def get_email_inbox_state(self, mailbox_identity: str) -> EmailInboxState | None:
+        with self._email_lock:
+            state = self._email_inbox_states.get(mailbox_identity)
+            return state.model_copy(deep=True) if state is not None else None
+
+    def save_email_inbox_state(self, state: EmailInboxState, *, actor: str) -> None:
+        with self._email_lock:
+            self._email_inbox_states[state.mailbox_identity] = state.model_copy(deep=True)
+
     def get_email_inbox_watermark(self, mailbox_identity: str) -> datetime | None:
         with self._email_lock:
-            return self._email_watermarks.get(mailbox_identity)
+            state = self._email_inbox_states.get(mailbox_identity)
+            return state.watermark_at if state is not None else None
 
     def set_email_inbox_watermark(
         self, mailbox_identity: str, watermark_at: datetime, *, actor: str
     ) -> None:
         with self._email_lock:
-            self._email_watermarks[mailbox_identity] = watermark_at
+            existing = self._email_inbox_states.get(mailbox_identity)
+            if existing is None:
+                self._email_inbox_states[mailbox_identity] = EmailInboxState(
+                    mailbox_identity=mailbox_identity,
+                    watermark_at=watermark_at,
+                )
+            else:
+                self._email_inbox_states[mailbox_identity] = existing.model_copy(
+                    update={"watermark_at": watermark_at}
+                )
 
     def is_email_message_processed(self, mailbox_identity: str, gmail_message_id: str) -> bool:
         with self._email_lock:
@@ -311,6 +330,30 @@ class InMemoryStorageAdapter:
                 and (receipt_status is None or s.receipt_status == receipt_status)
             ]
         return sorted(items, key=lambda s: (s.created_at, s.submission_id))
+
+    def list_due_email_submission_ids(self, *, now: datetime, limit: int) -> list[UUID]:
+        if limit <= 0:
+            return []
+
+        def _due(sub: EmailSubmission) -> bool:
+            if sub.next_attempt_at is not None and sub.next_attempt_at > now:
+                return False
+            receipt_due = sub.receipt_status in {"pending", "uncertain"} or (
+                sub.receipt_status == "sending"
+                and (sub.receipt_lease_until is None or sub.receipt_lease_until <= now)
+            )
+            failure_due = sub.failure_notice_status in {"pending", "uncertain"} or (
+                sub.failure_notice_status == "sending"
+                and (
+                    sub.failure_notice_lease_until is None or sub.failure_notice_lease_until <= now
+                )
+            )
+            return receipt_due or failure_due
+
+        with self._email_lock:
+            due = [s for s in self._email_submissions.values() if _due(s)]
+        due.sort(key=lambda s: (s.created_at, s.submission_id))
+        return [s.submission_id for s in due[:limit]]
 
     def change_email_submission(
         self,

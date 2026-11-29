@@ -297,6 +297,10 @@ email_inbox_state = Table(
     metadata,
     Column("mailbox_identity", Text, primary_key=True),
     Column("watermark_at", DateTime(timezone=True), nullable=False),
+    Column("scan_after_at", DateTime(timezone=True), nullable=True),
+    Column("scan_started_at", DateTime(timezone=True), nullable=True),
+    Column("scan_page_token", Text, nullable=True),
+    Column("scan_had_failures", Boolean, nullable=False, server_default=text("false")),
     Column("updated_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
     Column("updated_by", Text, nullable=False),
 )

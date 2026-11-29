@@ -16,7 +16,7 @@ from contracts.types import (
     SourceGrant,
 )
 from contracts.visibility import ActorContext, RetrievalContext, SEE_ALL
-from contracts.email import EmailSubmission
+from contracts.email import EmailInboxState, EmailSubmission
 from contracts.meeting import MeetingRecord
 from contracts.fetcher import FetchResult
 
@@ -148,6 +148,14 @@ class StorageAdapter(Protocol):
         """Release only a matching email-poller owner; False leaves current owner."""
         ...
 
+    def get_email_inbox_state(self, mailbox_identity: str) -> EmailInboxState | None:
+        """Persisted watermark and in-progress scan continuation for mailbox_identity."""
+        ...
+
+    def save_email_inbox_state(self, state: EmailInboxState, *, actor: str) -> None:
+        """Upsert the mailbox watermark and in-progress scan continuation."""
+        ...
+
     def get_email_inbox_watermark(self, mailbox_identity: str) -> datetime | None:
         """Last clean completed scan watermark for mailbox_identity, or None."""
         ...
@@ -195,6 +203,10 @@ class StorageAdapter(Protocol):
         receipt_status: str | None = None,
     ) -> list[EmailSubmission]:
         """Detached submissions in (created_at, submission_id) order."""
+        ...
+
+    def list_due_email_submission_ids(self, *, now: datetime, limit: int) -> list[UUID]:
+        """Bounded submission IDs with a due receipt or failure-notice slot."""
         ...
 
     def change_email_submission(
