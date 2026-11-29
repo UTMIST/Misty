@@ -286,8 +286,23 @@ test('denied recording start never enters capture and a failed transport start h
   const command = { auth: 'linked', subcommands: [{ name: 'start' }] };
   const denied = await runRecordAction(request, appContext, command);
   assert.ok(denied.ephemeral);
+  const deniedRecords = lines.splice(0).map(JSON.parse);
+  assert.deepEqual(
+    deniedRecords.map((r) => r.event_name),
+    ['record.saved_requested', 'capture.start_denied'],
+  );
+  assert.equal(deniedRecords[0].trace_id, deniedRecords[1].trace_id);
+  assert.ok(!JSON.stringify(deniedRecords).includes('fixture'));
+  await runRecordAction({ ...request, subcommand: 'status' }, appContext, command);
   assert.deepEqual(lines, []);
   admitted = true;
+  await runRecordAction({ ...request, voiceChannel: null, save: false }, appContext, command);
+  const noVoice = lines.splice(0).map(JSON.parse);
+  assert.deepEqual(
+    noVoice.map((r) => r.event_name),
+    ['record.pdf_requested', 'capture.start_denied'],
+  );
+  assert.notEqual(deniedRecords[0].trace_id, noVoice[0].trace_id);
   await assert.rejects(
     runRecordAction({ ...request, propagateErrors: true }, appContext, command),
     /Recording start failed/,

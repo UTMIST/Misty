@@ -12,6 +12,7 @@ const events = new Set([
   'record.saved_requested',
   'record.pdf_requested',
   'capture.started',
+  'capture.start_denied',
   'capture.start_failed',
   'capture.stop_requested',
   'capture.empty_channel',

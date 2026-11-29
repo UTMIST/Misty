@@ -21,12 +21,21 @@ export function createMeetingSurface({
 }) {
   const sessions = new Map();
 
+  function noteStartDenied(save = true) {
+    const trace = beginTrace?.();
+    trace?.mark(save ? 'record.saved_requested' : 'record.pdf_requested');
+    trace?.mark('capture.start_denied');
+  }
+
   // `requesterId` is the Discord user id of whoever started the recording. It's
   // stored on the session (not read off the stopping interaction) so the
   // minutes always @-mention the person who asked for them -- including when
   // the recording ends via auto-stop, where there's no interaction at all.
   async function start(request) {
-    if (sessions.has(request.guildId)) return { status: 'already-recording' };
+    if (sessions.has(request.guildId)) {
+      noteStartDenied(request.save);
+      return { status: 'already-recording' };
+    }
 
     const sessionId = genId();
     const trace = beginTrace?.(sessionId);
@@ -382,5 +391,5 @@ export function createMeetingSurface({
     return { status: 'answered', response, meetingName };
   }
 
-  return { start, status, stop, activeSession, updateVoiceChannel, qna };
+  return { start, noteStartDenied, status, stop, activeSession, updateVoiceChannel, qna };
 }
