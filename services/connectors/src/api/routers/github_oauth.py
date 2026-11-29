@@ -20,7 +20,13 @@ def _call(fn):
     except GitHubOAuthError as e:
         code = (
             503
-            if str(e) in ("not_configured", "vault_unavailable", "directory_unavailable")
+            if str(e)
+            in (
+                "not_configured",
+                "vault_unavailable",
+                "directory_unavailable",
+                "github_unavailable",
+            )
             else 409
         )
         raise HTTPException(code, str(e), headers={"Cache-Control": "no-store"}) from None
@@ -103,6 +109,8 @@ async def verified_revocation(request: Request):
         raise HTTPException(401, "invalid signature")
     try:
         payload = json.loads(body)
+        if not isinstance(payload, dict):
+            raise ValueError()
         if (
             request.headers.get("X-GitHub-Event") == "github_app_authorization"
             and payload.get("action") == "revoked"
@@ -110,16 +118,17 @@ async def verified_revocation(request: Request):
             github_id = payload["sender"]["id"]
             if not isinstance(github_id, int) or github_id <= 0:
                 raise ValueError()
-            return github_id
+            delivery = request.headers.get("X-GitHub-Delivery", "")
+            if not delivery or len(delivery) > 200:
+                raise ValueError()
+            return github_id, delivery
     except (ValueError, KeyError, TypeError):
         raise HTTPException(422, "invalid event") from None
     return None
 
 
 @router.post("/revoked")
-async def revoked(
-    github_id: int | None = Depends(verified_revocation), service=Depends(get_github_linking)
-):
-    if github_id is not None:
-        await run_in_threadpool(_call, lambda: service.revoked(github_id))
+async def revoked(event=Depends(verified_revocation), service=Depends(get_github_linking)):
+    if event is not None:
+        await run_in_threadpool(_call, lambda: service.revoked(*event))
     return Response(status_code=204)

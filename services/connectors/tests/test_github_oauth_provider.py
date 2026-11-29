@@ -53,3 +53,34 @@ def test_vendor_error_never_reaches_exception_text():
     with pytest.raises(GitHubOAuthError) as error:
         p.exchange("code", "verifier")
     assert "SECRET" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "status,code",
+    [
+        (401, "reauthorization_required"),
+        (403, "github_unavailable"),
+        (429, "github_unavailable"),
+        (503, "github_unavailable"),
+    ],
+)
+def test_profile_separates_revocation_from_dependency_failure(status, code):
+    provider = GitHubOAuth(
+        client_id="id",
+        client_secret="secret",
+        callback_url="https://callback.example",
+        client=httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(status))),
+    )
+    with pytest.raises(GitHubOAuthError, match=code):
+        provider.profile("token")
+
+
+def test_revocation_422_is_uncertain():
+    provider = GitHubOAuth(
+        client_id="id",
+        client_secret="secret",
+        callback_url="https://callback.example",
+        client=httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(422))),
+    )
+    with pytest.raises(GitHubOAuthError, match="github_revocation_pending"):
+        provider.revoke("token")

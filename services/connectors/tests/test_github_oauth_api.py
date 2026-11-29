@@ -25,8 +25,8 @@ class Service:
         self.calls.append((state, code))
         return {"confirmation_code": "browser-only-completion"}
 
-    def revoked(self, github_id):
-        self.calls.append(github_id)
+    def revoked(self, github_id, delivery):
+        self.calls.append((github_id, delivery))
 
 
 def test_auth_callback_and_signed_revocation(monkeypatch):
@@ -68,13 +68,20 @@ def test_auth_callback_and_signed_revocation(monkeypatch):
             client.post("/github/oauth/revoked", content=data, headers=headers).status_code == 401
         )
         assert 77 not in service.calls
+        headers["X-GitHub-Delivery"] = "delivery-1"
         headers["X-Hub-Signature-256"] = (
             "sha256=" + hmac.new(b"webhook-secret", data, hashlib.sha256).hexdigest()
         )
         assert (
             client.post("/github/oauth/revoked", content=data, headers=headers).status_code == 204
         )
-        assert 77 in service.calls
+        assert (77, "delivery-1") in service.calls
+        before = list(service.calls)
+        headers.pop("X-GitHub-Delivery")
+        assert (
+            client.post("/github/oauth/revoked", content=data, headers=headers).status_code == 422
+        )
+        assert service.calls == before
 
 
 def test_callback_access_logging_redacts_codes_and_state():

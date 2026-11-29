@@ -64,7 +64,8 @@ class GitHubVault:
 
     @contextmanager
     def transaction(self):
-        # BEGIN IMMEDIATE also serializes refreshes, callbacks and unlink across processes.
+        # BEGIN IMMEDIATE serializes individual vault transactions. Lifecycle calls
+        # use one owning worker and its process lock across durable checkpoints.
         # All external calls have finite timeouts; no transaction is shared between threads.
         conn = sqlite3.connect(self.path, timeout=5)
         try:

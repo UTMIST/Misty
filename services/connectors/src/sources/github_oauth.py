@@ -31,8 +31,10 @@ class GitHubOAuth:
     def _json(self, method, url, **kwargs):
         try:
             with self.client.stream(method, url, **kwargs) as r:
+                if method == "GET" and r.status_code == 401:
+                    raise GitHubOAuthError("reauthorization_required")
                 if r.status_code not in (200, 201):
-                    raise GitHubOAuthError("github_authorization_failed")
+                    raise GitHubOAuthError("github_unavailable")
                 chunks = bytearray()
                 for chunk in r.iter_bytes():
                     chunks.extend(chunk)
@@ -45,7 +47,7 @@ class GitHubOAuth:
                     raise GitHubOAuthError("github_response_invalid")
                 return data
         except (httpx.HTTPError, ValueError):
-            raise GitHubOAuthError("github_authorization_failed") from None
+            raise GitHubOAuthError("github_unavailable") from None
 
     def _tokens(self, fields):
         data = self._json(
@@ -109,7 +111,7 @@ class GitHubOAuth:
                 auth=(self.client_id, self.client_secret),
                 json={"access_token": token},
             )
-            if r.status_code not in (204, 404, 422):
+            if r.status_code not in (204, 404):
                 raise GitHubOAuthError("github_revocation_pending")
         except httpx.HTTPError:
             raise GitHubOAuthError("github_revocation_pending") from None

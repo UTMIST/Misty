@@ -4,7 +4,10 @@ import base64
 import hashlib
 import hmac
 import secrets
+import threading
 import time
+from functools import wraps
+from uuid import uuid4
 
 from contracts.github_oauth import (
     GitHubCredentialVault,
@@ -12,6 +15,8 @@ from contracts.github_oauth import (
     GitHubOAuthError,
     GitHubOAuthProvider,
 )
+
+LEGACY_GENERATION = "00000000-0000-0000-0000-000000000000"
 
 
 def challenge(verifier):
@@ -24,6 +29,17 @@ def state_key(state):
     return "state:" + hashlib.sha256(state.encode()).hexdigest()
 
 
+def serialized(fn):
+    @wraps(fn)
+    def call(self, *args, **kwargs):
+        # One worker owns this vault. Keep split durable transactions serialized
+        # while allowing the refresh marker to commit before the external call.
+        with self._lock:
+            return fn(self, *args, **kwargs)
+
+    return call
+
+
 class GitHubLinking:
     def __init__(
         self,
@@ -34,13 +50,28 @@ class GitHubLinking:
         clock=time.time,
     ):
         self.vault, self.provider, self.directory, self.clock = vault, provider, directory, clock
+        self._lock = threading.RLock()
+
+    def _generations(self, row):
+        return row.get("directory_generations", [LEGACY_GENERATION])
+
+    def _terminal(self, row, status):
+        result = dict(
+            generation=row.get("generation", 0) + 1,
+            status=status,
+            directory_generations=self._generations(row),
+            directory_cleanup_pending=True,
+        )
+        if status != "unlinked" and row.get("github_id"):
+            result["github_id"] = row["github_id"]
+        return result
 
     def _cleanup_directory(self, tx, person_id, row):
-        # The durable terminal state is also a cleanup marker for older vault rows.
         if row.get("status") in ("unlinked", "revoked", "reauthorization_required") and row.get(
             "directory_cleanup_pending", True
         ):
-            self.directory.unlink(person_id)
+            for generation in self._generations(row):
+                self.directory.unlink(person_id, generation)
             row["directory_cleanup_pending"] = False
             tx.set("person:" + person_id, row)
 
@@ -50,11 +81,11 @@ class GitHubLinking:
             if row:
                 self._cleanup_directory(tx, person_id, row)
 
+    @serialized
     def start(self, person_id, discord_id):
         self.directory.validate(person_id, discord_id)
         state, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(48)
         with self.vault.transaction() as tx:
-            # Remove expired states and replace this person's prior pending link.
             for key in tx.keys("state:"):
                 row = tx.get(key)
                 if row["expires_at"] <= self.clock() or row["person_id"] == person_id:
@@ -62,7 +93,11 @@ class GitHubLinking:
             if len(tx.keys("state:")) >= 1000:
                 raise GitHubOAuthError("link_capacity_reached")
             current = tx.get("person:" + person_id) or {"generation": 0}
+            if current.get("status") in ("awaiting_confirmation", "refreshing"):
+                current = self._terminal(current, "reauthorization_required")
             self._cleanup_directory(tx, person_id, current)
+            current["generation"] += 1
+            tx.set("person:" + person_id, current)
             tx.set(
                 state_key(state),
                 dict(
@@ -77,8 +112,8 @@ class GitHubLinking:
             authorize_url=self.provider.authorize_url(state, challenge(verifier)), expires_in=300
         )
 
+    @serialized
     def callback(self, state, code):
-        # Consume in its own committed transaction, even on expired/error callbacks.
         with self.vault.transaction() as tx:
             pending = tx.get(state_key(state))
             tx.delete(state_key(state))
@@ -97,15 +132,17 @@ class GitHubLinking:
             for key in tx.keys("person:"):
                 other = tx.get(key)
                 if (
-                    other.get("status") == "awaiting_confirmation"
-                    and other["confirmation_expires_at"] <= self.clock()
+                    key != "person:" + person_id
+                    and other.get("github_id") == profile["github_id"]
+                    and not (
+                        other.get("status") == "awaiting_confirmation"
+                        and other["confirmation_expires_at"] <= self.clock()
+                    )
                 ):
-                    tx.set(key, dict(generation=other["generation"] + 1, status="unlinked"))
-                    continue
-                if key != "person:" + person_id and other.get("github_id") == profile["github_id"]:
                     raise GitHubOAuthError("github_account_already_linked")
             self.directory.validate(person_id, discord_id)
             confirmation = secrets.token_urlsafe(24)
+            link_generation = str(uuid4())
             tx.set(
                 "person:" + person_id,
                 dict(
@@ -113,6 +150,10 @@ class GitHubLinking:
                     **profile,
                     discord_id=discord_id,
                     generation=old["generation"] + 1,
+                    link_generation=link_generation,
+                    directory_generations=list(
+                        dict.fromkeys([*self._generations(old), link_generation])
+                    ),
                     status="awaiting_confirmation",
                     confirmation_digest=hashlib.sha256(confirmation.encode()).hexdigest(),
                     confirmation_expires_at=self.clock() + 300,
@@ -121,9 +162,10 @@ class GitHubLinking:
             )
         return {"status": "awaiting_confirmation", "confirmation_code": confirmation}
 
+    @serialized
     def confirm(self, person_id, discord_id, code):
         self.directory.validate(person_id, discord_id)
-        failed = False
+        failure = None
         with self.vault.transaction() as tx:
             row = tx.get("person:" + person_id)
             if (
@@ -132,103 +174,158 @@ class GitHubLinking:
                 or row["discord_id"] != discord_id
             ):
                 raise GitHubOAuthError("confirmation_unavailable")
-            if row["confirmation_expires_at"] <= self.clock() or row["confirmation_attempts"] >= 5:
-                raise GitHubOAuthError("confirmation_expired")
-            row["confirmation_attempts"] += 1
-            if not hmac.compare_digest(
-                row["confirmation_digest"], hashlib.sha256(code.encode()).hexdigest()
+            if (
+                "link_generation" not in row
+                or row["confirmation_expires_at"] <= self.clock()
+                or row["confirmation_attempts"] >= 5
             ):
-                failed = True
-                tx.set("person:" + person_id, row)
+                row = self._terminal(row, "reauthorization_required")
+                failure = "confirmation_expired"
             else:
-                profile = self.provider.profile(row["access_token"])
-                if profile["github_id"] != row["github_id"]:
-                    raise GitHubOAuthError("github_identity_changed")
-                self.directory.verify(person_id, discord_id, **profile)
-                row.update(profile, status="linked")
-                for key in (
-                    "confirmation_digest",
-                    "confirmation_expires_at",
-                    "confirmation_attempts",
+                row["confirmation_attempts"] += 1
+                if not hmac.compare_digest(
+                    row["confirmation_digest"], hashlib.sha256(code.encode()).hexdigest()
                 ):
-                    row.pop(key)
-                tx.set("person:" + person_id, row)
-        if failed:
-            raise GitHubOAuthError("confirmation_invalid")
-        return {"status": "linked", "github_id": row["github_id"], "login": row["login"]}
-
-    def status(self, person_id, discord_id):
-        self.directory.validate(person_id, discord_id)
-        failure = None
-        with self.vault.transaction() as tx:
-            row = tx.get("person:" + person_id)
-            if not row or row.get("status") != "linked":
-                if row:
-                    self._cleanup_directory(tx, person_id, row)
-                return {"status": "unlinked" if not row else row.get("status", "unlinked")}
-            if row["discord_id"] != discord_id:
-                raise GitHubOAuthError("directory_binding_rejected")
-            try:
-                if row["expires_at"] <= self.clock() + 60:
-                    if row["refresh_expires_at"] <= self.clock():
-                        raise GitHubOAuthError("reauthorization_required")
-                    row.update(self.provider.refresh(row["refresh_token"]))
-                profile = self.provider.profile(row["access_token"])
-                if profile["github_id"] != row["github_id"]:
-                    raise GitHubOAuthError("github_identity_changed")
-                self.directory.verify(person_id, discord_id, **profile)
-                row.update(profile)
-            except GitHubOAuthError:
-                # Includes ambiguous refresh: never retry a potentially rotated token.
-                row = dict(
-                    github_id=row["github_id"],
-                    discord_id=discord_id,
-                    generation=row["generation"] + 1,
-                    status="reauthorization_required",
-                    directory_cleanup_pending=True,
-                )
-                failure = True
+                    failure = "confirmation_invalid"
+                else:
+                    profile = self.provider.profile(row["access_token"])
+                    if profile["github_id"] != row["github_id"]:
+                        raise GitHubOAuthError("github_identity_changed")
+                    self.directory.verify(
+                        person_id, discord_id, **profile, generation=row["link_generation"]
+                    )
+                    row.update(
+                        profile, status="linked", directory_generations=[row["link_generation"]]
+                    )
+                    for key in (
+                        "confirmation_digest",
+                        "confirmation_expires_at",
+                        "confirmation_attempts",
+                    ):
+                        row.pop(key)
             tx.set("person:" + person_id, row)
         if failure:
-            self._retry_directory_cleanup(person_id)
-            return {"status": "reauthorization_required"}
+            if failure == "confirmation_expired":
+                self._retry_directory_cleanup(person_id)
+            raise GitHubOAuthError(failure)
         return {"status": "linked", "github_id": row["github_id"], "login": row["login"]}
 
+    def _retire(self, person_id, row, status):
+        with self.vault.transaction() as tx:
+            tx.set("person:" + person_id, self._terminal(row, status))
+        self._retry_directory_cleanup(person_id)
+        return {"status": status}
+
+    @serialized
+    def status(self, person_id, discord_id):
+        self.directory.validate(person_id, discord_id)
+        with self.vault.transaction() as tx:
+            row = tx.get("person:" + person_id)
+        if row and (
+            row.get("status") == "refreshing"
+            or (
+                row.get("status") == "awaiting_confirmation"
+                and ("link_generation" not in row or row["confirmation_expires_at"] <= self.clock())
+            )
+        ):
+            return self._retire(person_id, row, "reauthorization_required")
+        if not row or row.get("status") != "linked":
+            self._retry_directory_cleanup(person_id)
+            return {"status": "unlinked" if not row else row.get("status", "unlinked")}
+        if row["discord_id"] != discord_id:
+            raise GitHubOAuthError("directory_binding_rejected")
+        if row["expires_at"] <= self.clock() + 60:
+            if row["refresh_expires_at"] <= self.clock():
+                return self._retire(person_id, row, "reauthorization_required")
+            # Persist uncertainty BEFORE consuming a single-use refresh token.
+            with self.vault.transaction() as tx:
+                tx.set(
+                    "person:" + person_id,
+                    dict(
+                        status="refreshing",
+                        generation=row["generation"],
+                        github_id=row["github_id"],
+                        directory_generations=self._generations(row),
+                    ),
+                )
+            try:
+                tokens = self.provider.refresh(row["refresh_token"])
+            except GitHubOAuthError:
+                return self._retire(person_id, row, "reauthorization_required")
+            row.update(tokens)
+            # A later profile/directory outage must never roll this rotation back.
+            with self.vault.transaction() as tx:
+                tx.set("person:" + person_id, row)
+        try:
+            profile = self.provider.profile(row["access_token"])
+            if profile["github_id"] != row["github_id"]:
+                raise GitHubOAuthError("github_identity_changed")
+        except GitHubOAuthError as error:
+            if str(error) not in ("reauthorization_required", "github_identity_changed"):
+                raise
+            return self._retire(person_id, row, "reauthorization_required")
+        generation = row.get("link_generation", LEGACY_GENERATION)
+        self.directory.verify(person_id, discord_id, **profile, generation=generation)
+        row.update(profile)
+        with self.vault.transaction() as tx:
+            tx.set("person:" + person_id, row)
+        return {"status": "linked", "github_id": row["github_id"], "login": row["login"]}
+
+    @serialized
     def unlink(self, person_id, discord_id):
         self.directory.validate(person_id, discord_id)
-        # Clear locally before remote cleanup, including all pending callbacks.
         with self.vault.transaction() as tx:
             old = tx.get("person:" + person_id) or {"generation": 0}
-            tx.set(
-                "person:" + person_id,
-                dict(
-                    generation=old["generation"] + 1,
-                    status="unlinked",
-                    directory_cleanup_pending=True,
-                ),
-            )
+            tx.set("person:" + person_id, self._terminal(old, "unlinked"))
+            for key in tx.keys("state:"):
+                if tx.get(key)["person_id"] == person_id:
+                    tx.delete(key)
+        remote = "complete"
         try:
             self._retry_directory_cleanup(person_id)
         finally:
             if old.get("access_token"):
-                self.provider.revoke(old["access_token"])
-        return {"status": "unlinked"}
+                try:
+                    self.provider.revoke(old["access_token"])
+                except GitHubOAuthError:
+                    remote = "pending"
+        return {"status": "unlinked", "remote_revocation": remote}
 
-    def revoked(self, github_id):
-        affected = []
+    @serialized
+    def revoked(self, github_id, delivery_id):
+        delivery_key = "delivery:" + hashlib.sha256(delivery_id.encode()).hexdigest()
         with self.vault.transaction() as tx:
-            for key in tx.keys("person:"):
+            if tx.get(delivery_key):
+                return
+            keys = tx.keys("person:")
+        for key in keys:
+            with self.vault.transaction() as tx:
                 row = tx.get(key)
-                if row.get("github_id") == github_id:
-                    tx.set(
-                        key,
-                        dict(
-                            github_id=github_id,
-                            generation=row["generation"] + 1,
-                            status="revoked",
-                            directory_cleanup_pending=True,
-                        ),
-                    )
-                    affected.append(key.split(":", 1)[1])
-        for person_id in affected:
-            self._retry_directory_cleanup(person_id)
+            if row.get("github_id") != github_id:
+                continue
+            person_id = key.split(":", 1)[1]
+            if row.get("status") == "refreshing":
+                self._retire(person_id, row, "reauthorization_required")
+                continue
+            if row.get("status") in ("revoked", "reauthorization_required"):
+                self._retry_directory_cleanup(person_id)
+                continue
+            if row.get("status") == "linked" and row["expires_at"] <= self.clock() + 60:
+                # An expired access token alone cannot identify a revoked grant.
+                self.status(person_id, row["discord_id"])
+                continue
+            # GitHub sends an account ID, not a grant ID. Validate the CURRENT
+            # token before applying a delayed/replayed event to a newer grant.
+            try:
+                self.provider.profile(row["access_token"])
+            except GitHubOAuthError as error:
+                if str(error) != "reauthorization_required":
+                    raise  # dependency failure is not proof of revocation
+                self._retire(person_id, row, "revoked")
+        with self.vault.transaction() as tx:
+            for key in tx.keys("delivery:"):
+                if tx.get(key)["expires_at"] <= self.clock():
+                    tx.delete(key)
+            if len(tx.keys("delivery:")) >= 10000:
+                raise GitHubOAuthError("link_capacity_reached")
+            tx.set(delivery_key, {"expires_at": self.clock() + 7 * 86400})

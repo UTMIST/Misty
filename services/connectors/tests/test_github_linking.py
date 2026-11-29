@@ -14,6 +14,7 @@ class Provider:
     login = "before-rename"
     failure = False
     calls = 0
+    clock = staticmethod(lambda: 1000)
 
     def authorize_url(self, state, challenge):
         return f"https://github.com/login/oauth/authorize?state={state}&code_challenge={challenge}"
@@ -23,8 +24,8 @@ class Provider:
         return dict(
             access_token="VERY-SECRET-ACCESS",
             refresh_token="VERY-SECRET-REFRESH",
-            expires_at=2000,
-            refresh_expires_at=3000,
+            expires_at=self.clock() + 1000,
+            refresh_expires_at=self.clock() + 2000,
         )
 
     def profile(self, token):
@@ -61,10 +62,11 @@ class Directory:
             raise GitHubOAuthError("github_account_already_linked")
         self.records[person_id] = profile
 
-    def unlink(self, person_id):
+    def unlink(self, person_id, generation):
         if self.cleanup_failure:
             raise GitHubOAuthError("directory_unavailable")
-        self.records.pop(person_id, None)
+        if self.records.get(person_id, {}).get("generation") == generation:
+            self.records.pop(person_id, None)
 
 
 @pytest.fixture
@@ -73,6 +75,7 @@ def system(tmp_path):
     key = Fernet.generate_key().decode()
     vault = GitHubVault(str(path), key)
     provider, directory, now = Provider(), Directory(), [1000]
+    provider.clock = lambda: now[0]
     service = GitHubLinking(vault, provider, directory, clock=lambda: now[0])
     return service, provider, directory, now, path, key
 
@@ -136,7 +139,7 @@ def test_binding_change_and_unlink_cancel_pending_callback(system):
     directory.valid = True
     state = begin(service, person)
     service.unlink(person, "123")
-    with pytest.raises(GitHubOAuthError, match="binding_changed"):
+    with pytest.raises(GitHubOAuthError, match="expired_or_consumed"):
         service.callback(state, "code")
     assert not directory.records
 
@@ -151,7 +154,8 @@ def test_refresh_failure_and_revocation_remove_verified_identity(system):
     assert not directory.records
     provider.failure = False
     link(service, person)
-    service.revoked(77)
+    provider.failure = True
+    service.revoked(77, "delivery-1")
     assert service.status(person, "123")["status"] == "revoked"
     assert not directory.records
 
@@ -186,7 +190,8 @@ def test_directory_cleanup_survives_outage_and_restart(system, operation, recove
             provider.failure = True
             service.status(person, "123")
         else:
-            service.revoked(77)
+            provider.failure = True
+            service.revoked(77, "delivery-1")
     assert person in directory.records
     with service.vault.transaction() as tx:
         row = tx.get("person:" + person)
@@ -229,3 +234,217 @@ def test_delayed_cleanup_does_not_delete_a_new_confirmed_link(system):
     service._retry_directory_cleanup(person)
     assert directory.records[person]["github_id"] == 77
     assert service.status(person, "123")["status"] == "linked"
+
+
+@pytest.mark.parametrize("rotated", [False, True])
+@pytest.mark.parametrize("site", ["directory", "profile"])
+def test_dependency_outage_preserves_link_and_rotated_credentials(
+    system, monkeypatch, rotated, site
+):
+    service, provider, directory, now, path, key = system
+    person = str(uuid4())
+    link(service, person)
+    if rotated:
+        now[0] = 1990
+
+        def refresh(token):
+            assert token == "VERY-SECRET-REFRESH"
+            return dict(
+                access_token="rotated",
+                refresh_token="new-refresh",
+                expires_at=5000,
+                refresh_expires_at=6000,
+            )
+
+        monkeypatch.setattr(provider, "refresh", refresh)
+    target, method = (directory, "verify") if site == "directory" else (provider, "profile")
+    original = getattr(target, method)
+
+    def unavailable(*args, **kwargs):
+        raise GitHubOAuthError("directory_unavailable")
+
+    monkeypatch.setattr(target, method, unavailable)
+    with pytest.raises(GitHubOAuthError, match="directory_unavailable"):
+        service.status(person, "123")
+    with service.vault.transaction() as tx:
+        row = tx.get("person:" + person)
+        assert row["status"] == "linked"
+        assert row["access_token"] == ("rotated" if rotated else "VERY-SECRET-ACCESS")
+    assert person in directory.records
+    monkeypatch.setattr(target, method, original)
+    assert service.status(person, "123")["status"] == "linked"
+
+
+def test_transient_profile_failure_preserves_credentials(system, monkeypatch):
+    service, provider, directory, now, path, key = system
+    person = str(uuid4())
+    link(service, person)
+
+    def unavailable(token):
+        raise GitHubOAuthError("github_unavailable")
+
+    monkeypatch.setattr(provider, "profile", unavailable)
+    with pytest.raises(GitHubOAuthError, match="github_unavailable"):
+        service.status(person, "123")
+    with service.vault.transaction() as tx:
+        assert tx.get("person:" + person)["access_token"] == "VERY-SECRET-ACCESS"
+    assert person in directory.records
+
+
+def test_replacement_start_invalidates_old_confirmation_and_expiry_is_terminal(system):
+    service, provider, directory, now, path, key = system
+    person = str(uuid4())
+    old = service.callback(begin(service, person), "code")
+    state = begin(service, person)
+    with pytest.raises(GitHubOAuthError, match="confirmation_unavailable"):
+        service.confirm(person, "123", old["confirmation_code"])
+    current = service.callback(state, "code")
+    now[0] += 301
+    assert service.status(person, "123")["status"] == "reauthorization_required"
+    with pytest.raises(GitHubOAuthError, match="confirmation_unavailable"):
+        service.confirm(person, "123", current["confirmation_code"])
+    with service.vault.transaction() as tx:
+        row = tx.get("person:" + person)
+        assert "access_token" not in row and "confirmation_digest" not in row
+
+
+def test_refresh_crash_is_durable_and_never_retries_consumed_token(system, monkeypatch):
+    service, provider, directory, now, path, key = system
+    person = str(uuid4())
+    link(service, person)
+    now[0] = 1990
+    attempts = []
+
+    def interrupted(token):
+        attempts.append(token)
+        raise SystemExit("simulate process exit after GitHub consumed token")
+
+    monkeypatch.setattr(provider, "refresh", interrupted)
+    with pytest.raises(SystemExit):
+        service.status(person, "123")
+    restarted = GitHubLinking(
+        GitHubVault(str(path), key), provider, directory, clock=lambda: now[0]
+    )
+    assert restarted.status(person, "123")["status"] == "reauthorization_required"
+    assert len(attempts) == 1 and person not in directory.records
+
+
+def test_delayed_and_replayed_revocation_preserves_new_grant(system, monkeypatch):
+    service, provider, directory, now, path, key = system
+    person = str(uuid4())
+    link(service, person)
+    provider.failure = True
+    service.revoked(77, "original")
+    provider.failure = False
+    link(service, person)
+    # Redelivery and a previously unseen old delivery both preserve a valid grant.
+    service.revoked(77, "original")
+    service.revoked(77, "delayed-old-event")
+    assert service.status(person, "123")["status"] == "linked"
+
+    def unavailable(token):
+        raise GitHubOAuthError("github_unavailable")
+
+    monkeypatch.setattr(provider, "profile", unavailable)
+    with pytest.raises(GitHubOAuthError, match="github_unavailable"):
+        service.revoked(77, "retry-me")
+    with service.vault.transaction() as tx:
+        assert tx.get("person:" + person)["status"] == "linked"
+    assert person in directory.records
+
+
+def test_remote_revocation_uncertain_does_not_restore_local_link(system, monkeypatch):
+    service, provider, directory, now, path, key = system
+    person = str(uuid4())
+    link(service, person)
+
+    def uncertain(token):
+        raise GitHubOAuthError("github_revocation_pending")
+
+    monkeypatch.setattr(provider, "revoke", uncertain)
+    assert service.unlink(person, "123") == {"status": "unlinked", "remote_revocation": "pending"}
+    assert person not in directory.records
+    with service.vault.transaction() as tx:
+        assert "access_token" not in tx.get("person:" + person)
+
+
+def test_delayed_delete_executing_after_reconnection_cannot_clear_new_link(system, monkeypatch):
+    service, provider, directory, now, path, key = system
+    person = str(uuid4())
+    link(service, person)
+    original_unlink = directory.unlink
+    delayed = []
+
+    def timeout(person_id, generation):
+        delayed.append((person_id, generation))
+        raise GitHubOAuthError("directory_unavailable")
+
+    monkeypatch.setattr(directory, "unlink", timeout)
+    with pytest.raises(GitHubOAuthError, match="directory_unavailable"):
+        service.unlink(person, "123")
+    monkeypatch.setattr(directory, "unlink", original_unlink)
+    link(service, person)
+    newer = directory.records[person]["generation"]
+    for person_id, generation in delayed:
+        original_unlink(person_id, generation)
+    assert directory.records[person]["generation"] == newer
+    assert service.status(person, "123")["status"] == "linked"
+
+
+def test_delayed_revocation_refreshes_expired_current_access_token(system, monkeypatch):
+    service, provider, directory, now, path, key = system
+    person = str(uuid4())
+    link(service, person)
+    now[0] = 1990
+
+    def refresh(token):
+        return dict(
+            access_token="fresh",
+            refresh_token="fresh-refresh",
+            expires_at=5000,
+            refresh_expires_at=6000,
+        )
+
+    def profile(token):
+        if token != "fresh":
+            raise GitHubOAuthError("reauthorization_required")
+        return dict(github_id=77, login="renewed")
+
+    monkeypatch.setattr(provider, "refresh", refresh)
+    monkeypatch.setattr(provider, "profile", profile)
+    service.revoked(77, "old-event")
+    assert service.status(person, "123")["login"] == "renewed"
+
+
+def test_revocation_deduplication_survives_restart(system, monkeypatch):
+    service, provider, directory, now, path, key = system
+    person = str(uuid4())
+    link(service, person)
+    provider.failure = True
+    service.revoked(77, "revoked-once")
+    provider.failure = False
+    link(service, person)
+    restarted = GitHubLinking(
+        GitHubVault(str(path), key), provider, directory, clock=lambda: now[0]
+    )
+
+    def must_not_call(token):
+        raise AssertionError("completed delivery must not touch the current grant")
+
+    monkeypatch.setattr(provider, "profile", must_not_call)
+    restarted.revoked(77, "revoked-once")
+    assert directory.records[person]["github_id"] == 77
+
+
+def test_upgrade_discards_legacy_pending_confirmation_safely(system):
+    service, provider, directory, now, path, key = system
+    person = str(uuid4())
+    result = service.callback(begin(service, person), "code")
+    with service.vault.transaction() as tx:
+        row = tx.get("person:" + person)
+        row.pop("link_generation")
+        row.pop("directory_generations")
+        tx.set("person:" + person, row)
+    with pytest.raises(GitHubOAuthError, match="confirmation_expired"):
+        service.confirm(person, "123", result["confirmation_code"])
+    assert service.status(person, "123")["status"] == "reauthorization_required"
