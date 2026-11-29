@@ -829,8 +829,16 @@ clean traversal, gaps, a continuation, and failure. Refresh records attempted
 documents, item failures and indexing failures. Only authenticated catalog and
 connector requests receive trace context. External heartbeat endpoints do not.
 
-After a refresh guard is successfully released, an enabled catalog emits one
-read-only aggregate over active Google documents from fetch-enabled sources.
+A successful refresh guard release schedules a best-effort aggregate over active
+Google documents from fetch-enabled sources. The API acknowledges the release
+without waiting for that query. One worker per API process uses a separate
+read-only PostgreSQL connection with a three-second connection timeout and a
+five-second statement timeout. While a query is running, only the latest
+pending release is kept. A superseded read emits an incomplete sample without
+counts. Shutdown discards pending work and lets the active worker close its
+connection. Each sample links to the release request and carries its attested
+traffic class. Counts describe the database when sampled after release; they
+are not a snapshot taken while the refresh guard was held.
 Content freshness uses the stored text's fetch time. Access freshness uses its
 last successful reconciliation, including revocation. Each compares against
 the configured refresh interval. Missing or future timestamps are unknown.

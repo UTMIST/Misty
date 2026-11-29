@@ -173,7 +173,8 @@ zero-hit searches. Failures, cancellations, and unknown outcomes each count
 toward total searches and are excluded from this rate.
 
 Select background traffic for scheduled catalog runs. The catalog measures content,
-index and access from the same owner-side database snapshot at guard release.
+index and access in one read after guard release. A newer release can supersede a
+slow pending sample. A failed, superseded or skipped read supplies no counts.
 The view reports the UTC sample time and its age at period end. An absent or failed
 sample, a sample at least 65 minutes old on the hourly schedule, or a newer
 finished run with no sample leaves current document state unknown. Incomplete

@@ -205,8 +205,8 @@ def _catalog(db, traffic, end):
         f"<p>Catalog summary at {escape(last['ts'])} · {age} min old at period end.</p>"
     )
     measures = json.loads(last["measures"])
-    # A newer *finished* refresh need not imply a missing summary: the API
-    # samples at guard release just before the runner emits its terminal event.
+    # Guard release schedules the sample. Its terminal may precede or follow
+    # the runner's completion, even when the sample belongs to that run.
     # Compare the next refresh START with the sample, after its run has ended.
     missing_after_refresh = db.execute(
         """

@@ -1,3 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from threading import Event
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
@@ -74,7 +77,7 @@ def ctx(monkeypatch):
     ]
     store = InMemoryStorageAdapter(seed_sources=sources)
     fetchers = FakeFetchers()
-    app = create_app()
+    app = create_app(freshness_storage=lambda: nullcontext(store))
     app.dependency_overrides[get_storage] = lambda: store
     app.dependency_overrides[get_fetchers] = lambda: fetchers
     app.dependency_overrides[get_directory] = lambda: FakeDirectory()
@@ -542,19 +545,26 @@ def test_catalog_summary_only_after_owned_release_and_is_fail_open(ctx, monkeypa
     client, store, _, _ = ctx
     monkeypatch.setenv("TELEMETRY_ENABLED", "true" if enabled else "false")
     monkeypatch.setenv("TELEMETRY_ENV", "local")
-    events = []
-    monkeypatch.setattr(telemetry._emitter, "offer", events.append)
+    monkeypatch.setenv("TELEMETRY_TRAFFIC", "background")
+    events, finished = [], Event()
+
+    def observe(event):
+        events.append(event)
+        if event["operation"] == "catalog.freshness" and event["event_name"] == "end":
+            finished.set()
+
+    monkeypatch.setattr(telemetry._emitter, "offer", observe)
     url = "https://docs.google.com/document/d/freshness-private-fixture/edit"
     assert client.post("/docs", headers=ADMIN, json={"url": url}).status_code == 201
     path = f"/docs/source-access/refresh-runs/{uuid4()}"
     assert client.delete(path, headers=ADMIN).status_code == 409
     assert client.post(path, headers=ADMIN).status_code == 200
     assert client.delete(path, headers=ADMIN).status_code == 200
-    results = [
-        e for e in events if e["event_name"] == "end" and e["operation"] == "catalog.freshness"
-    ]
     if enabled:
-        [sample] = results
+        assert finished.wait(2)
+        [sample] = [
+            e for e in events if e["event_name"] == "end" and e["operation"] == "catalog.freshness"
+        ]
         assert sample["result"] == "success"
         assert sample["traffic"] == "background"
         assert sample["measures"]["eligible"] == 1
@@ -569,9 +579,170 @@ def test_catalog_summary_only_after_owned_release_and_is_fail_open(ctx, monkeypa
         calls.append(True)
         raise RuntimeError("sensitive adapter failure")
 
+    finished.clear()
     monkeypatch.setattr(store, "source_freshness", broken)
     assert client.post(path, headers=ADMIN).status_code == 200
     assert client.delete(path, headers=ADMIN).status_code == 200
+    if enabled:
+        assert finished.wait(2)
+        assert any(
+            e["operation"] == "catalog.freshness" and e["result"] == "failed" for e in events
+        )
     assert bool(calls) == enabled
     assert client.post(path, headers=ADMIN).status_code == 200
     assert "sensitive adapter failure" not in str(events)
+
+
+def test_slow_sample_does_not_delay_ack_or_next_owner_and_only_latest_pending_runs(
+    ctx, monkeypatch
+):
+    from platform_auth import telemetry
+
+    client, store, _, key = ctx
+    monkeypatch.setenv("TELEMETRY_ENABLED", "true")
+    monkeypatch.setenv("TELEMETRY_ENV", "local")
+    monkeypatch.setenv("TELEMETRY_TRUSTED_TRAFFIC_KEYS", "bot")
+    started, unblock, completed = Event(), Event(), Event()
+    events, queries = [], []
+    measure = store.source_freshness
+
+    def observe(event):
+        events.append(event)
+        if (
+            event["operation"] == "catalog.freshness"
+            and event["result"] == "success"
+            and event["event_name"] == "end"
+        ):
+            completed.set()
+
+    def query(*args):
+        queries.append(True)
+        if len(queries) == 1:
+            started.set()
+            assert unblock.wait(5)
+        return measure(*args)
+
+    monkeypatch.setattr(telemetry._emitter, "offer", observe)
+    monkeypatch.setattr(store, "source_freshness", query)
+    path = "/docs/source-access/refresh-runs/"
+    runs = [str(uuid4()) for _ in range(3)]
+
+    def headers(n):
+        return {
+            **key,
+            "traceparent": f"00-{n:032x}-0000000000000001-01",
+            "x-misty-traffic": "synthetic" if n == 1 else "background",
+        }
+
+    assert client.post(path + runs[0], headers=key).status_code == 200
+    with ThreadPoolExecutor(max_workers=1) as runner:
+        release = runner.submit(client.delete, path + runs[0], headers=headers(1))
+        try:
+            assert started.wait(2)
+            assert release.result(timeout=1).json() == {"run_id": runs[0]}
+            for n, run_id in enumerate(runs[1:], 2):
+                assert client.post(path + run_id, headers=key).status_code == 200
+                assert client.delete(path + runs[0], headers=headers(1)).status_code == 409
+                assert client.delete(path + run_id, headers=headers(n)).json() == {"run_id": run_id}
+            assert len(queries) == 1
+        finally:
+            unblock.set()
+    assert completed.wait(2)
+    samples = [
+        e for e in events if e["operation"] == "catalog.freshness" and e["event_name"] == "end"
+    ]
+    assert [(s["link_trace_id"], s["traffic"], s["result"]) for s in samples] == [
+        (f"{1:032x}", "synthetic", "incomplete"),
+        (f"{3:032x}", "background", "success"),
+    ]
+    assert "measures" not in samples[0]
+    assert samples[1]["measures"]["eligible"] == 0
+    assert len(queries) == 2
+    for sample in samples:
+        assert any(
+            e["operation"] == "http.request"
+            and e["span_id"] == sample["link_span_id"]
+            and e["trace_id"] == sample["link_trace_id"]
+            for e in events
+        )
+
+
+def test_sampler_shutdown_discards_pending_release_and_closes_its_own_storage(monkeypatch):
+    from contextlib import contextmanager
+    from platform_auth import telemetry
+    from src.freshness import FreshnessSampler
+
+    monkeypatch.setenv("TELEMETRY_ENABLED", "true")
+    monkeypatch.setenv("TELEMETRY_ENV", "local")
+    started, unblock, closed, finished = Event(), Event(), Event(), Event()
+    reads, ends = [], []
+
+    def observe(event):
+        if event["event_name"] == "end":
+            ends.append(event)
+            finished.set()
+
+    monkeypatch.setattr(telemetry._emitter, "offer", observe)
+
+    class Slow:
+        def source_freshness(self, *args):
+            reads.append(True)
+            started.set()
+            assert unblock.wait(5)
+            return {"eligible": 10}
+
+    @contextmanager
+    def open_storage():
+        try:
+            yield Slow()
+        finally:
+            closed.set()
+
+    sampler = FreshnessSampler(open_storage)
+    sampler.offer()
+    try:
+        assert started.wait(2)
+        sampler.offer()
+        sampler.close()
+        sampler.offer()
+        assert not closed.is_set()
+    finally:
+        unblock.set()
+    assert closed.wait(2) and finished.wait(2)
+    assert len(reads) == 1
+    assert ends[0]["result"] == "incomplete" and "measures" not in ends[0]
+
+
+def test_sampler_start_failure_does_not_retain_guard_or_capacity(ctx, monkeypatch):
+    from platform_auth import telemetry
+    from src import freshness
+
+    client, _, _, _ = ctx
+    monkeypatch.setenv("TELEMETRY_ENABLED", "true")
+    monkeypatch.setenv("TELEMETRY_ENV", "local")
+    finished = Event()
+    monkeypatch.setattr(
+        telemetry._emitter,
+        "offer",
+        lambda e: (
+            finished.set()
+            if e["operation"] == "catalog.freshness" and e["event_name"] == "end"
+            else None
+        ),
+    )
+    path = f"/docs/source-access/refresh-runs/{uuid4()}"
+    assert client.post(path, headers=ADMIN).status_code == 200
+    with monkeypatch.context() as temporary:
+
+        class NoWorker:
+            def __init__(self, **kwargs):
+                pass
+
+            def start(self):
+                raise RuntimeError("not enough threads")
+
+        temporary.setattr(freshness, "Thread", NoWorker)
+        assert client.delete(path, headers=ADMIN).status_code == 200
+    assert client.post(path, headers=ADMIN).status_code == 200
+    assert client.delete(path, headers=ADMIN).status_code == 200
+    assert finished.wait(2)
