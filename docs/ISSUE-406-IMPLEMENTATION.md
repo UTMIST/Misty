@@ -1,6 +1,6 @@
 # #406: Verified GitHub account linking
 
-OAuth/PKCE with private original-session completion, encrypted connector vault, verified directory IDs, and private bot/web linking controls. No private source retrieval.
+OAuth/PKCE with private original-session completion, encrypted connector vault, verified directory IDs, and private Discord linking controls and a fake-only web preview. No private source retrieval.
 
 ## Review boundaries
 
@@ -14,7 +14,8 @@ deployed, or used to modify GitHub accounts.
 
 The worktrees originally started independently at `52246a4`. The local
 account-linking branch now includes the managed-team branch: mapping migration
-012 follows 011, and verified-identity migration 013 follows 012.
+012 follows 011, verified-identity migration 013 follows 012, and generation
+fencing migration 014 follows 013.
 
 ## Verification
 
@@ -119,3 +120,35 @@ notes link both runbooks. The identity migration is renamed to revision 013 with
 `uv.lock` retains both branches' declared HTTP/encryption dependencies. These
 shared-file resolutions are necessary to keep the combined checkout runnable;
 there are no changes to the bot implementation in this merge.
+
+## PR #413 review follow-up
+
+The lifecycle now preserves links on transient directory/GitHub errors, commits
+rotated tokens before dependent requests, invalidates replaced/expired completion
+codes, and recovers interrupted refreshes without reusing consumed tokens.
+Directory cleanup is conditional on a UUID generation in both adapters; migration
+014 adds the fence with a legacy default. Signed revocation deliveries are
+deduplicated and validate the current grant before invalidating it. Remote unlink
+uncertainty is surfaced privately. Both web entry points use a fake linking client.
+
+Changed-file rationale for this follow-up:
+
+- Connector contracts, lifecycle, router, directory/provider adapters and their
+  tests implement and verify error classification, durable recovery, conditional
+  cleanup and safe revocation processing.
+- Directory identity/storage contracts, schema, migration 014, identity router,
+  both storage adapters and the shared adapter assertions carry and enforce the
+  generation fence; the shared assertions run against in-memory and PostgreSQL.
+- Bot command, web server, new preview client and GitHub tests isolate persona
+  selection from real linking and explain remote revocation uncertainty.
+- This audit, the connector linking runbook, bot README/contributing guide,
+  Railway deployment guide and AGENTS.md document the changed contracts,
+  operational recovery and coordinated migration rollout.
+
+Verification for the review follow-up passed: full connectors and bot suites,
+full directory suite against disposable PostgreSQL 16, both affected Python
+services' pinned Ruff checks, and bot ESLint/Prettier checks. Migration 014's
+upgrade/downgrade/re-upgrade preserved existing identity and unrelated person
+rows. The directory process used UTC to match PostgreSQL's date; a Toronto/UTC
+midnight mismatch otherwise breaks existing Google Groups membership tests.
+Live GitHub App/Discord acceptance remains a staging rollout check.

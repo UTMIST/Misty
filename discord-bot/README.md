@@ -943,7 +943,8 @@ suffice. Deploy #360's resolver before this dependent change.
 ### Verified GitHub accounts (#406)
 
 `/github action:connect|reconnect|confirm|status|unlink` uses the existing linked-member
-command authorization in Discord and the web playground. Responses are private.
+command authorization in Discord. Responses are private. Both web entry points
+use a fake GitHub simulation; persona selection cannot access real accounts.
 Connect/reconnect opens GitHub's browser authorization, not a personal App
 installation. Finish with `action:confirm code:<browser completion code>` from
 the same Misty session; the callback alone does not verify a link. Reconnect verifies the same numeric account ID; unlink first to

@@ -529,6 +529,7 @@ service change.
 ### GitHub linking (#406)
 
 `/github` reuses linked-member command authentication and private replies in
-Discord and the web playground. Do not register it in helper tools: OAuth links,
+Discord. Both web entry points must override the real linking client with the
+in-memory preview: `actingAs` is not authentication. Do not register it in helper tools: OAuth links,
 identity changes and tokens must stay outside model context. Follow the
 [connector runbook](../../services/connectors/docs/GITHUB-LINKING.md) for setup.
