@@ -260,6 +260,18 @@ def pull(db, args, now):
                 continue
             status, lost = insert(db, p, args.service, args.traffic, iso(received))
             counts[status] += 1
+            if (
+                source_id
+                and status != "rejected"
+                and p["schema"] == LEGACY
+                and p.get("traffic") in TRAFFIC
+            ):
+                db.execute(
+                    """insert into recording_source_classes values(?,?,?,?)
+                       on conflict(source_id,traffic) do update set first_seen=min(first_seen,excluded.first_seen),
+                         last_seen=max(last_seen,excluded.last_seen)""",
+                    (source_id, p["traffic"], iso(received), iso(received)),
+                )
             reported_loss |= p["dropped_before"] > 0
             drops += lost
         if args.command == "railway":

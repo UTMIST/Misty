@@ -321,6 +321,40 @@ class CollectorTest(unittest.TestCase):
             ("synthetic",),
         )
 
+    def test_only_valid_live_explicit_classes_qualify_their_physical_source(self):
+        self.args.command = "railway"
+        self.args.service = "discord-bot"
+        self.args.traffic = "member"
+        sample = dict(
+            schema="misty.recording.v1",
+            trace_id="a" * 32,
+            span_id="b" * 16,
+            ts=TS,
+            event_name="capture.started",
+            elapsed_ms=0,
+            dropped_before=0,
+        )
+        with patch.object(
+            collect,
+            "railway_rows",
+            return_value=[
+                outer(sample),
+                outer(dict(sample, traffic="synthetic")),
+                outer(dict(sample, traffic="invalid")),
+            ],
+        ):
+            self.assertEqual(self.read()["added"], 2)
+        self.assertEqual(
+            self.db.execute(
+                "select source_id,traffic from recording_source_classes"
+            ).fetchall(),
+            [(SOURCE, "synthetic")],
+        )
+        collect.prune(self.db, NOW + timedelta(days=30))
+        self.assertFalse(
+            self.db.execute("select * from recording_source_classes").fetchall()
+        )
+
     def test_migrate_single_source_keeps_bound_cursor_failure_and_first_unread_window(
         self,
     ):

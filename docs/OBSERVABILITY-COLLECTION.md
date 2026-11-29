@@ -61,8 +61,8 @@ For the catalog API, discovery cron and refresh cron, use the same
 All three use the same environment database. Each UUID has its own first
 window, checkpoint, failures and loss counters. A UUID is bound to one
 logical service. A live Discord bot UUID also binds its legacy recording traffic
-class from `--traffic`. File imports have a separate status row per logical service
-and leave every live cursor untouched.
+fallback class from `--traffic` for older marks that omit it. File imports have
+a separate status row per logical service and leave every live cursor untouched.
 
 Opening an older database assigns its existing history to the Railway UUID
 previously bound to that logical service. Unbound history stays with file
@@ -115,8 +115,10 @@ the producer's wall time. `received_at` is the Railway receipt timestamp.
 `process_id`. Shared emitters also report process start, offered sequence and
 drops since the preceding successful write. Every field, result, operation,
 numeric measure and route must be recognized. Independent recording marks use
-`misty.recording.v1` from the selected bot source. Their traffic class is the
-operator's `--traffic` value. Keep separate sources for mixed test/member runs.
+`misty.recording.v1` from the selected bot source. The reader honors the recording's
+origin traffic class when the mark includes it. For older marks without a class, the reader uses the
+trusted physical source's `--traffic` value. Historical mixed traffic on a
+classless source cannot be separated.
 [Wire labels](../packages/auth/platform_auth/telemetry_contract.json) ·
 [Record validation and store schema](../scripts/telemetry/store.py)
 

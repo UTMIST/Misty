@@ -92,7 +92,8 @@ def validate(p, service, env):
     if p["schema"] == LEGACY:
         return (
             service == "discord-bot"
-            and p.keys() <= BASE | {"parent_span_id"}
+            and p.keys() <= BASE | {"parent_span_id", "traffic"}
+            and ("traffic" not in p or p["traffic"] in TRAFFIC)
             and p["event_name"] in CONTRACT["recording_events"]
         )
     if (
@@ -145,6 +146,10 @@ def validate(p, service, env):
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS recording_source_classes(
+ source_id text not null,traffic text not null,first_seen text not null,last_seen text not null,
+ primary key(source_id,traffic)
+) without rowid;
 CREATE TABLE IF NOT EXISTS events(
  event_id TEXT PRIMARY KEY, trace_id TEXT NOT NULL,span_id TEXT NOT NULL,parent_span_id TEXT,
  link_trace_id TEXT,link_span_id TEXT,ts TEXT NOT NULL,received_at TEXT NOT NULL,
@@ -250,6 +255,11 @@ def prune(db, now):
         ).fetchall()
         db.execute("delete from events where ts < ?", (cutoff,))
         prune_windows(db, cutoff)
+        db.execute("delete from recording_source_classes where last_seen<?", (cutoff,))
+        db.execute(
+            "update recording_source_classes set first_seen=? where first_seen<?",
+            (cutoff, cutoff),
+        )
         if db.execute(
             "select 1 from sqlite_master where type='table' and name='railway_samples'"
         ).fetchone():
