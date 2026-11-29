@@ -322,3 +322,6 @@ Enabled linking fails at boot for incomplete configuration. See
 Team routes require `github-teams:read` / `github-teams:manage`, independently
 of content-fetch scopes. Both token and organization ID must be set together.
 See [the cross-service contract](../team-tracking/docs/GITHUB-TEAMS.md).
+
+The shared telemetry pilot is opt-in through process environment variables.
+[Producer settings and collection runbook](../../docs/OBSERVABILITY-COLLECTION.md)

@@ -17,6 +17,13 @@ see each service's own `docs/ARCHITECTURE.md`:
   playground), and its own "Consumer" section below sketches how it sits atop the
   directory.
 
+Repository-wide GitHub Q&A is planned separately from the current single-file
+fetcher. See [GitHub retrieval design notes](GITHUB-RETRIEVAL.md) for #333's
+three-phase implementation plan: public UTMIST repositories, individual GitHub
+authentication with private replies, then team-based channel answers. It covers
+service ownership, access rules, and work packages for future issues. These
+features are not implemented yet.
+
 ## The services
 
 The platform has **seven backend services**: six internal domain/processing
@@ -33,6 +40,9 @@ services and the public external gateway, plus the Discord bot as a consumer:
 | [`services/gateway`](../services/gateway) | Public external API | Curated `/v1` operations; per-consumer scoped keys in its own database; private HTTP calls to the owning services. |
 
 > **Meeting recording** spans two components (the `meeting` service + a Discord *voice surface* in the bot) with live session state and a dedicated bot voice path. Its cross-cutting design is documented separately in **[MEETING-RECORDING.md](MEETING-RECORDING.md)**.
+
+A proposed chunk-derived custom vocabulary for meeting transcription is described in
+[TRANSCRIBE-VOCABULARY-PLAN.md](TRANSCRIBE-VOCABULARY-PLAN.md).
 
 The rest of this document details the team-tracking ↔ documentation-system
 relationship, the platform's main cross-service data flow. It has **two** legs:
@@ -211,6 +221,9 @@ describes how it applies them concretely.
 - **Per-request audit middleware.** An audit-log middleware records every request with
   its resolved actor, giving a per-request trail across a org where the operator set
   turns over.
+  The [proposed observability design](OBSERVABILITY-DESIGN.md) extends this toward
+  member-workflow outcomes, correlation and dashboards; it is a review proposal,
+  not an enabled telemetry pipeline.
 - **Alembic migrations.** Schema is versioned as Alembic migrations applied with
   `alembic upgrade head`. The SQLAlchemy Core table definitions in
   `src/storage/schema.py` are the schema source of truth. This applies to the
