@@ -1222,3 +1222,92 @@ def test_receipt_check_requires_sent_label_includes_trash_and_preserves_disappea
     res_recovered = mb.check_receipt(GmailReceiptCheckRequest(thread_id="thr_1", receipt_id=rid))
     assert res_recovered.sent is True
     assert res_recovered.sent_message_id == "sent_trashed"
+
+
+def test_failed_profile_check_before_send_returns_definite_non_uncertain_error():
+    """P2 regression: a 503 from getProfile before send starts must not mark send uncertain."""
+    send_posts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal send_posts
+        if request.url.path.endswith("/users/me/profile"):
+            return httpx.Response(503, json={"error": {"code": 503, "message": "unavailable"}})
+        if request.url.path.endswith("/users/me/messages/send"):
+            send_posts += 1
+            return httpx.Response(200, json={"id": "sent_1", "threadId": "thr_1"})
+        raise AssertionError(f"unexpected request {request.method} {request.url}")
+
+    mb = GoogleGmailMailbox(
+        address=MISTY_ADDR,
+        http_transport=httpx.MockTransport(handler),
+    )
+    with pytest.raises(GmailError) as exc_info:
+        mb.send_reply(
+            GmailReplyRequest(
+                thread_id="thr_1",
+                to_email="alex@utmist.ca",
+                subject="Re: Sponsor",
+                body_text="Received.",
+                receipt_id=uuid4(),
+            )
+        )
+    assert exc_info.value.code == "gmail_503"
+    assert exc_info.value.uncertain is False
+    assert send_posts == 0
+
+    app = create_app()
+    app.dependency_overrides[get_gmail_mailbox] = lambda: mb
+    with TestClient(app) as client:
+        resp = client.post(
+            "/google/gmail/reply",
+            headers=AUTH,
+            json={
+                "thread_id": "thr_1",
+                "to_email": "alex@utmist.ca",
+                "subject": "Re: Sponsor",
+                "body_text": "Received.",
+                "receipt_id": str(uuid4()),
+            },
+        )
+        assert resp.status_code == 409
+        assert resp.json()["detail"] == {"code": "gmail_503", "uncertain": False}
+        assert send_posts == 0
+
+
+def test_encoded_raw_download_is_rejected_unread():
+    """P2 regression: unexpected Content-Encoding on format=raw must be rejected before reading."""
+    meta, _ = make_raw_email(plain_body="Small metadata estimate", size_estimate=100)
+    stream_read = False
+
+    class UnreadGzipStream(httpx.SyncByteStream):
+        def __iter__(self):
+            nonlocal stream_read
+            stream_read = True
+            yield b"\x1f\x8b\x08\x00should-never-be-read"
+
+    class EncodedTransport(httpx.BaseTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/users/me/profile"):
+                return httpx.Response(200, json={"emailAddress": MISTY_ADDR})
+            if request.url.path.endswith("/users/me/messages/msg_1"):
+                if "format=metadata" in str(request.url):
+                    return httpx.Response(200, json=meta)
+                if "format=raw" in str(request.url):
+                    assert request.headers.get("accept-encoding") == "identity"
+                    return httpx.Response(
+                        200,
+                        headers={"Content-Encoding": "gzip"},
+                        stream=UnreadGzipStream(),
+                    )
+            raise AssertionError(f"unexpected request {request.method} {request.url}")
+
+    mb = GoogleGmailMailbox(
+        address=MISTY_ADDR,
+        max_email_bytes=1024,
+        http_transport=EncodedTransport(),
+    )
+    with pytest.raises(GmailError) as exc_info:
+        mb.inspect_message("msg_1")
+    assert exc_info.value.code == "gmail_transport"
+    assert exc_info.value.uncertain is True
+    assert stream_read is False

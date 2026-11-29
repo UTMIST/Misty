@@ -169,22 +169,29 @@ class GmailHttp:
                     request = response.next_request
                     continue
 
+                if is_raw_fetch and 200 <= response.status_code < 300:
+                    encoding = response.headers.get("content-encoding", "identity").lower()
+                    if encoding != "identity":
+                        raise httpx.ReadError("gmail returned encoded raw email")
+                    length = response.headers.get("content-length", "")
+                    if length.isdigit() and int(length) > byte_limit:
+                        raise GmailRawTooLarge()
+
                 resp_headers = {
                     k: v for k, v in response.headers.items() if k.lower() != "content-encoding"
                 }
                 resp_headers["status"] = str(response.status_code)
                 result = httplib2.Response(resp_headers)
 
-                if is_raw_fetch and 200 <= response.status_code < 300:
-                    encoding = response.headers.get("content-encoding", "identity").lower()
-                    length = response.headers.get("content-length", "")
-                    if encoding == "identity" and length.isdigit() and int(length) > byte_limit:
-                        raise GmailRawTooLarge()
-
                 data = bytearray()
-                # iter_bytes() yields decoded chunks incrementally so neither
-                # uncompressed nor compressed payloads can expand past the cap.
-                for chunk in response.iter_bytes():
+                # For format=raw, stream raw network bytes directly (identity was
+                # verified above) so decompression can never allocate past the cap.
+                chunks = (
+                    response.iter_raw()
+                    if (is_raw_fetch and 200 <= response.status_code < 300)
+                    else response.iter_bytes()
+                )
+                for chunk in chunks:
                     if len(data) + len(chunk) > byte_limit:
                         if is_raw_fetch and 200 <= response.status_code < 300:
                             raise GmailRawTooLarge()

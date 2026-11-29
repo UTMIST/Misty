@@ -318,10 +318,11 @@ evaluates four gates before downloading raw MIME bytes:
    `verified_sender_email: null`.
 4. **Size precheck and streamed raw byte cap (`MAX_EMAIL_BYTES`, default 5 MiB):**
    oversized authenticated messages are rejected via metadata precheck or while
-   streaming the `format=raw` response before buffering, returning
-   `classification: "rejected_oversize"` (retaining `verified_sender_email`,
-   `subject`, and `outer_message_id` for a single caller-controlled rejection
-   notice) without parsing oversized MIME.
+   streaming raw `identity`-encoded bytes of the `format=raw` response before
+   buffering (unexpected `Content-Encoding` on `format=raw` is rejected unread),
+   returning `classification: "rejected_oversize"` (retaining
+   `verified_sender_email`, `subject`, and `outer_message_id` for a single
+   caller-controlled rejection notice) without parsing oversized MIME.
 
 Eligible messages (`classification: "accepted_candidate"`) prune attachment and
 embedded-message (`message/*`, including root-level and nested `.eml` /

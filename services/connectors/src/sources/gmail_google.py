@@ -528,13 +528,21 @@ class GoogleGmailMailbox:
         self._http_transport = http_transport
 
     def _verify_mailbox_identity(self, gmail) -> str:
-        """Bind every operation to the authenticated OAuth mailbox identity."""
-        profile = _execute(gmail.users().getProfile(userId="me"))
+        """Bind every operation to the authenticated OAuth mailbox identity.
+
+        Runs before any read or send starts, so upstream/transport failures here
+        are always definite (uncertain=False) and never trigger receipt lookup
+        for a message that was never submitted.
+        """
+        try:
+            profile = _execute(gmail.users().getProfile(userId="me"))
+        except GmailError as exc:
+            raise GmailError(exc.code, uncertain=False) from None
         if not isinstance(profile, dict):
-            raise GmailError("gmail_invalid_response")
+            raise GmailError("gmail_invalid_response", uncertain=False)
         parsed = _parse_single_mailbox(str(profile.get("emailAddress") or ""))
         if parsed is None:
-            raise GmailError("gmail_invalid_response")
+            raise GmailError("gmail_invalid_response", uncertain=False)
         verified_email, _ = parsed
         if verified_email != self.address:
             raise GmailError("gmail_mailbox_mismatch", uncertain=False)
