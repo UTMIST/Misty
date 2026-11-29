@@ -43,6 +43,19 @@ export default defineCommand({
         discordUserId,
         ...(action === 'confirm' ? [options.code] : []),
       );
+      if (result.preview) {
+        return {
+          content: `Playground simulation: ${result.status}. No GitHub account was accessed. Use confirm with any code to preview linking.`,
+          ephemeral: true,
+        };
+      }
+      if (result.remote_revocation === 'pending') {
+        return {
+          content:
+            'Misty has unlinked your account. GitHub revocation could not be confirmed; revoke Misty in your GitHub settings.',
+          ephemeral: true,
+        };
+      }
       if (result.authorize_url) {
         return {
           content: `Authorize Misty on GitHub: <${result.authorize_url}>\nThis link expires in five minutes. Complete authorization using the private code shown in your browser.`,
