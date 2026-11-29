@@ -305,13 +305,20 @@ class StorageAdapter(Protocol):
         ...
 
     def set_verified_github(
-        self, person_id: UUID, discord_id: str, github_id: int, login: str, *, actor: str
+        self,
+        person_id: UUID,
+        discord_id: str,
+        github_id: int,
+        login: str,
+        *,
+        generation: UUID,
+        actor: str,
     ) -> VerifiedGitHubIdentity:
         """Active person and current Discord link must match. Duplicate accounts conflict.
         Reconnect may update login for same numeric ID; switching requires unlink first.
         """
         ...
 
-    def unlink_verified_github(self, person_id: UUID, *, actor: str) -> None:
-        """Clear verified identity but retain its audited row; credentials are connector-owned."""
+    def unlink_verified_github(self, person_id: UUID, *, generation: UUID, actor: str) -> None:
+        """Clear only the matching generation; retain the audited row. Stale deletes are no-ops."""
         ...

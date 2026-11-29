@@ -778,7 +778,7 @@ class InMemoryStorageAdapter:
                 else None
             )
 
-    def set_verified_github(self, person_id, discord_id, github_id, login, *, actor):
+    def set_verified_github(self, person_id, discord_id, github_id, login, *, generation, actor):
         with self._github_identity_lock:
             p = self.get_person(person_id)
             owner = self.get_person_by_identifier("discord", discord_id)
@@ -794,6 +794,7 @@ class InMemoryStorageAdapter:
                 raise ValueError("github_account_already_linked")
             item = VerifiedGitHubIdentity(
                 person_id=person_id,
+                generation=generation,
                 github_id=github_id,
                 login=login,
                 verified_at=_now(),
@@ -802,10 +803,10 @@ class InMemoryStorageAdapter:
             self._github_identities[person_id] = item
             return item.model_copy()
 
-    def unlink_verified_github(self, person_id, *, actor):
+    def unlink_verified_github(self, person_id, *, generation, actor):
         with self._github_identity_lock:
             item = self._github_identities.get(person_id)
-            if item is not None:
+            if item is not None and item.generation == generation:
                 self._github_identities[person_id] = item.model_copy(
                     update={
                         "github_id": None,

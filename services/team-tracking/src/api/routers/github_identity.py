@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
 from contracts.github_identity import GitHubIdentityWrite, VerifiedGitHubIdentity
 from contracts.storage import StorageAdapter
@@ -32,7 +32,12 @@ def set_identity(
 ):
     try:
         return storage.set_verified_github(
-            person_id, body.discord_id, body.github_id, body.login, actor=actor
+            person_id,
+            body.discord_id,
+            body.github_id,
+            body.login,
+            generation=body.generation,
+            actor=actor,
         )
     except ValueError as e:
         raise HTTPException(409, str(e)) from None
@@ -41,9 +46,10 @@ def set_identity(
 @router.delete("", status_code=204)
 def unlink(
     person_id: UUID,
+    generation: UUID = Query(),
     storage: StorageAdapter = Depends(get_storage),
     actor: str = Depends(get_actor),
     _: AuthedKey = Depends(require_scope("github-identities:verify")),
 ):
-    storage.unlink_verified_github(person_id, actor=actor)
+    storage.unlink_verified_github(person_id, generation=generation, actor=actor)
     return Response(status_code=204)

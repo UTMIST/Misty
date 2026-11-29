@@ -1047,7 +1047,7 @@ class PostgresStorageAdapter:
             )
             return VerifiedGitHubIdentity(**row) if row else None
 
-    def set_verified_github(self, person_id, discord_id, github_id, login, *, actor):
+    def set_verified_github(self, person_id, discord_id, github_id, login, *, generation, actor):
         try:
             with self._engine.begin() as conn:
                 person = conn.execute(
@@ -1075,6 +1075,7 @@ class PostgresStorageAdapter:
                         pg_insert(verified_github_identities)
                         .values(
                             person_id=person_id,
+                            generation=generation,
                             github_id=str(github_id),
                             login=login,
                             updated_by=actor,
@@ -1082,6 +1083,7 @@ class PostgresStorageAdapter:
                         .on_conflict_do_update(
                             index_elements=[verified_github_identities.c.person_id],
                             set_={
+                                "generation": generation,
                                 "github_id": str(github_id),
                                 "login": login,
                                 "verified_at": _now(),
@@ -1097,10 +1099,11 @@ class PostgresStorageAdapter:
         except IntegrityError:
             raise ValueError("github_account_already_linked") from None
 
-    def unlink_verified_github(self, person_id, *, actor):
+    def unlink_verified_github(self, person_id, *, generation, actor):
         with self._engine.begin() as conn:
             conn.execute(
                 update(verified_github_identities)
                 .where(verified_github_identities.c.person_id == person_id)
+                .where(verified_github_identities.c.generation == generation)
                 .values(github_id=None, login=None, verified_at=_now(), updated_by=actor)
             )
