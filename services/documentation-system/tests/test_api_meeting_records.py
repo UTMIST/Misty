@@ -139,3 +139,42 @@ def test_owner_404_preserves_content_and_grant_ttl_until_independently_confirmed
         assert records.storage.list_grants(r.doc_id) == grants
         assert records.storage.list_doc_chunks(r.doc_id) == chunks
         assert records.storage.get_meeting(r.meeting_id).persistence_status == "inaccessible"
+
+
+@pytest.mark.parametrize("trusted, expected", [(True, "synthetic"), (False, "member")])
+def test_delivery_listing_only_exposes_bounded_attested_origin(
+    flow, monkeypatch, trusted, expected
+):
+    client, records, _ = flow
+    monkeypatch.setenv("TELEMETRY_ENABLED", "true")
+    monkeypatch.setenv("TELEMETRY_ENV", "local")
+    monkeypatch.setenv("TELEMETRY_TRAFFIC", "member")
+    monkeypatch.setenv("TELEMETRY_TRUSTED_TRAFFIC_KEYS", "meeting-service")
+    token, prefix, hashed = generate_key()
+    records.storage.create_api_key(
+        name="meeting-service" if trusted else "other-client",
+        prefix=prefix,
+        key_hash=hashed,
+        scopes=["meetings:write"],
+        actor="admin",
+    )
+    headers = {
+        "X-API-Key": token,
+        "traceparent": "00-" + "ab" * 16 + "-" + "cd" * 8 + "-01",
+        "x-misty-traffic": "synthetic",
+    }
+    meeting_id = uuid4()
+    response = client.put(
+        f"/meeting-records/{meeting_id}", headers=headers, json=payload().model_dump(mode="json")
+    )
+    assert response.status_code == 202
+    query = "/meeting-records?persistence_status=saved&delivery_status=pending"
+    [plain] = client.get(query, headers=AUTH).json()
+    assert "delivery_traffic" not in plain
+    query += "&include_delivery_traffic=true"
+    assert client.get(query).status_code == 401
+    assert client.get(query, headers=headers).status_code == 403
+    [delivery] = client.get(query, headers=AUTH).json()
+    assert delivery == {**plain, "delivery_traffic": expected}
+    assert "accept_traceparent" not in delivery and "accept_traffic" not in delivery
+    assert headers["traceparent"] not in str(delivery)

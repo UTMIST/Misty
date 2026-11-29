@@ -58,11 +58,17 @@ def retry_due(
 def list_records(
     persistence_status: PersistenceStatus | None = None,
     delivery_status: Literal["pending", "posted", "failed", "disabled"] | None = None,
+    include_delivery_traffic: bool = False,
     _key=Depends(require_scope("meetings:read")),
     records=Depends(get_records),
 ):
     return [
         r.public()
+        | (
+            {"delivery_traffic": r.accept_traffic}
+            if include_delivery_traffic and r.accept_traffic
+            else {}
+        )
         for r in records.storage.list_meetings()
         if (persistence_status is None or r.persistence_status == persistence_status)
         and (delivery_status is None or r.delivery_status == delivery_status)

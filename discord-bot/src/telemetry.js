@@ -38,7 +38,8 @@ export function createTelemetry({
   }
 
   async function withSpan(operation, run) {
-    const traffic = config.TELEMETRY_TRAFFIC ?? 'member';
+    const parent = context.getStore();
+    const traffic = parent?.traffic ?? config.TELEMETRY_TRAFFIC ?? 'member';
     if (
       config.TELEMETRY_ENABLED !== 'true' ||
       !['local', 'staging', 'production'].includes(config.TELEMETRY_ENV) ||
@@ -46,7 +47,6 @@ export function createTelemetry({
       ![...contract.operations['discord-bot'], ...contract.operations.common].includes(operation)
     )
       return run(noop);
-    const parent = context.getStore();
     const traceId = parent?.traceId ?? hex(16);
     const spanId = hex(8);
     const started = performance.now();
@@ -120,6 +120,22 @@ export function createTelemetry({
 }
 
 export const { withSpan } = createTelemetry();
+// Bind a locally minted recording parent for one authenticated internal call.
+// Timers and recovery workers do not run inside the original Discord command.
+export function withRecordingContext(recording, run) {
+  const parsed = /^00-([a-f0-9]{32})-([a-f0-9]{16})-01$/.exec(recording?.traceparent);
+  if (!parsed || !['member', 'background', 'synthetic'].includes(recording.traffic)) return run();
+  return context.run(
+    {
+      traceId: parsed[1],
+      spanId: parsed[2],
+      traceparent: recording.traceparent,
+      traffic: recording.traffic,
+    },
+    () => run(traceHeaders()),
+  );
+}
+
 export function traceHeaders() {
   const parent = context.getStore();
   return parent ? { traceparent: parent.traceparent, 'x-misty-traffic': parent.traffic } : {};

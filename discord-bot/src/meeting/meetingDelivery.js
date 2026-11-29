@@ -26,7 +26,7 @@ export function createMeetingDelivery({ records, post, beginTrace }) {
   // Remember a successful Discord send if its acknowledgement fails. The
   // adapter also recovers recent messages after a process restart.
   const unacknowledged = new Map();
-  const awaitingRecovery = new Set();
+  const awaitingRecovery = new Map();
   let polling;
 
   async function attempt(meetingId, trace) {
@@ -34,7 +34,7 @@ export function createMeetingDelivery({ records, post, beginTrace }) {
     let messageId = unacknowledged.get(meetingId);
     try {
       // Always re-read: a queued list or /stop result may predate removal.
-      record = await records.get(meetingId);
+      record = await records.get(meetingId, trace);
       if (!record) return { status: 'pending' };
       if (record.meeting_id !== meetingId) throw new Error('meeting reference mismatch');
       if (record.removed_at || record.delivery_status === 'disabled') {
@@ -53,7 +53,7 @@ export function createMeetingDelivery({ records, post, beginTrace }) {
       if (!messageId) throw new Error('missing Discord receipt');
       trace?.mark('link.acknowledged');
       unacknowledged.set(meetingId, messageId);
-      const updated = await records.update(meetingId, 'posted', messageId);
+      const updated = await records.update(meetingId, 'posted', messageId, trace);
       if (!updated) throw new Error('missing delivery acknowledgement');
       unacknowledged.delete(meetingId);
       return { status: 'posted' };
@@ -62,7 +62,7 @@ export function createMeetingDelivery({ records, post, beginTrace }) {
       // A delivery failure never changes persistence state. Preserve any
       // message receipt so retry edits it rather than sending another copy.
       if (record?.persistence_status === 'saved') {
-        await records.update(meetingId, 'failed', messageId).catch(() => {});
+        await records.update(meetingId, 'failed', messageId, trace).catch(() => {});
       }
       return { status: 'failed', persistenceStatus: record?.persistence_status };
     }
@@ -76,7 +76,7 @@ export function createMeetingDelivery({ records, post, beginTrace }) {
           result.status === 'pending' &&
           ['pending', 'creating', 'doc_created', 'shared'].includes(result.persistenceStatus);
         if (unfinishedSave || result.status === 'failed') {
-          awaitingRecovery.add(meetingId);
+          awaitingRecovery.set(meetingId, trace?.traffic);
         } else {
           awaitingRecovery.delete(meetingId);
         }
@@ -92,18 +92,25 @@ export function createMeetingDelivery({ records, post, beginTrace }) {
     polling = (async () => {
       // Failed deliveries must remain eligible alongside newly saved records.
       // Include known unfinished saves, which are absent from the saved-only lists.
-      const pending = new Set(awaitingRecovery);
+      const pending = new Map(awaitingRecovery);
       let listed = true;
       for (const status of ['pending', 'failed']) {
         try {
-          for (const record of await records.list(status)) pending.add(record.meeting_id);
+          for (const record of await records.list(status, {
+            includeTraffic: Boolean(beginTrace),
+          })) {
+            pending.set(
+              record.meeting_id,
+              record.delivery_traffic ?? pending.get(record.meeting_id),
+            );
+          }
         } catch {
           listed = false;
           console.warn('meeting delivery poll failed');
         }
       }
-      for (const meetingId of pending) {
-        const trace = beginTrace?.(meetingId);
+      for (const [meetingId, traffic] of pending) {
+        const trace = beginTrace?.(meetingId, traffic);
         const result = await deliver(meetingId, trace);
         traceMeetingDelivery(trace, result);
       }

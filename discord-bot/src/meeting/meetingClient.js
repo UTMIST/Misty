@@ -1,6 +1,5 @@
 import WsWebSocket from 'ws';
 import { createHttpClient } from '../clients/httpClient.js';
-import { traceHeaders } from '../telemetry.js';
 
 export class MeetingUnavailable extends Error {
   constructor(message) {
@@ -178,7 +177,7 @@ export function createMeetingClient({
   }
 
   async function stop(sessionId, { title, record } = {}, parent) {
-    const span = parent?.child() ?? beginTrace?.();
+    const span = parent?.child() ?? beginTrace?.(sessionId);
     span?.mark('stop.request');
     let resp;
     try {
@@ -187,7 +186,8 @@ export function createMeetingClient({
         headers: {
           'X-API-Key': apiKey,
           'Content-Type': 'application/json',
-          ...(span && { ...traceHeaders(), traceparent: span.traceparent }),
+          ...(span && { traceparent: span.traceparent }),
+          ...(span?.traffic && { 'x-misty-traffic': span.traffic }),
         },
         ...(span && { redirect: 'error' }),
         body: JSON.stringify({ ...(title ? { title } : {}), ...(record ? { record } : {}) }),

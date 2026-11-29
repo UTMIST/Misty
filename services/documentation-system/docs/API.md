@@ -876,7 +876,7 @@ models. `meeting_id` is the bot's UUID, independent of the Doc title or URL.
 |---|---|---|
 | `PUT /meeting-records/{meeting_id}` | `meetings:write` | Durable hand-off: 202 on insert; 200 on identical replay; 409 on changed payload |
 | `GET /meeting-records/{meeting_id}` | `meetings:read` | Status, canonical IDs/URL, generation metadata and delivery state; no pending transcript |
-| `GET /meeting-records` | `meetings:read` | Optional `persistence_status` and `delivery_status` filters |
+| `GET /meeting-records` | `meetings:read` | Optional `persistence_status` and `delivery_status` filters. Authenticated recovery workers can request `include_delivery_traffic=true` to include a saved `delivery_traffic` class (`member`, `synthetic`, or `background`) when available. Trace IDs stay private. |
 | `POST /meeting-records/retry-due?limit=10` | `meetings:write` | Bounded oldest-due persistence, reconciliation and expiry with outcome counts; limit 1–100 |
 | `POST /meeting-records/{meeting_id}/retry` | `meetings:admin` | Explicit retry of a failed/inaccessible record; removal remains terminal |
 | `POST /meeting-records/{meeting_id}/remove` | `meetings:admin` | Mark removal before external calls; purge catalog and permanently delete tagged Docs |

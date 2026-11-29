@@ -1,5 +1,8 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { writeFile } from 'node:fs';
+import { traceHeaders } from '../telemetry.js';
+
+const trafficClasses = new Set(['member', 'background', 'synthetic']);
 
 const events = new Set([
   'stop.request',
@@ -41,6 +44,7 @@ const events = new Set([
 
 const fields = new Set([
   'schema',
+  'traffic',
   'trace_id',
   'span_id',
   'parent_span_id',
@@ -59,6 +63,7 @@ export function isRecordingEvent(record) {
   return (
     record?.schema === 'misty.recording.v1' &&
     Object.keys(record).every((key) => fields.has(key)) &&
+    (record.traffic === undefined || trafficClasses.has(record.traffic)) &&
     validId(record.trace_id, 32) &&
     validId(record.span_id, 16) &&
     (record.parent_span_id === undefined || validId(record.parent_span_id, 16)) &&
@@ -97,7 +102,13 @@ export function createStopTracer({ write = (line, done) => writeFile(1, line, do
     }
   }
 
-  return function begin(meetingId) {
+  return function begin(meetingId, recoveredTraffic) {
+    // Recovery may run on a different bot source. Only the catalog-provided
+    // bounded class, trusted command context or configured source class is used.
+    const origin = trafficClasses.has(recoveredTraffic)
+      ? recoveredTraffic
+      : (traceHeaders()['x-misty-traffic'] ?? process.env.TELEMETRY_TRAFFIC ?? 'member');
+    const traffic = trafficClasses.has(origin) ? origin : undefined;
     // The bot mints a random UUID v4 per meeting. The catalog retains that UUID
     // across restarts. Derive a stable trace for recovery without emitting the ID.
     const recoverable =
@@ -113,6 +124,7 @@ export function createStopTracer({ write = (line, done) => writeFile(1, line, do
       const start = performance.now();
       return {
         traceparent: `00-${traceId}-${spanId}-01`,
+        traffic,
         child: () => span(spanId),
         mark(event) {
           if (!events.has(event)) return;
@@ -122,6 +134,7 @@ export function createStopTracer({ write = (line, done) => writeFile(1, line, do
           }
           queue.push({
             schema: 'misty.recording.v1',
+            ...(traffic && { traffic }),
             trace_id: traceId,
             span_id: spanId,
             ...(parentId && { parent_span_id: parentId }),
