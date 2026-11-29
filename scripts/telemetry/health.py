@@ -414,7 +414,18 @@ def render_health(
             ]
         )
         search = _outcomes(rows, "catalog.search")
-        complete = search["results"] + search["no_hits"]
+        complete = search["complete_results"] + search["complete_no_hits"]
+        incomplete = search["incomplete_results"] + search["incomplete_no_hits"]
+        # Older results/no_hits carry no per-request coverage observation.
+        unverified = sum(
+            search[key]
+            for key in (
+                "unverified_results",
+                "unverified_no_hits",
+                "results",
+                "no_hits",
+            )
+        )
         failures = sum(
             search[key]
             for key in (
@@ -428,6 +439,8 @@ def render_health(
         total = sum(search.values())
         unknown = total - (
             complete
+            + incomplete
+            + unverified
             + search["no_channel_teams"]
             + search["denied"]
             + search["invalid_request"]
@@ -438,9 +451,11 @@ def render_health(
             (
                 period,
                 total,
-                search["results"],
-                search["no_hits"],
-                f"{search['no_hits']}/{complete}" if complete else "—",
+                search["complete_results"],
+                search["complete_no_hits"],
+                f"{search['complete_no_hits']}/{complete}" if complete else "—",
+                incomplete,
+                unverified,
                 search["no_channel_teams"],
                 search["denied"],
                 search["invalid_request"],
@@ -518,9 +533,11 @@ def render_health(
             (
                 "Period",
                 "Searches",
-                "Results",
-                "No hits",
+                "Complete with hits",
+                "Complete with no hits",
                 "Empty / complete",
+                "Index incomplete",
+                "Coverage unverified",
                 "No channel teams",
                 "Denied",
                 "Invalid",

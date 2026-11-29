@@ -147,9 +147,15 @@ class HealthTest(unittest.TestCase):
             "answer", "full", admitted=True, at=self.previous + timedelta(minutes=1)
         )
         for outcome in (
-            "results",
-            "results",
+            "complete_results",
+            "complete_results",
+            "complete_no_hits",
+            "incomplete_results",
+            "incomplete_no_hits",
+            "unverified_results",
+            "unverified_no_hits",
             "no_hits",
+            "results",
             "no_channel_teams",
             "denied",
             "embedding_error",
@@ -176,7 +182,7 @@ class HealthTest(unittest.TestCase):
         )
         self.assertIn("<td>Previous</td><td>1</td><td>1</td><td>1</td>", page)
         self.assertIn(
-            "<td>Current</td><td>9</td><td>2</td><td>1</td><td>1/3</td>"
+            "<td>Current</td><td>15</td><td>2</td><td>1</td><td>1/3</td><td>2</td><td>4</td>"
             "<td>1</td><td>1</td><td>0</td><td>2</td><td>1</td><td>1</td>",
             page,
         )

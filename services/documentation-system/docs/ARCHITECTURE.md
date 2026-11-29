@@ -816,8 +816,21 @@ Dependency errors never trigger broader or keyword-only fallback.
 ### Search and catalog health
 
 Authorized search emits one platform outcome per request when shared telemetry
-is enabled, independently of the optional search audit field. A completed query
-with no hits contributes to the empty-search rate. Missing channel configuration,
+is enabled, independently of the optional search audit field. PostgreSQL computes
+coverage and both ranking branches in one statement. They share the active,
+authorized documents and a grant-expiry instant. The coverage scan touches one
+serving-model chunk header per document and uses the stored content hash. It runs
+only when telemetry or search outcome auditing is enabled. Only a bounded outcome
+leaves the service.
+
+A document with searchable text needs the serving model, dimensions and matching
+body and title hashes. Missing or stale sets are incomplete, including documents
+indexed only by another model. Missing expected content or a legacy set without
+a title hash leaves coverage unverified. A known gap takes precedence. Blank text
+is complete when its serving set is empty. A link-only, fetch-disabled document
+with neither text nor a serving set needs no index. An empty authorized corpus
+is complete. The API preserves any hits even when coverage is incomplete. Only a
+verified complete query with zero hits contributes to the empty-search numerator. Missing channel configuration,
 denials and upstream failures have their own results. Search spans start after
 authentication, with separate observations for early framework rejections and
 cancellations. Completed results are recorded after FastAPI response validation

@@ -113,8 +113,13 @@ window, recovery cases, and release evidence.
 
 With `SEARCH_OUTCOME_AUDIT_ENABLED=true`, filter this environment's restricted
 catalog request logs to `POST /search` and group by `search_outcome` and HTTP
-status. The added field contains only a fixed label. `results` and `no_hits`
-describe the visible serving index. Neither proves complete source coverage.
+status. The optional audit field keeps `results` and `no_hits` for searches with
+verified coverage of the caller's authorized catalog. Shared telemetry records
+those as `complete_results` and `complete_no_hits`. A known gap produces
+`incomplete_results` or `incomplete_no_hits`. Insufficient evidence produces
+`unverified_results` or `unverified_no_hits`. The public response always uses the
+existing results array. Coverage labels describe stored authorized catalog data;
+they cannot establish that discovery found every upstream document.
 `no_channel_teams` means the directory resolved an empty channel scope and no
 search ran. `denied`, `invalid_request`, `directory_unavailable`,
 `embedding_error` and `storage_unavailable` identify other exit paths.
@@ -124,10 +129,11 @@ the failure location with a fixed error message to protect query and result
 text. Results count after FastAPI validates and serializes the response. An ASGI
 request cancelled before that point records `cancelled`. A client disconnect
 observed during upload also records `cancelled` and a local HTTP status of 499.
-Successful serialization does not confirm delivery to the caller. Count `results` and `no_hits` only on HTTP 200.
-A missing label is unclassified. For the share of executed index searches
-returning zero hits, use `no_hits / (results + no_hits)` and leave an empty
-denominator blank. Use the existing duration field to compare slow requests.
+Successful serialization does not confirm delivery to the caller. The dashboard's
+empty rate uses only the two verified complete outcomes and leaves a zero
+denominator blank. Older shared events labelled `results` or `no_hits` have no
+per-request coverage evidence and count as unverified. Use the existing duration
+field to compare slow requests.
 
 Ranking is hybrid exact cosine plus complete keyword matching, with reciprocal
 rank fusion (`1/(60+vector_rank) + 1/(60+keyword_rank)`). Each branch considers up

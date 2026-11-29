@@ -395,8 +395,8 @@ def test_unhandled_search_error_keeps_stack_and_redacts_values(ctx, monkeypatch,
 @pytest.mark.parametrize(
     "case_name,expected",
     [
-        ("alice", "results"),
-        ("empty-relevance", "no_hits"),
+        ("alice", "complete_results"),
+        ("empty-relevance", "complete_no_hits"),
         ("denied-person", "denied"),
         ("scope-unavailable", "directory_unavailable"),
     ],
@@ -635,7 +635,12 @@ def test_collector_replay_counts_each_search_and_isolates_untrusted_trace(
             )
         )
         dump = "\n".join(db.iterdump())
-    assert totals == {"denied": 1, "invalid_request": 1, "no_hits": 1, "results": 1}
+    assert totals == {
+        "denied": 1,
+        "invalid_request": 1,
+        "complete_no_hits": 1,
+        "complete_results": 1,
+    }
     assert len(pairs) == len({row[2] for row in pairs}) == len({row[3] for row in pairs}) == 4
     for result, trace, _, _ in pairs:
         if result == "denied":
@@ -688,3 +693,41 @@ def test_search_upload_disconnect_uses_network_event_not_task_cancellation(
     ) == [("catalog.search", "cancelled"), ("http.request", "cancelled")]
     [audit] = [row for row in events if row.get("path") == "/search" and "status" in row]
     assert audit["status"] == 499
+
+
+def test_coverage_partitions_hits_and_empty_searches_without_disclosing_docs(
+    ctx, monkeypatch, capsys
+):
+    from platform_auth import telemetry
+
+    client, storage, docs, _, _, keys = ctx
+    monkeypatch.setenv("TELEMETRY_ENABLED", "true")
+    monkeypatch.setenv("TELEMETRY_ENV", "local")
+    monkeypatch.setattr(get_settings(), "search_outcome_audit_enabled", True)
+
+    def request(query="CPSIF"):
+        response = client.post("/search", headers=person_headers(keys), json={"query": query})
+        assert response.status_code == 200
+        assert set(response.json()) == {"results"}
+        assert telemetry.flush(2)
+        output = capsys.readouterr().out
+        events = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+        [end] = [
+            e for e in events if e.get("operation") == "catalog.search" and e["event_name"] == "end"
+        ]
+        assert "measures" not in end and str(docs["personal-alice"].id) not in json.dumps(end)
+        return end["result"], len(response.json()["results"])
+
+    initial, count = request()
+    assert initial == "complete_results" and count > 1
+    assert request("unrelated galaxies") == ("complete_no_hits", 0)
+    doc = docs["personal-alice"]
+    [original] = storage.list_doc_chunks(doc.id)
+    storage.replace_doc_chunks(doc.id, [original.model_copy(update={"source_title_hash": None})])
+    assert request() == ("unverified_results", count)
+    assert request("unrelated galaxies") == ("unverified_no_hits", 0)
+    storage.replace_doc_chunks(doc.id, [])
+    assert request() == ("incomplete_results", count - 1)
+    for doc in docs.values():
+        storage.replace_doc_chunks(doc.id, [])
+    assert request() == ("incomplete_no_hits", 0)

@@ -168,9 +168,11 @@ accept all intended parts. An unrecognized answer or HTTP outcome counts as
 unknown. The Timed column gives the denominator for each latency mean. The median
 covers fully delivered answers with agreed timings. Tool rounds count model calls
 that requested tools. Part counts exclude notices. Empty search rate divides
-complete zero-hit searches by successful searches with hits plus successful
-zero-hit searches. Failures, cancellations, and unknown outcomes each count
-toward total searches and are excluded from this rate.
+verified complete zero-hit searches by all searches with verified complete
+authorized index coverage. The index can return hits while coverage is incomplete.
+The dashboard counts known gaps and unverified coverage separately. Older hit and
+no-hit observations lack coverage evidence and count as unverified. Failures,
+cancellations and unknown outcomes still count toward total searches.
 
 Select background traffic for scheduled catalog runs. The catalog measures content,
 index and access in one read after guard release. A newer release can supersede a

@@ -16,13 +16,14 @@ from contracts.retrieval import (
     EmbeddingClient,
     EmbeddingError,
     RetrievalUnavailable,
+    SearchIndexCoverage,
     SearchRequest,
     SearchResponse,
 )
 from contracts.storage import StorageAdapter
 from contracts.visibility import Actor, Channel
 from platform_auth import AuthedKey
-from platform_auth.telemetry import span
+from platform_auth.telemetry import enabled, span
 from src.api.auth import get_on_behalf_actor, require_api_key
 from src.api.deps import get_directory, get_embeddings, get_storage
 from src.config import get_settings
@@ -35,7 +36,7 @@ def _observe(request: Request, outcome: str) -> None:
     if get_settings().search_outcome_audit_enabled:
         request.state.audit_extra = {
             **getattr(request.state, "audit_extra", {}),
-            "search_outcome": outcome,
+            "search_outcome": outcome.removeprefix("complete_"),
         }
 
 
@@ -193,6 +194,9 @@ def search(
     except EmbeddingError as exc:
         _observe(request, "embedding_error")
         raise HTTPException(exc.status_code, "query embedding unavailable") from None
+    coverage = (
+        SearchIndexCoverage() if enabled() or get_settings().search_outcome_audit_enabled else None
+    )
     try:
         results = storage.search_chunks(
             query=payload.query,
@@ -200,11 +204,13 @@ def search(
             visibility=visibility,
             k=payload.k,
             min_cosine=get_settings().search_min_cosine,
+            coverage=coverage,
         )
     except RetrievalUnavailable:
         _observe(request, "storage_unavailable")
         raise HTTPException(503, "retrieval storage unavailable") from None
     _warn_on_excluded_docs(storage, embedding.model)
     response = SearchResponse(results=results)
-    request.state.search_result = "results" if results else "no_hits"
+    hits = "results" if results else "no_hits"
+    request.state.search_result = f"{coverage.status}_{hits}" if coverage else hits
     return response

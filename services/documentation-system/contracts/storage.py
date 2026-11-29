@@ -3,7 +3,7 @@ from datetime import datetime
 from typing import Protocol
 from uuid import UUID
 
-from contracts.retrieval import QueryEmbedding, SearchHit
+from contracts.retrieval import QueryEmbedding, SearchHit, SearchIndexCoverage
 from contracts.types import (
     ApiKey,
     Doc,
@@ -160,6 +160,7 @@ class StorageAdapter(Protocol):
         visibility: RetrievalContext,
         k: int,
         min_cosine: float,
+        coverage: SearchIndexCoverage | None = None,
     ) -> list[SearchHit]:
         """Hybrid RRF search; no default/unfiltered visibility is allowed.
 
@@ -170,6 +171,8 @@ class StorageAdapter(Protocol):
         ASCII alphanumeric query terms. RRF constant 60; ties use doc id and
         ordinal. Return at most k citations, possibly none. Invalid arguments
         raise ValueError before I/O; storage errors raise RetrievalUnavailable.
+        If supplied, fill the request-local index coverage for the same visible
+        corpus, independent of match thresholds or the number of returned hits.
         """
         ...
 

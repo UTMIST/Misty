@@ -221,30 +221,56 @@ class InMemoryStorageAdapter:
         data["tags"] = sorted(self._tags.get(doc.id, set()))
         return Doc(**data)
 
-    def _grant_pairs(self, doc_id: UUID) -> list[tuple[str, UUID | None, str]]:
-        now = _now()
+    def _grant_pairs(
+        self, doc_id: UUID, at: datetime | None = None
+    ) -> list[tuple[str, UUID | None, str]]:
+        now = at or _now()
         return [
             (grant.grantee_type, grant.grantee_id, grant.origin)
             for grant in self._grants.get(doc_id, [])
             if grant.origin == "manual" or grant.expires_at is not None and grant.expires_at > now
         ]
 
-    def _visible(self, doc: Doc, visibility: ActorContext) -> bool:
+    def _visible(self, doc: Doc, visibility: ActorContext, at: datetime | None = None) -> bool:
         return doc_visible(
             visibility,
             owning_person_id=doc.owning_person_id,
             owning_team_id=doc.owning_team_id,
-            grants=self._grant_pairs(doc.id),
+            grants=self._grant_pairs(doc.id, at),
         )
 
-    def search_chunks(self, *, query, embedding, visibility, k, min_cosine) -> list[SearchHit]:
+    def search_chunks(
+        self, *, query, embedding, visibility, k, min_cosine, coverage=None
+    ) -> list[SearchHit]:
         embedding: QueryEmbedding = validate_search(query, embedding, visibility, k, min_cosine)
         query_norm = sqrt(sum(v * v for v in embedding.vector))
         vector, keyword = [], []
-        for doc in self._docs.values():
-            if not doc.active or not self._visible(doc, visibility):
+        status = "complete"
+        at = _now()
+        for doc in list(self._docs.values()):
+            if not doc.active or not self._visible(doc, visibility, at):
                 continue
-            for chunk in self._doc_chunks(doc.id):
+            chunks = self._chunks.get(doc.id, {}).get(embedding.model, [])
+            if coverage is not None and status != "incomplete":
+                content = self._content.get(doc.id)
+                current = chunks[0] if chunks else None
+                if content is None:
+                    if current or self._sources[doc.source_id].content_fetch_enabled:
+                        status = "unverified"
+                elif not current:
+                    if content[0].strip():
+                        status = "incomplete"
+                elif (
+                    current.dimensions != embedding.dimensions
+                    or current.source_content_hash != content[1]
+                    or not content[0].strip()
+                ):
+                    status = "incomplete"
+                elif current.source_title_hash is None:
+                    status = "unverified"
+                elif current.source_title_hash != content_hash(doc.title or ""):
+                    status = "incomplete"
+            for chunk in chunks:
                 if (
                     chunk.embedding_model != embedding.model
                     or chunk.dimensions != embedding.dimensions
@@ -278,7 +304,10 @@ class InMemoryStorageAdapter:
             branch.sort(key=lambda pair: (-pair[0], pair[1].doc_id, pair[1].chunk.ordinal))
             return [hit for _, hit in branch[:limit]]
 
-        return fuse(ranked(vector), ranked(keyword), k)
+        hits = fuse(ranked(vector), ranked(keyword), k)
+        if coverage is not None:
+            coverage.status = status
+        return hits
 
     # --- Docs ---
 
