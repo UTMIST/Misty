@@ -2,7 +2,7 @@ import httpx
 
 from platform_auth.telemetry import trace_headers
 
-from contracts.login import VerificationRateLimited, VerificationUnavailable
+from contracts.login import VerificationRateLimited, VerificationTimeout, VerificationUnavailable
 
 
 class HttpVerificationClient:
@@ -16,14 +16,20 @@ class HttpVerificationClient:
 
     def _post(self, path: str, payload: dict) -> httpx.Response:
         try:
-            return self._client.post(
+            response = self._client.post(
                 f"{self._base_url}/verification/{path}",
                 json=payload,
                 headers=trace_headers(),
                 follow_redirects=False,
             )
+        except httpx.TimeoutException:
+            raise VerificationTimeout("verification unreachable") from None
         except httpx.HTTPError:
             raise VerificationUnavailable("verification unreachable") from None
+
+        if response.status_code in (408, 504):
+            raise VerificationTimeout("verification request timed out")
+        return response
 
     def request_code(self, subject: str, email: str) -> None:
         response = self._post("request-code", {"subject": subject, "email": email})

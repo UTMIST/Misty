@@ -532,3 +532,58 @@ def test_login_spans_keep_private_values_out_and_external_context_disconnected(l
         value not in serialized
         for value in (EMAIL, PERSON_ID, challenge, "098765", "192.0.2.1", "ac" * 16)
     )
+
+
+@pytest.mark.parametrize("phase", ["directory", "send", "check", "status"])
+@pytest.mark.parametrize(
+    "failure,outcome", [("read", "timeout"), ("504", "timeout"), ("503", "unavailable")]
+)
+def test_upstream_deadlines_remain_private_and_are_not_retried(
+    login, monkeypatch, phase, failure, outcome
+):
+    import httpx
+    from platform_auth import telemetry
+    from src.directory.http_client import HttpDirectoryClient
+    from src.verification.http_client import HttpVerificationClient
+
+    client, _, directory, verification = login
+    challenge = start(client).json()["challenge_id"] if phase == "check" else None
+    events, calls = [], []
+    monkeypatch.setattr(telemetry._emitter, "offer", events.append)
+    monkeypatch.setenv("TELEMETRY_ENABLED", "true")
+    monkeypatch.setenv("TELEMETRY_ENV", "local")
+
+    def fail(request):
+        calls.append(request.url.path)
+        if failure == "read":
+            raise httpx.ReadTimeout("private timeout details", request=request)
+        return httpx.Response(int(failure), text="private upstream details")
+
+    with httpx.Client(transport=httpx.MockTransport(fail)) as transport:
+        if phase in ("directory", "status"):
+            upstream = HttpDirectoryClient("http://directory.test", "private-key", client=transport)
+            method = "get_person_by_email" if phase == "directory" else "get_person"
+            monkeypatch.setattr(directory, method, getattr(upstream, method))
+        else:
+            upstream = HttpVerificationClient(
+                "http://verification.test", "private-key", client=transport
+            )
+            method = "request_code" if phase == "send" else "confirm_code"
+            monkeypatch.setattr(verification, method, getattr(upstream, method))
+        if phase == "check":
+            response = confirm(client, challenge)
+            expected = {"login.check", "login.confirm"}
+            assert response.status_code == 503
+            assert response.json() == {"detail": "login temporarily unavailable"}
+        elif phase == "status":
+            response = client.get(f"/v1/auth/people/{PERSON_ID}/status")
+            expected = {"login.directory", "login.status"}
+            assert response.status_code == 503
+            assert response.json() == {"detail": "directory temporarily unavailable"}
+        else:
+            assert start(client).status_code == 202
+            expected = {f"login.{phase}", "login.delivery"}
+    assert len(calls) == 1
+    observed = {e["operation"]: e["result"] for e in events if e["event_name"] == "end"}
+    assert {name: observed[name] for name in expected} == dict.fromkeys(expected, outcome)
+    assert "private" not in str(events) and EMAIL not in str(events)

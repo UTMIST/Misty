@@ -129,7 +129,10 @@ The gateway starts a fresh trace for public traffic. The generic start response
 and the background delivery have separate observations. Delivery keeps the
 start span as its parent and records directory eligibility, safe pre-send
 cooldown, and the verification request. Confirmation records the code check,
-identity recheck and single-use redemption. A follow-up HTTP request has its own
+identity recheck and single-use redemption. An upstream transport deadline or
+HTTP 408/504 records `timeout` on the dependency and its enclosing operation.
+Other upstream outages record `unavailable`. Only an explicit pre-send
+cooldown can trigger a delivery retry. A follow-up HTTP request has its own
 trace. Login challenges, code values, addresses, account IDs, network addresses
 and API key values are absent from the typed events. The local three-service
 check uses synthetic input and fake email delivery.

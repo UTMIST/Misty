@@ -4,7 +4,7 @@ import httpx
 
 from platform_auth.telemetry import trace_headers
 
-from contracts.directory import DirectoryUnavailable
+from contracts.directory import DirectoryTimeout, DirectoryUnavailable
 
 _TIMEOUT = httpx.Timeout(5.0)
 
@@ -39,9 +39,13 @@ class HttpDirectoryClient:
                 json=body,
                 follow_redirects=False,
             )
+        except httpx.TimeoutException:
+            raise DirectoryTimeout("directory unreachable") from None
         except httpx.HTTPError:
             # Transport exceptions can contain URLs; keep logs free of upstream data.
             raise DirectoryUnavailable("directory unreachable") from None
+        if resp.status_code in (408, 504):
+            raise DirectoryTimeout("directory request timed out")
         if resp.status_code == 404:
             return None
         if not (200 <= resp.status_code < 300):

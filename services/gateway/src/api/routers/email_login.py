@@ -10,7 +10,7 @@ from starlette.concurrency import run_in_threadpool
 
 from platform_auth.telemetry import active_span, span, trace_headers
 
-from contracts.directory import DirectoryClient, DirectoryUnavailable
+from contracts.directory import DirectoryClient, DirectoryTimeout, DirectoryUnavailable
 from contracts.login import (
     EmailConfirmIn,
     EmailConfirmOut,
@@ -21,6 +21,7 @@ from contracts.login import (
     PersonStatusOut,
     VerificationClient,
     VerificationRateLimited,
+    VerificationTimeout,
     VerificationUnavailable,
 )
 from contracts.storage import StorageAdapter
@@ -33,6 +34,10 @@ logger = logging.getLogger("gateway.login")
 router = APIRouter(prefix="/v1/auth", tags=["email login"])
 
 
+def _upstream_outcome(exc):
+    return "timeout" if isinstance(exc, (DirectoryTimeout, VerificationTimeout)) else "unavailable"
+
+
 @contextmanager
 def _component(operation, **options):
     with span(operation, service="gateway", **options) as call:
@@ -41,8 +46,8 @@ def _component(operation, **options):
         except VerificationRateLimited:
             call.outcome("cooldown")
             raise
-        except (DirectoryUnavailable, VerificationUnavailable):
-            call.outcome("unavailable")
+        except (DirectoryUnavailable, VerificationUnavailable) as exc:
+            call.outcome(_upstream_outcome(exc))
             raise
         except HTTPException as exc:
             call.outcome(
@@ -141,8 +146,8 @@ async def _attempt_delivery(challenge, storage, directory, verification):
                 await sleep(exc.retry_after)
                 continue
             result = "cooldown"
-        except (DirectoryUnavailable, VerificationUnavailable):
-            result = "unavailable"
+        except (DirectoryUnavailable, VerificationUnavailable) as exc:
+            result = _upstream_outcome(exc)
         except Exception:
             # Exceptions may carry URLs, SQL parameters or provider response bodies.
             result = "failed"

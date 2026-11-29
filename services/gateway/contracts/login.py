@@ -12,6 +12,10 @@ class VerificationUnavailable(Exception):
     """Private verification failed; no upstream payload may escape."""
 
 
+class VerificationTimeout(VerificationUnavailable):
+    """The upstream deadline expired before a usable response arrived."""
+
+
 class VerificationRateLimited(VerificationUnavailable):
     """Verification explicitly refused delivery before sending any email."""
 
