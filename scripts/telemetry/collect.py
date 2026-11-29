@@ -156,6 +156,7 @@ def pull(db, args, now):
     prune(db, now)
     observed = iso(now)
     source_id = args.service_id if args.command == "railway" else ""
+    legacy_traffic = args.traffic if args.service == "discord-bot" else None
     counts = Counter()
     drops = 0
     reported_loss = False
@@ -180,18 +181,23 @@ def pull(db, args, now):
             with db:
                 bind(db, "railway_environment", args.environment_id)
                 bound = db.execute(
-                    "select service from sources where source_id=?", (source_id,)
+                    "select service,legacy_traffic from sources where source_id=?",
+                    (source_id,),
                 ).fetchone()
-                if bound and bound[0] != args.service:
+                if bound and (
+                    bound[0] != args.service or bound[1] not in (None, legacy_traffic)
+                ):
                     raise ValueError("source binding mismatch")
                 db.execute(
-                    """insert into sources(service,source_id,first_start) values(?,?,?)
-                       on conflict(service,source_id) do update set first_start=excluded.first_start
-                       where sources.first_start is null""",
+                    """insert into sources(service,source_id,first_start,legacy_traffic) values(?,?,?,?)
+                       on conflict(service,source_id) do update set first_start=coalesce(sources.first_start,excluded.first_start),
+                         legacy_traffic=coalesce(sources.legacy_traffic,excluded.legacy_traffic)
+                       where sources.first_start is null or (sources.legacy_traffic is null and excluded.legacy_traffic is not null)""",
                     (
                         args.service,
                         source_id,
                         iso(end - timedelta(seconds=args.window_seconds)),
+                        legacy_traffic,
                     ),
                 )
         db.execute("begin immediate")

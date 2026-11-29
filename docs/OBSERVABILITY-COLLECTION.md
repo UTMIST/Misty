@@ -60,7 +60,8 @@ For the catalog API, discovery cron and refresh cron, use the same
 `--service documentation-system` and a different `--service-id` for each.
 All three use the same environment database. Each UUID has its own first
 window, checkpoint, failures and loss counters. A UUID is bound to one
-logical service. File imports have a separate status row per logical service
+logical service. A live Discord bot UUID also binds its legacy recording traffic
+class from `--traffic`. File imports have a separate status row per logical service
 and leave every live cursor untouched.
 
 Opening an older database assigns its existing history to the Railway UUID

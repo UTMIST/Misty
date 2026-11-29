@@ -308,6 +308,19 @@ class CollectorTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "binding mismatch"):
             poll(api, 3, [])
 
+    def test_live_recording_source_keeps_its_legacy_traffic_class(self):
+        self.args.command = "railway"
+        self.args.service = "discord-bot"
+        with patch.object(collect, "railway_rows", return_value=[]):
+            self.read()
+            self.args.traffic = "member"
+            with self.assertRaisesRegex(ValueError, "source binding mismatch"):
+                self.read()
+        self.assertEqual(
+            self.db.execute("select legacy_traffic from sources").fetchone(),
+            ("synthetic",),
+        )
+
     def test_migrate_single_source_keeps_bound_cursor_failure_and_first_unread_window(
         self,
     ):

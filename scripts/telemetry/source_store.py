@@ -1,7 +1,7 @@
 """Persistent source identities and certified Railway read windows."""
 
 SOURCES_SCHEMA = """create table if not exists sources(
- service text not null, source_id text not null default '', first_start text,
+ service text not null, source_id text not null default '', first_start text, legacy_traffic text,
  checkpoint text,observed_at text,last_success text,last_error text,
  gaps integer not null default 0,rejected integer not null default 0,drops integer not null default 0,
  primary key(service,source_id)
@@ -14,6 +14,8 @@ def configure_sources(db):
     if legacy:
         db.execute("alter table sources rename to sources_v1")
     db.execute(SOURCES_SCHEMA)
+    if columns and not legacy and "legacy_traffic" not in columns:
+        db.execute("alter table sources add column legacy_traffic text")
     db.execute("""create table if not exists source_windows(
         service text not null, source_id text not null, partial integer not null,
         start text not null, end text not null, primary key(service,source_id,partial,end)
