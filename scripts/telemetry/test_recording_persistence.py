@@ -401,6 +401,50 @@ class RecordingPersistenceTest(unittest.TestCase):
             ("unconfirmed", "save.confirmed", "link.pending"),
         )
 
+    def test_investigation_reports_overflow_at_the_linked_trace_limit(self):
+        service = "documentation-system"
+        calls = [
+            self.end(
+                service,
+                "catalog.writer_search",
+                "success",
+                trace_id=f"{i + 1000:032x}",
+                span_id=f"{i + 1000:016x}",
+                link_trace_id=self.trace,
+                link_span_id=self.bot[0]["span_id"],
+            )
+            for i in range(101)
+        ]
+        self.write(service, calls[:100])
+        build(self.raw, self.snapshot, "local", self.now)
+
+        def investigation():
+            with (
+                closing(readonly(self.raw, "local")) as raw,
+                closing(readonly(self.snapshot, "local")) as snap,
+            ):
+                return report_page(
+                    snap,
+                    raw,
+                    "local",
+                    "attempt/" + self.trace,
+                    {"traffic": "synthetic", "end": iso(self.now)},
+                    "developer",
+                    self.now,
+                    300,
+                )
+
+        notice = "Timeline limited to the recording and 100 linked traces."
+        page = investigation()
+        self.assertNotIn(notice, page)
+        self.assertEqual(page.count("catalog.writer_search</a>"), 100)
+        # A new linked trace arrives while the published snapshot stays fixed.
+        self.write(service, calls[100:])
+        page = investigation()
+        self.assertIn(notice, page)
+        self.assertNotIn("first 500 observations", page)
+        self.assertEqual(sum(f"<td>{c['span_id']}</td>" in page for c in calls), 100)
+
     def test_tree_only_links_to_spans_in_its_component_view(self):
         service = "documentation-system"
         earlier = iso(self.now - timedelta(minutes=8))

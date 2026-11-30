@@ -257,20 +257,24 @@ def render_recording(db, raw, view, params, role, base, period, flags, aged):
         body += "<p>Last recording observation at " + esc(row["last_seen"]) + ".</p>"
         # Follow async links from the recording in this environment. UNION also
         # terminates cycles. The collector has already validated the payload.
+        floor = iso(retention_floor)
+        traces = [
+            r[0]
+            for r in raw.execute(
+                """with recursive traces(id) as (
+                    values(?) union select e.trace_id from events e join traces on e.link_trace_id=traces.id
+                    where e.ts>=? and e.traffic in (?,'background') order by 1 limit 102)
+                    select id from traces""",
+                (trace, floor, traffic),
+            )
+        ]
+        if len(traces) > 101:
+            body += '<p class="note">Timeline limited to the recording and 100 linked traces.</p>'
         rows = raw.execute(
-            """with recursive traces(id) as (
-            values(?) union select e.trace_id from events e join traces on e.link_trace_id=traces.id
-              where e.ts>=? and e.traffic in (?,'background') limit 101)
-            select ts,service,operation,event_name,result,trace_id,span_id,parent_span_id,link_span_id,link_trace_id,elapsed_ms,traffic
-              from events where trace_id in (select id from traces) and ts>=? and traffic in (?,'background')
-              order by ts,event_id limit 501""",
-            (
-                trace,
-                iso(retention_floor),
-                traffic,
-                iso(retention_floor),
-                traffic,
-            ),
+            """select ts,service,operation,event_name,result,trace_id,span_id,parent_span_id,link_span_id,link_trace_id,elapsed_ms,traffic
+               from events where trace_id in (select value from json_each(?)) and ts>=? and traffic in (?,'background')
+               order by ts,event_id limit 501""",
+            (json.dumps(traces[:101]), floor, traffic),
         ).fetchall()
         if len(rows) > 500:
             body += (
