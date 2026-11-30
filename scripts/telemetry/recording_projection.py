@@ -109,7 +109,7 @@ def project_recordings(raw, snap, traffic, cutoff, bot_boot):
                   select 1 from events parent where parent.trace_id=terminals.origin
                     and parent.span_id=terminals.origin_span and parent.traffic=:traffic and parent.ts>=:cutoff)
             )
-            select trace_id,payload from events where service='discord-bot' and traffic=:traffic
+            select trace_id,json_set(payload,'$.ts',ts) from events where service='discord-bot' and traffic=:traffic
                 and ts>=:cutoff and json_extract(payload,'$.schema')='misty.recording.v1'
             union all select target,json_object('trace_id',target,'ts',ts,'persistence',state)
                 from evidence where state is not null order by 1""",

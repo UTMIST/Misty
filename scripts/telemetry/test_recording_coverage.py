@@ -254,6 +254,28 @@ class RecordingCoverage(unittest.TestCase):
                 iso(T0 + timedelta(minutes=5)),
             )
 
+    def test_every_accepted_timestamp_representation_reaches_the_overview(self):
+        end = T0 + HOUR
+        at = T0 + timedelta(minutes=1)
+        rows = []
+        for i, stamp in enumerate(
+            (
+                iso(at),
+                at.strftime("%Y-%m-%dT%H:%M:%S.000+00"),
+                (at - timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M:%S.000-05"),
+                at.strftime("%Y%m%dT%H%M%S.000+0000"),
+            ),
+            start=1,
+        ):
+            for mark in ("record.pdf_requested", "capture.start_denied"):
+                row = wire(mark, at, trace=f"{i:032x}")
+                row["message"] = json.dumps(dict(json.loads(row["message"]), ts=stamp))
+                rows.append(row)
+        counts = self.poll(end, rows)
+        self.assertEqual(counts["added"], len(rows))
+        page = self.page(end)
+        self.assertIn("<td>Selected</td><td>PDF only</td><td>4</td><td>0</td>", page)
+
     def test_denial_is_observed_separately_from_started_and_completion(self):
         end = T0 + HOUR
         rows = [
