@@ -424,6 +424,88 @@ class RecordingPersistenceTest(unittest.TestCase):
             ("unconfirmed", "save.confirmed", "link.pending"),
         )
 
+    def test_tree_uses_all_retained_terminals_for_displayed_spans(self):
+        service = "documentation-system"
+        operation = "catalog.writer_create"
+        early = iso(self.now - timedelta(minutes=8))
+        late = iso(self.now - timedelta(minutes=2))
+        duration = self.end(service, operation, "success", ts=early, elapsed_ms=321)
+        outcome = self.end(service, operation, "success", ts=early, elapsed_ms=123)
+        open_call = self.end(
+            service, operation, "started", ts=early, event_name="start", elapsed_ms=0
+        )
+        delayed = dict(open_call, span_id=uuid4().hex[:16], event_id=uuid4().hex)
+        self.write(service, [duration, outcome, open_call, delayed])
+        middle = iso(self.now - timedelta(minutes=5))
+        self.write(
+            service,
+            [
+                self.end(service, "catalog.writer_search", "success", ts=middle)
+                for _ in range(500)
+            ],
+        )
+        build(self.raw, self.snapshot, "local", self.now)
+        params = {"traffic": "synthetic", "end": iso(self.now)}
+
+        def page(view, **filters):
+            with (
+                closing(readonly(self.raw, "local")) as raw,
+                closing(readonly(self.snapshot, "local")) as snap,
+            ):
+                return report_page(
+                    snap,
+                    raw,
+                    "local",
+                    view,
+                    params | filters,
+                    "developer",
+                    self.now,
+                    300,
+                )
+
+        def tree():
+            html = page("attempt/" + self.trace)
+            self.assertIn("first 500 observations", html)
+            return html.split("<h2>Call tree</h2>")[1]
+
+        def cell(span, elapsed):
+            return f"<td>{span['span_id']}</td><td>Root</td><td>{elapsed}</td>"
+
+        initial = tree()
+        self.assertIn(cell(duration, "321 ms"), initial)
+        self.assertIn(cell(delayed, "—"), initial)
+        self.write(
+            service,
+            [
+                dict(duration, ts=late, elapsed_ms=789, event_id=uuid4().hex),
+                dict(outcome, ts=late, result="failed", event_id=uuid4().hex),
+                dict(
+                    delayed,
+                    ts=late,
+                    event_name="end",
+                    result="success",
+                    elapsed_ms=456,
+                    event_id=uuid4().hex,
+                ),
+            ],
+        )
+
+        # The raw investigation leads the component snapshot. Its visible spans
+        # already incorporate the new end and the two disputes beyond the limit.
+        def assert_timings():
+            current = tree()
+            for call in (duration, outcome, open_call):
+                self.assertIn(cell(call, "—"), current)
+            self.assertIn(cell(delayed, "456 ms"), current)
+
+        assert_timings()
+        build(self.raw, self.snapshot, "local", self.now)
+        assert_timings()
+        component = page("component", service=service, operation=operation)
+        self.assertIn(
+            "4 observed calls · Median 456 ms · p95 — · 1 timed samples", component
+        )
+
     def test_investigation_reports_overflow_at_the_linked_trace_limit(self):
         service = "documentation-system"
         calls = [

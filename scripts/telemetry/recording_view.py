@@ -298,7 +298,7 @@ def render_recording(db, raw, view, params, role, base, period, flags, aged):
                 for r in rows
             ],
         )
-        body += "<h2>Call tree</h2>" + span_tree(rows, db, base, period)
+        body += "<h2>Call tree</h2>" + span_tree(rows, db, raw, base, period)
     elif view == "component":
         service = params.get("service", "")
         op = params.get("operation", "")
@@ -380,10 +380,9 @@ def component_at(row, until, current):
     return row["first_result"], row["first_elapsed_ms"]
 
 
-def span_tree(rows, db, base, period):
+def span_tree(rows, db, raw, base, period):
     q = period.query
     spans = {}
-    disputed = set()
     disputed_parents = set()
     children = {}
     for r in rows:
@@ -394,14 +393,23 @@ def span_tree(rows, db, base, period):
             for k in ("parent_span_id", "link_trace_id", "link_span_id")
         ):
             disputed_parents.add(key)
-        if r["event_name"] == "end" and previous and previous["event_name"] == "end":
-            if (r["result"], r["elapsed_ms"]) != (
-                previous["result"],
-                previous["elapsed_ms"],
-            ):
-                disputed.add(key)
         if previous is None or r["event_name"] == "end":
             spans[key] = r
+    # The timeline is capped, and a later raw receipt may already supersede
+    # the snapshot. Check every retained terminal for each visible shared span.
+    shared_keys = [key for key, r in spans.items() if r["operation"] != "recording"]
+    durations = {
+        (trace, span): elapsed
+        for trace, span, elapsed in raw.execute(
+            """select e.trace_id,e.span_id,min(e.elapsed_ms)
+               from json_each(?) v cross join events e
+               where e.trace_id=json_extract(v.value,'$[0]') and e.span_id=json_extract(v.value,'$[1]')
+                 and e.event_name='end' and e.ts>=? and e.traffic in (?,'background')
+               group by e.trace_id,e.span_id
+               having min(e.result)=max(e.result) and min(e.elapsed_ms)=max(e.elapsed_ms)""",
+            (json.dumps(shared_keys), iso(period.retention_floor), period.traffic),
+        )
+    }
     # Only link to a component if this snapshot actually lists that specific
     # span in the selected period and traffic class. The raw timeline can lead
     # the snapshot and can also contain late or background recovery work.
@@ -471,11 +479,7 @@ def span_tree(rows, db, base, period):
                     esc(r["service"]),
                     esc(r["span_id"]),
                     esc(note),
-                    ms(
-                        r["elapsed_ms"]
-                        if r["event_name"] == "end" and key not in disputed
-                        else None
-                    ),
+                    ms(durations.get(key)),
                 ]
             )
             for child in reversed(children.get(key, [])):
