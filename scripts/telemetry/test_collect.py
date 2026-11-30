@@ -202,6 +202,106 @@ class CollectorTest(unittest.TestCase):
             self.db.execute("select count from summaries").fetchone(), (1,)
         )
 
+    def test_attribute_decode_error_marks_a_poll_partial(self):
+        self.args.command = "railway"
+
+        def attributes(record):
+            return [
+                {"key": k, "value": v if isinstance(v, str) else json.dumps(v)}
+                for k, v in record.items()
+            ]
+
+        good = attributes(event(dropped_before=0))
+        malformed = attributes(event(dropped_before=0, elapsed_ms="not numeric"))
+        rows = [
+            {"timestamp": TS, "message": "{truncated", "attributes": good},
+            {"timestamp": TS, "attributes": malformed},
+            {"timestamp": TS, "attributes": good + [good[0]]},
+            {"timestamp": TS, "message": "ordinary application output"},
+        ]
+        with patch.object(collect, "railway_rows", return_value=rows):
+            result = self.read()
+        self.assertEqual(
+            [result.get(k, 0) for k in ("added", "rejected", "ignored")], [1, 2, 1]
+        )
+        self.assertEqual(
+            self.db.execute("select partial from source_windows").fetchall(), [(1,)]
+        )
+        self.assertNotIn("not numeric", " ".join(self.db.iterdump()))
+
+    def test_a_stalled_feed_does_not_block_a_sibling_commit(self):
+        self.args.command = "railway"
+        sibling = collect.argparse.Namespace(**vars(self.args))
+        sibling.service_id = SOURCE[:-1] + "3"
+        with closing(connect(self.path / "data.sqlite", "local")) as second:
+            second.execute("pragma busy_timeout=30")
+
+            def read_page(args, start, end):
+                if args.service_id == self.args.service_id:
+                    collect.pull(second, sibling, NOW)
+                return []
+
+            with patch.object(collect, "railway_rows", side_effect=read_page):
+                self.read()
+        self.assertEqual(
+            self.db.execute(
+                "select count(*) from sources where checkpoint=?", (iso(NOW),)
+            ).fetchone(),
+            (2,),
+        )
+
+    def test_older_inflight_read_cannot_rewind_a_newer_checkpoint_or_error(self):
+        self.args.command = "railway"
+        self.args.overlap_seconds = 0
+        other = collect.argparse.Namespace(**vars(self.args))
+        other.until = iso(NOW + timedelta(seconds=30))
+        other.window_seconds = 120
+        with closing(connect(self.path / "data.sqlite", "local")) as second:
+            second.execute("pragma busy_timeout=30")
+
+            def finish_newer_then_older(args, start, end):
+                if args is other:
+                    return []
+                collect.pull(second, other, NOW + timedelta(seconds=30))
+                # Following the newer success, a failed third read must stay visible.
+                with patch.object(
+                    collect,
+                    "railway_rows",
+                    side_effect=collect.ReadFailure("saturated"),
+                ):
+                    with self.assertRaises(collect.ReadFailure):
+                        collect.pull(second, other, NOW + timedelta(seconds=31))
+                return [outer(event(dropped_before=0))]
+
+            with patch.object(
+                collect, "railway_rows", side_effect=finish_newer_then_older
+            ):
+                late = self.read()
+        self.assertEqual(late["added"], 1)
+        self.assertEqual(late["checkpoint"], other.until)
+        row = self.db.execute(
+            "select checkpoint,last_success,last_error from sources"
+        ).fetchone()
+        self.assertEqual(row, (other.until, other.until, "saturated"))
+
+    def test_superseded_read_failure_leaves_newer_success_current(self):
+        self.args.command = "railway"
+        with closing(connect(self.path / "data.sqlite", "local")) as second:
+            # Both pollers started at the same time, so timestamps alone do
+            # not tell us whether the failed read has already been covered.
+            def fail_after_success(args, start, end):
+                with patch.object(collect, "railway_rows", return_value=[]):
+                    collect.pull(second, self.args, NOW)
+                raise collect.ReadFailure("read_failed")
+
+            with patch.object(collect, "railway_rows", side_effect=fail_after_success):
+                with self.assertRaisesRegex(collect.ReadFailure, "read_failed"):
+                    self.read()
+            self.assertEqual(
+                second.execute("select checkpoint,last_error from sources").fetchone(),
+                (iso(NOW), None),
+            )
+
     def test_first_failed_page_can_be_replayed_after_restart_with_smaller_windows(self):
         self.args.command = "railway"
         self.args.overlap_seconds = 0
