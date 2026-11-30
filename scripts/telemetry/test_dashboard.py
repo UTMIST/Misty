@@ -439,13 +439,13 @@ class DashboardTests(unittest.TestCase):
             deliver = discord_send("https://discord.com/api/webhooks/1/fake")
             with closing(sqlite3.connect(self.root / "incidents.sqlite")) as state:
 
-                def transition(value):
+                def transition(value, when=None):
                     return notify(
                         state,
                         "local",
                         "synthetic",
                         {"recording": (value, "fixture")},
-                        now=self.now,
+                        now=when or self.now,
                         owner="William",
                         dashboard="http://127.0.0.1:8090",
                         window=60,
@@ -455,6 +455,9 @@ class DashboardTests(unittest.TestCase):
                 self.assertEqual(transition("breach"), [("recording", "breach", False)])
                 self.assertEqual(transition("breach"), [("recording", "breach", True)])
                 self.assertEqual(transition("breach"), [])
+                self.assertEqual(
+                    transition("healthy", self.now - timedelta(seconds=1)), []
+                )
                 self.assertEqual(
                     transition("healthy"), [("recording", "recovery", False)]
                 )
@@ -619,6 +622,63 @@ class DashboardTests(unittest.TestCase):
             db.commit()
         self.assertIn(
             "No measurements configured", self.request("/local/overview", "lead")[1]
+        )
+
+    def test_delayed_evaluations_cannot_undo_newer_incident_observations(self):
+        path = self.root / "ordered.sqlite"
+        with closing(sqlite3.connect(path)) as state:
+            state.execute("""create table incidents(environment text,traffic text,signal text,
+                open integer,changed text,primary key(environment,traffic,signal))""")
+            state.execute(
+                "insert into incidents values('local','all','collection',1,?)",
+                (iso(self.now),),
+            )
+            state.commit()
+
+        def fire(
+            offset,
+            value,
+            *,
+            traffic="synthetic",
+            signal="collection",
+            ok=True,
+            silenced=False,
+        ):
+            sends = []
+            with closing(sqlite3.connect(path)) as state:
+                results = notify(
+                    state,
+                    "local",
+                    traffic,
+                    {signal: (value, "test")},
+                    now=self.now + timedelta(microseconds=offset),
+                    owner="tester",
+                    dashboard="http://localhost",
+                    window=15,
+                    send=lambda text: sends.append(text) or ok,
+                    silenced=silenced,
+                )
+            self.assertEqual(len(results), len(sends))
+            return results
+
+        self.assertEqual(fire(-1000, "healthy"), [])
+        self.assertEqual(fire(200, "breach", traffic="member"), [])
+        self.assertEqual(fire(100, "healthy"), [])
+        self.assertEqual(
+            fire(300, "healthy", ok=False), [("collection", "recovery", False)]
+        )
+        self.assertEqual(fire(250, "healthy"), [])
+        self.assertEqual(fire(300, "healthy"), [("collection", "recovery", True)])
+        self.assertEqual(fire(400, "breach", silenced=True), [])
+        self.assertEqual(fire(350, "breach"), [])
+        self.assertEqual(fire(500, "unknown"), [])
+        self.assertEqual(fire(450, "breach"), [])
+        self.assertEqual(fire(600, "breach"), [("collection", "breach", True)])
+        self.assertEqual(fire(100, "healthy", signal="recording"), [])
+        self.assertEqual(fire(50, "breach", signal="recording"), [])
+        self.assertEqual(
+            fire(50, "breach", signal="recording", traffic="member"),
+            [("recording", "breach", True)],
         )
 
     def test_alert_retry_silence_and_recovery(self):

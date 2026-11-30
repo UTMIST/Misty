@@ -132,21 +132,35 @@ def notify(
     send,
     silenced=False,
 ):
-    state.execute("""create table if not exists incidents(environment text,traffic text,signal text,
-                open integer,changed text,primary key(environment,traffic,signal))""")
+    with state:
+        state.execute("begin immediate")
+        state.execute("""create table if not exists incidents(environment text,traffic text,signal text,
+                    open integer,changed text,evaluated text,primary key(environment,traffic,signal))""")
+        if "evaluated" not in {
+            r[1] for r in state.execute("pragma table_info(incidents)")
+        }:
+            state.execute("alter table incidents add column evaluated text")
     results = []
     for signal, (condition, detail) in conditions.items():
         # Source coverage is environment-wide; recording outcomes have a traffic cohort.
         group = "all" if signal == "collection" else traffic
-        state.execute("begin immediate")
-        try:
+        key = (env, group, signal)
+        with state:
+            state.execute("begin immediate")
             row = state.execute(
-                "select open from incidents where environment=? and traffic=? and signal=?",
-                (env, group, signal),
+                "select open,coalesce(evaluated,changed) from incidents where environment=? and traffic=? and signal=?",
+                key,
             ).fetchone()
+            if row and now < parsed(row[1]):
+                continue
+            state.execute(
+                """insert into incidents(environment,traffic,signal,open,evaluated)
+                   values(?,?,?,0,?) on conflict(environment,traffic,signal)
+                   do update set evaluated=excluded.evaluated""",
+                (*key, now.isoformat(timespec="microseconds")),
+            )
             active = bool(row and row[0])
             if silenced or condition == "unknown" or active == (condition == "breach"):
-                state.rollback()
                 continue
             kind = "breach" if condition == "breach" else "recovery"
             query = urlencode(
@@ -161,17 +175,11 @@ def notify(
             content = f"Misty {env} · {signal} {kind} · {group}\n{detail}. Owner: {owner}.\n{dashboard.rstrip('/')}/{env}/overview?{query}\n{RUNBOOK}"
             ok = send(content)
             results.append((signal, kind, ok))
-            if not ok:
-                state.rollback()
-                continue
-            state.execute(
-                "insert or replace into incidents values(?,?,?,?,?)",
-                (env, group, signal, condition == "breach", iso(now)),
-            )
-            state.commit()
-        except BaseException:
-            state.rollback()
-            raise
+            if ok:
+                state.execute(
+                    "update incidents set open=?,changed=? where environment=? and traffic=? and signal=?",
+                    (condition == "breach", iso(now), *key),
+                )
     return results
 
 

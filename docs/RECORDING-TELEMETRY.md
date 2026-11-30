@@ -90,7 +90,7 @@ python3 scripts/telemetry/alerts.py --environment local --traffic synthetic \
 
 The default prints the two conditions and makes no network call. To deliver real alerts, provision an approved Discord webhook through the private `RECORDING_ALERT_WEBHOOK` environment variable and add `--send`. Each message contains environment, traffic, condition, owner and dashboard/runbook links. Mentions are disabled. Use `--silence-until` with an offset-aware timestamp to suppress transitions during planned work. On expiry, evaluation uses the current observations.
 
-The first acknowledged breach opens an incident. A repeated breach is suppressed. A healthy observation resolves it once. A failed webhook call exits nonzero and leaves the transition eligible for retry. A crash after remote acceptance and before the local commit can repeat a message. Monitor evaluator process failures independently. All material here is safe to exercise using the test receiver injected by the offline test suite.
+The first acknowledged breach opens an incident. A repeated breach is suppressed. When evaluators overlap, a delayed observation cannot reverse a newer one for the same incident. A healthy observation resolves it once. A failed webhook call exits nonzero and leaves the transition eligible for retry. A crash after remote acceptance and before the local commit can repeat a message. Monitor evaluator process failures independently. All material here is safe to exercise using the test receiver injected by the offline test suite.
 
 ## Access, retention and rollout decisions
 
