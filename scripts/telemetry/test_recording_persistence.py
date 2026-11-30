@@ -171,6 +171,19 @@ class RecordingPersistenceTest(unittest.TestCase):
             [("observed_error", 1200), ("interrupted", None), ("unconfirmed", None)],
         )
 
+    def test_catalog_terminal_failure_survives_bot_restart_and_can_recover(self):
+        catalog = "documentation-system"
+        self.write(catalog, [self.end(catalog, "catalog.advance", "failed")])
+        self.assertEqual(self.state()[1], "unknown")
+        self.write(catalog, [self.end(catalog, "catalog.advance", "save_failed")])
+        row, signal = self.state()
+        self.assertEqual(
+            (row[:3], signal), (("observed_error", "save.failed", "accepted"), "breach")
+        )
+        self.write(catalog, [self.end(catalog, "catalog.advance", "confirmed")])
+        row, signal = self.state()
+        self.assertEqual((row[1], signal), ("save.confirmed", "unknown"))
+
     def test_exhausted_handoff_alerts_until_durability_is_observed(self):
         meeting, catalog = "meeting", "documentation-system"
         initial, signal = self.state()

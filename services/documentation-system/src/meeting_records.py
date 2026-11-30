@@ -155,7 +155,7 @@ class MeetingRecords:
             last_error=None,
         )
 
-    def _failure(self, record, exc, *, creating=False):
+    def _failure(self, record, exc, call, *, creating=False):
         if not self._owns(record):
             return
         uncertain = creating and exc.uncertain
@@ -167,7 +167,7 @@ class MeetingRecords:
             if failed
             else ("pending" if creating else record.persistence_status)
         )
-        self._change(
+        updated = self._change(
             record,
             live_at=self.now(),
             persistence_status=status,
@@ -178,6 +178,8 @@ class MeetingRecords:
             else self.now() + timedelta(seconds=min(3600, 30 * 2 ** min(record.attempts, 7))),
             create_lease_until=record.create_lease_until if uncertain else None,
         )
+        if updated and updated.persistence_status == "failed":
+            call.outcome("save_failed")
         logger.warning(
             "meeting.record_retry meeting_id=%s status=%s attempts=%s code=%s",
             record.meeting_id,
@@ -249,7 +251,7 @@ class MeetingRecords:
                 updated = self._change(
                     r, persistence_status="failed", last_error="attempt_limit", failed_at=self.now()
                 )
-                call.outcome("failed" if updated else "unknown")
+                call.outcome("save_failed" if updated else "unknown")
             return
         r = self._change(
             r,
@@ -340,13 +342,13 @@ class MeetingRecords:
             if exc.code == "unexpected_acl" and r.google_document_id:
                 self.remove(r.meeting_id, actor="security:unexpected_acl")
             else:
-                self._failure(r, exc, creating=creating)
+                self._failure(r, exc, call, creating=creating)
         except Exception:
             if not cataloged:
                 call.outcome("failed")
             # Includes catalog/directory failures. The ID and pending state are
             # already durable. Never include exceptions containing private data.
-            self._failure(r, WriterError("persistence_unavailable"), creating=creating)
+            self._failure(r, WriterError("persistence_unavailable"), call, creating=creating)
         finally:
             current = self.storage.get_meeting(meeting_id)
             if (

@@ -52,7 +52,7 @@ for await (const line of eventLines(stdin)) {
   const persistence =
     grouped &&
     /^[a-f0-9]{32}$/.test(r?.trace_id ?? '') &&
-    ['saved', 'accepted', 'exhausted'].includes(r?.persistence) &&
+    ['saved', 'accepted', 'exhausted', 'save_failed'].includes(r?.persistence) &&
     Number.isFinite(Date.parse(r.ts));
   if ((!grouped && r?.trace_id !== traceId) || (!persistence && !isRecordingEvent(r))) continue;
   if (grouped && current && current !== r.trace_id) {

@@ -97,7 +97,12 @@ export function createRecordingProjection() {
       // This is historical proof of the save. A bot status read can be stale
       // or unavailable, and later access revocation is a separate operation.
       if (events.has('save.confirmed') || persistence.has('saved')) save = 'save.confirmed';
-      if (save === 'save.confirmed' || persistence.has('accepted')) {
+      else if (persistence.has('save_failed')) save = 'save.failed';
+      if (
+        save === 'save.confirmed' ||
+        persistence.has('save_failed') ||
+        persistence.has('accepted')
+      ) {
         handoff = 'accepted';
       } else if (persistence.has('exhausted')) {
         handoff = 'exhausted';

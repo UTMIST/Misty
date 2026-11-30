@@ -182,6 +182,29 @@ class MeetingRecordCases:
             prior = count
         assert prior == 0
 
+    @pytest.mark.parametrize("already_at_limit", [False, True])
+    def test_committed_terminal_failure_has_a_distinct_span(
+        self, flow, monkeypatch, already_at_limit
+    ):
+        from platform_auth import telemetry
+
+        records, writer, _, record = flow
+        records.settings.meeting_record_max_attempts = 1
+        if already_at_limit:
+            records._change(record, attempts=1)
+        writer.fail = "share"
+        events = []
+        monkeypatch.setenv("TELEMETRY_ENABLED", "true")
+        monkeypatch.setenv("TELEMETRY_ENV", "local")
+        monkeypatch.setattr(telemetry, "_emitter", SimpleNamespace(offer=events.append))
+        records.advance(record.meeting_id)
+        assert records.storage.get_meeting(record.meeting_id).persistence_status == "failed"
+        assert [
+            row["result"]
+            for row in events
+            if row["operation"] == "catalog.advance" and row["event_name"] == "end"
+        ] == ["save_failed"]
+
     def test_recovery_links_only_to_observed_acceptance(self, flow, monkeypatch):
         from platform_auth import telemetry
 

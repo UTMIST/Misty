@@ -60,6 +60,7 @@
     "confirmed",
     "pending",
     "failed",
+    "save_failed",
     "ambiguous",
     "unavailable",
     "timed_out",

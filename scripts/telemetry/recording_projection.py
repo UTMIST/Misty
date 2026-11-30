@@ -102,6 +102,7 @@ def project_recordings(raw, snap, traffic, cutoff, bot_boot):
             ), evidence as (
                 select coalesce(origin,trace_id) target,ts,
                   case when operation='catalog.advance' and result='confirmed' then 'saved'
+                       when operation='catalog.advance' and result='save_failed' then 'save_failed'
                        when operation='catalog.accept' and result='success' then 'accepted'
                        when operation in ('meeting.handoff','meeting.handoff_recovery') and result='confirmed' then 'accepted'
                        when operation='meeting.handoff_recovery' and result='failed' then 'exhausted' end state
