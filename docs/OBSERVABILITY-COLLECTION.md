@@ -84,7 +84,11 @@ On saturation, reduce `--window-seconds` and then `--overlap-seconds` until the
 reader can certify a full page. A window with 200 or more source lines, a response
 over 8 MiB, a timed-out request, invalid provider tags or a damaged transport file
 preserves the last committed checkpoint, observations and summary. Errors update
-the source health independently. Extremely dense windows require a provider-side
+the source health independently. Overlapping live polls commit their receipts in short
+SQLite transactions after Railway responds. A late read can add evidence while
+preserving a newer checkpoint and health result. A row with a telemetry schema
+and malformed attributes counts as rejected and makes its read window partial.
+Extremely dense windows require a provider-side
 export with an independently verified bounded window or a reader upgrade. A hard
 process crash can lose the undelivered emitter tail. A successful empty poll
 confirms the reader covered that source window. It cannot certify an idle producer

@@ -43,6 +43,10 @@ class ReadFailure(Exception):
     """Only fixed error codes may reach the store or stderr."""
 
 
+class InvalidAttributes(ValueError):
+    """A row identifies itself as telemetry but its attributes cannot be decoded."""
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -126,12 +130,14 @@ def unpack(row):
         try:
             record = json.loads(message)
         except (ValueError, RecursionError):
-            return None
+            record = None
         if isinstance(record, dict) and "schema" in record:
             return record
     attributes = row.get("attributes", [])
     attrs = {}
-    if not isinstance(attributes, list):
+    if not isinstance(attributes, list) or not any(
+        isinstance(a, dict) and a.get("key") == "schema" for a in attributes
+    ):
         return None
     for a in attributes:
         if (
@@ -139,7 +145,7 @@ def unpack(row):
             or not isinstance(a.get("key"), str)
             or a["key"] in attrs
         ):
-            return None
+            raise InvalidAttributes
         k, v = a["key"], a.get("value")
         if k in ("elapsed_ms", "dropped_before", "sequence", "measures") and isinstance(
             v, str
@@ -147,7 +153,7 @@ def unpack(row):
             try:
                 v = json.loads(v)
             except (ValueError, RecursionError):
-                return None
+                raise InvalidAttributes from None
         attrs[k] = v
     return attrs
 
@@ -160,6 +166,7 @@ def pull(db, args, now):
     counts = Counter()
     drops = 0
     reported_loss = False
+    last = None
     try:
         end = utc(args.until) if args.until else now - timedelta(seconds=5)
         if end > now or end < now - RETENTION:
@@ -200,11 +207,12 @@ def pull(db, args, now):
                         legacy_traffic,
                     ),
                 )
-        db.execute("begin immediate")
-        db.execute(
-            "insert into sources(service,source_id) values(?,?) on conflict(service,source_id) do nothing",
-            (args.service, source_id),
-        )
+        else:
+            db.execute("begin immediate")
+            db.execute(
+                "insert into sources(service,source_id) values(?,?) on conflict(service,source_id) do nothing",
+                (args.service, source_id),
+            )
         last, first = db.execute(
             "select checkpoint,first_start from sources where service=? and source_id=?",
             (args.service, source_id),
@@ -232,6 +240,20 @@ def pull(db, args, now):
             if args.command == "railway"
             else imported(args.input)
         )
+        update_health = True
+        if args.command == "railway":
+            # Railway I/O is complete. Serialize only the local commit so a slow
+            # physical feed cannot hold the database write lock across its read.
+            db.execute("begin immediate")
+            current, health_at = db.execute(
+                "select checkpoint,observed_at from sources where service=? and source_id=?",
+                (args.service, source_id),
+            ).fetchone()
+            prior = utc(current) if current else None
+            gap = (prior or utc(first)) < floor
+            update_health = (not health_at or observed >= health_at) and (
+                not prior or end >= prior
+            )
         for row in records:
             if not isinstance(row, dict):
                 raise ReadFailure("read_failed")
@@ -243,7 +265,11 @@ def pull(db, args, now):
                 if args.command == "railway":
                     raise ReadFailure("read_failed")
                 continue
-            p = unpack(row)
+            try:
+                p = unpack(row)
+            except InvalidAttributes:
+                counts["rejected"] += 1
+                continue
             if p and "schema" in p and p["schema"] not in (SHARED, LEGACY):
                 counts["rejected"] += 1
                 continue
@@ -285,12 +311,16 @@ def pull(db, args, now):
             )
         checkpoint = iso(max(prior, end) if prior else end)
         db.execute(
-            """update sources set checkpoint=?,observed_at=?,last_success=?,last_error=?,
+            """update sources set checkpoint=?,last_success=?,
+                   observed_at=case when ? then ? else observed_at end,
+                   last_error=case when ? then ? else last_error end,
                    gaps=gaps+?,rejected=rejected+?,drops=drops+? where service=? and source_id=?""",
             (
                 checkpoint,
-                observed,
                 checkpoint,
+                update_health,
+                observed,
+                update_health,
                 "window_expired" if gap else None,
                 int(gap),
                 counts["rejected"],
@@ -307,8 +337,9 @@ def pull(db, args, now):
             db.execute(
                 """insert into sources(service,source_id,observed_at,last_error) values(?,?,?,?)
                        on conflict(service,source_id) do update set observed_at=excluded.observed_at,
-                       last_error=excluded.last_error where sources.observed_at is null or sources.observed_at<=excluded.observed_at""",
-                (args.service, source_id, observed, error),
+                       last_error=excluded.last_error where (sources.observed_at is null or sources.observed_at<=excluded.observed_at)
+                       and sources.checkpoint is ?""",
+                (args.service, source_id, observed, error, last),
             )
         raise ReadFailure(error) from None
     finally:
