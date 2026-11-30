@@ -353,8 +353,13 @@ def render_health(
 ):
     parts = ["<h2>Workflow health</h2>"]
     source_status = []
+    source_db = source_db or db
+    has_windows = (
+        source_db.execute("pragma table_info(source_windows)").fetchone() is not None
+    )
+    live_incomplete = False
     feeds = sources(
-        source_db or db,
+        source_db,
         datetime.fromisoformat(now.replace("Z", "+00:00")),
         stale_seconds,
         per_feed=True,
@@ -368,8 +373,27 @@ def render_health(
     }
     for row, status in feeds:
         service = row["service"]
-        expected.discard(service)
-        label = f"{service} / {row['source_id']}" if row.get("source_id") else service
+        if row.get("source_id"):
+            expected.discard(service)
+            label = f"{service} / {row['source_id']}"
+            if status == "Current":
+                partial = (
+                    source_db.execute(
+                        """select max(partial) from source_windows where service=:service
+                       and source_id=:source_id and start<=:last_success and end>=:last_success""",
+                        row,
+                    ).fetchone()[0]
+                    if has_windows
+                    else None
+                )
+                if partial is None:
+                    status = "Unverified read"
+                elif partial:
+                    status = "Partial read"
+            live_incomplete |= status != "Current"
+        else:
+            origin = "file import" if "source_id" in row else "unidentified source"
+            label = f"{service} / {origin}"
         source_status.append(
             (
                 label,
@@ -396,9 +420,9 @@ def render_health(
             source_status,
         )
     )
-    if any(row[2] != "Current" for row in source_status):
+    if expected or live_incomplete:
         parts.append(
-            "<p>Missing or stale sources leave activity unknown. Counts below cover observed events only.</p>"
+            "<p>Missing or stale sources and partial or unverified reads leave live activity unknown. Counts below cover observed events only.</p>"
         )
     if any(
         any(isinstance(value, int) and value for value in row[3:])

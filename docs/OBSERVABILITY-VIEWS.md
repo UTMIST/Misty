@@ -154,6 +154,7 @@ one-minute count and latency histograms, catalog job and mark summaries, and
 resource samples. For a period boundary inside a minute or an attempt that
 crosses minutes, the reader uses the projected start and terminal times. The
 health request reads the raw store only for current source collection status.
+File imports have a separate row. Live collection requires a physical Railway source with a clean window covering its latest checkpoint. Overlapping losses appear as a partial read, and a migrated checkpoint without window evidence appears as unverified. A file import can contribute observed events while live coverage is unknown.
 Source rows include the collector's historical gaps, dropped events and rejected
 events. A successful poll after a gap updates freshness and keeps the gap count.
 These lifetime counts can cover periods outside the selected window.

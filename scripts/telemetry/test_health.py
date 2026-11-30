@@ -9,6 +9,7 @@ import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 from uuid import uuid4
+from unittest.mock import patch
 
 from contextlib import closing
 from collect import pull
@@ -91,7 +92,11 @@ class HealthTest(unittest.TestCase):
             # The online lead route may inspect the latest source coverage.
             # Deny every read of the raw events, resource samples or summaries.
             def authorize(action, table, column, db, trigger):
-                if action == sqlite3.SQLITE_READ and table not in ("meta", "sources"):
+                if action == sqlite3.SQLITE_READ and table not in (
+                    "meta",
+                    "sources",
+                    "source_windows",
+                ):
                     return sqlite3.SQLITE_DENY
                 return sqlite3.SQLITE_OK
 
@@ -220,7 +225,7 @@ class HealthTest(unittest.TestCase):
             page,
         )
 
-    def test_successful_poll_after_a_gap_reports_freshness_and_missing_history(self):
+    def test_file_import_after_a_gap_keeps_its_own_history(self):
         with TemporaryDirectory() as folder:
             events = Path(folder) / "empty.jsonl"
             events.touch()
@@ -238,9 +243,85 @@ class HealthTest(unittest.TestCase):
             args.available_since = iso(END - timedelta(hours=1))
             self.assertEqual(pull(self.db, args, END)["gaps"], 1)
         self.assertIn(
-            f"<td>gateway</td><td>{iso(END)}</td><td>Current</td><td>1</td>",
+            f"<td>gateway / file import</td><td>{iso(END)}</td><td>Current</td><td>1</td>",
             self.page(),
         )
+
+    def test_file_replays_and_lossy_polls_cannot_certify_live_collection(self):
+        services = (
+            "discord-bot",
+            "documentation-system",
+            "gateway",
+            "team-tracking",
+            "verification",
+        )
+        ids = {s: str(uuid4()) for s in services}
+        env_id = str(uuid4())
+        with TemporaryDirectory() as folder:
+            events = Path(folder) / "empty.jsonl"
+            events.touch()
+            args = Namespace(
+                command="import",
+                input=events,
+                environment="local",
+                traffic="synthetic",
+                until=iso(END),
+                available_since=None,
+                window_seconds=60,
+                overlap_seconds=0,
+                environment_id=env_id,
+            )
+            for args.service in services:
+                pull(self.db, args, END)
+            page = self.page()
+            for service in services:
+                self.assertIn(
+                    f"<td>{service}</td><td>Unknown</td><td>No receipt</td>", page
+                )
+                self.assertIn(f"<td>{service} / file import</td>", page)
+            self.assertIn("Missing or stale sources", page)
+
+            args.command = "railway"
+            before = END - timedelta(seconds=20)
+            args.until = iso(before)
+            for args.service, args.service_id in ids.items():
+                rows = (
+                    [
+                        {
+                            "timestamp": iso(before),
+                            "message": '{"schema":"misty.unknown"}',
+                        }
+                    ]
+                    if args.service == "gateway"
+                    else []
+                )
+                with patch("collect.railway_rows", return_value=rows):
+                    pull(self.db, args, END)
+            page = self.page()
+            self.assertIn(
+                f"<td>gateway / {ids['gateway']}</td><td>{iso(before)}</td><td>Partial read</td>",
+                page,
+            )
+            self.assertIn("Missing or stale sources", page)
+
+            args.service, args.service_id, args.until = (
+                "gateway",
+                ids["gateway"],
+                iso(END),
+            )
+            with patch("collect.railway_rows", return_value=[]):
+                pull(self.db, args, END)
+            with self.db:
+                self.db.execute(
+                    "update sources set last_error='read_failed' where source_id=''"
+                )
+            page = self.page()
+            self.assertIn(
+                f"<td>gateway / {ids['gateway']}</td><td>{iso(END)}</td><td>Current</td>",
+                page,
+            )
+            self.assertIn("gateway / file import", page)
+            self.assertNotIn("Missing or stale sources", page)
 
     def test_freshness_uses_real_summaries_and_detects_a_missed_run(self):
         values = {
@@ -321,6 +402,11 @@ class HealthTest(unittest.TestCase):
                     ("llm", "", None, "read_failed", 0),
                 ],
             )
+        with self.db:
+            self.db.execute(
+                "insert into source_windows values(?,?,?,?,?)",
+                ("documentation-system", api, 0, iso(self.start), iso(END)),
+            )
         page = self.page()
         self.assertIn(
             f"documentation-system / {api}</td><td>{iso(END)}</td><td>Current", page
@@ -328,7 +414,9 @@ class HealthTest(unittest.TestCase):
         self.assertIn(
             f"documentation-system / {cron}</td><td>Unknown</td><td>Read failed", page
         )
-        self.assertIn("<td>llm</td><td>Unknown</td><td>Read failed</td>", page)
+        self.assertIn(
+            "<td>llm / file import</td><td>Unknown</td><td>Read failed</td>", page
+        )
         self.assertIn("Historical gaps, drops and rejections", page)
         from dashboard_ui import sources
 
@@ -338,16 +426,33 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(aggregate["documentation-system"][1], "Read failed")
         self.assertEqual(aggregate["documentation-system"][0]["gaps"], 1)
 
+    def test_legacy_store_keeps_observations_without_attributing_a_live_source(self):
+        with self.db:
+            self.db.execute("alter table sources rename to previous_sources")
+            self.db.execute("""create table sources(service text, last_success text,
+                             last_error text, gaps integer, drops integer, rejected integer)""")
+            self.db.execute(
+                "insert into sources values('gateway',?,null,1,2,3)", (iso(END),)
+            )
+            self.db.execute("drop table source_windows")
+        page = self.page()
+        self.assertIn("gateway / unidentified source", page)
+        self.assertIn("<td>gateway</td><td>Unknown</td><td>No receipt</td>", page)
+        self.assertIn("<td>1</td><td>2</td><td>3</td>", page)
+
     def test_initial_read_failure_and_recovery(self):
+        source = str(uuid4())
         self.assertIn(
             "<td>gateway</td><td>Unknown</td><td>No receipt</td>", self.page()
         )
         with self.db:
             self.db.execute(
-                "insert into sources(service,last_error) values('gateway','read_failed')"
+                "insert into sources(service,source_id,last_error) values('gateway',?,'read_failed')",
+                (source,),
             )
         self.assertIn(
-            "<td>gateway</td><td>Unknown</td><td>Read failed</td>", self.page()
+            f"<td>gateway / {source}</td><td>Unknown</td><td>Read failed</td>",
+            self.page(),
         )
         with self.db:
             self.db.execute(
@@ -355,7 +460,17 @@ class HealthTest(unittest.TestCase):
                 (iso(END),),
             )
         self.assertIn(
-            f"<td>gateway</td><td>{iso(END)}</td><td>Current</td>", self.page()
+            f"<td>gateway / {source}</td><td>{iso(END)}</td><td>Unverified read</td>",
+            self.page(),
+        )
+        with self.db:
+            self.db.execute(
+                "insert into source_windows values(?,?,?,?,?)",
+                ("gateway", source, 0, iso(self.start), iso(END)),
+            )
+        self.assertIn(
+            f"<td>gateway / {source}</td><td>{iso(END)}</td><td>Current</td>",
+            self.page(),
         )
 
     def test_resource_import_is_atomic_replay_safe_and_bound_to_environment(self):
