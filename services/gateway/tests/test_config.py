@@ -95,3 +95,17 @@ def test_invalid_capacity_does_not_print_configured_credentials():
         Settings(_env_file=None, directory_api_key="Z", edge_requests_per_minute=120)
     assert "input_value=" not in str(exc.value)
     assert "Z" not in str(exc.value)
+
+
+def test_ingress_setting_is_read_from_environment_and_redacted(monkeypatch):
+    secret = "a" * 32
+    monkeypatch.setenv("GATEWAY_INGRESS_SECRET", secret)
+    settings = _settings(trust_proxy_headers=True)
+    assert settings.gateway_ingress_secret.get_secret_value() == secret
+    assert secret not in repr(settings)
+
+
+@pytest.mark.parametrize("secret", ["", "short", "a" * 31 + " ", "a" * 31 + "é"])
+def test_authenticated_ingress_requires_usable_secret(secret):
+    with pytest.raises(ValueError, match="GATEWAY_INGRESS_SECRET"):
+        _settings(trust_proxy_headers=True, gateway_ingress_secret=secret)

@@ -14,6 +14,12 @@ consumer to a particular person or team.
 There are no general person, membership, document, or database-query routes.
 External identity headers do not grant delegated user access to private services.
 
+## Ingress
+
+Public gateway requests go through the [authenticated ingress relay](DEPLOYMENT.md#public-ingress).
+An API request arriving over Railway's public edge without valid relay attestation
+returns 403. Consumers use their regular issued gateway key at the public hostname.
+
 ## Health
 
 | Route | Authentication | Behavior |

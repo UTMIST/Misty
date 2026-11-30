@@ -34,13 +34,21 @@ counter is required before horizontal scaling. At capacity it evicts the oldest
 window, which can reset that identity's quota under pressure. These limits are
 application safeguards, not a replacement for edge traffic protection.
 
-When `TRUST_PROXY_HEADERS=true`, the IP limiter validates and normalizes one
-`X-Real-IP` address. Railway's public edge overwrites this header; its
-`X-Forwarded-For` chain can include additional proxy hops and is ignored. Missing,
-invalid, or duplicated `X-Real-IP` falls back to the socket peer. Enable trust only
-for ingress that overwrites client-supplied headers, not private-network callers.
-See [Railway's public networking specifications](https://docs.railway.com/networking/public-networking/specs-and-limits#technical-specifications)
-and [its proxy-header clarification](https://station.railway.com/questions/need-authoritative-client-ip-proxy-tru-090eac86).
+Railway overwrites forwarding headers at its public edge. A private-network
+caller reaches the same listener without that edge. Railway provides neither a
+signed edge identity nor stable origin-side proxy ranges. Source-address family,
+observed subnets and Railway headers cannot establish trust on this listener.
+See [Railway's ingress clarification](https://station.railway.com/questions/supported-proxy-trust-configuration-for-198549e9).
+
+An isolated, authenticated relay overwrites `X-Misty-Client-IP` with the address
+from its trusted ingress and sets `X-Misty-Ingress-Key` on the HTTPS request to
+the gateway. With trust enabled, the gateway requires exactly one of each,
+compares the secret in constant time, and canonicalizes the IP. This identity
+drives both the flood guard and audit attribution. All gateway launch commands
+disable Uvicorn proxy-header processing so the ASGI client preserves the socket
+peer. Direct callers use that peer; unsigned Railway public requests fail with
+403. A caller can supply a Railway marker only to trigger rejection. Health
+checks use the peer and skip attestation and quotas. See [public ingress](DEPLOYMENT.md#public-ingress).
 
 Readiness has a per-app cache that bounds database work independently of client
 identity or request rate. It caches both outcomes for five seconds after a probe
@@ -100,7 +108,7 @@ and the next request. Verification retains separate HMAC/email rows; follow its
 [data-retention procedure](../../verification/docs/DEPLOYMENT.md#data-retention).
 
 The authenticated compute backend attests `client_ip`; it must derive that value
-from trusted ingress. This does not alter edge `X-Real-IP` handling. Mailbox and
+from trusted ingress. Gateway rate limits use the separately verified ingress identity. Mailbox and
 application quotas do not depend on the attestation. A persistent hourly start
 limit per client bounds how much of an app's hourly capacity a few clients can
 consume; it is shared across apps and by users behind the same NAT or IPv6 /64.

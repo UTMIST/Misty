@@ -27,11 +27,13 @@ replica. A shared store (Redis) is needed only if it is ever scaled past one.
 
 import time
 from collections import OrderedDict
+from hmac import compare_digest
 from ipaddress import ip_address
 from threading import Lock
 
 from fastapi import Depends, HTTPException, status
 from platform_auth import AuthedKey
+from pydantic import SecretStr
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -46,8 +48,7 @@ KEY_WINDOW_S = 60.0
 
 # Per client IP, in front of auth. Set well above the per-key quota: this is not
 # trying to meter anyone, only to cap how much argon2 work one address can
-# demand. Note that with TRUST_PROXY_HEADERS unset behind a proxy, every caller
-# shares one bucket — another reason to keep it loose.
+# demand.
 IP_LIMIT = 120
 IP_WINDOW_S = 60.0
 
@@ -109,22 +110,23 @@ class FixedWindowCounter:
             return len(self._hits)
 
 
-def client_identity(request: Request, *, trust_proxy: bool) -> str:
-    """Best available identifier for the caller, for per-IP limiting.
-
-    Railway overwrites X-Real-IP with the client address. X-Forwarded-For can
-    include an internal proxy hop, so never use it as the client's identity.
-    Enable trust only behind an ingress that overwrites X-Real-IP. Otherwise,
-    or when that header is absent/invalid/duplicated, use the socket peer.
-    """
-    if trust_proxy:
-        real_ips = request.headers.getlist("X-Real-IP")
-        if len(real_ips) == 1:
-            try:
-                return str(ip_address(real_ips[0].strip()))
-            except ValueError:
-                pass
-    return request.client.host if request.client else "unknown"
+def verified_client_ip(request: Request, ingress_secret: bytes | None) -> str | None:
+    """Return the ingress-attested client IP, or None for a direct connection."""
+    proofs = request.headers.getlist("X-Misty-Ingress-Key")
+    addresses = request.headers.getlist("X-Misty-Client-IP")
+    if not proofs and not addresses and "X-Railway-Edge" not in request.headers:
+        return None
+    # Railway sets its marker on public requests. It can only trigger rejection.
+    # The application-owned relay overwrites both Misty headers before forwarding.
+    if not ingress_secret or len(proofs) != 1 or len(addresses) != 1:
+        raise ValueError("unverified ingress")
+    if not compare_digest(proofs[0].encode("latin-1"), ingress_secret):
+        raise ValueError("unverified ingress")
+    value = addresses[0]
+    if "%" in value:  # A zone ID is local to one interface, never a client identity.
+        raise ValueError("invalid client address")
+    address = ip_address(value)
+    return str(getattr(address, "ipv4_mapped", None) or address)
 
 
 class ClientRateLimitMiddleware(BaseHTTPMiddleware):
@@ -136,19 +138,30 @@ class ClientRateLimitMiddleware(BaseHTTPMiddleware):
         *,
         limit: int = IP_LIMIT,
         window_s: float = IP_WINDOW_S,
-        trust_proxy: bool = False,
+        ingress_secret: SecretStr | None = None,
         capacity: int = 8192,
     ) -> None:
         super().__init__(app)
         self._counter = FixedWindowCounter(limit=limit, window_s=window_s, capacity=capacity)
-        self._trust_proxy = trust_proxy
+        self._ingress_secret = (
+            ingress_secret.get_secret_value().encode("ascii")
+            if ingress_secret is not None
+            else None
+        )
 
     async def dispatch(self, request: Request, call_next):
         # Probes stay available after quota exhaustion; readiness caches DB work
         # separately and permits only one in-flight check (see readiness.py).
         if request.url.path in {"/health", "/health/ready"}:
             return await call_next(request)
-        if not self._counter.hit(client_identity(request, trust_proxy=self._trust_proxy)):
+        try:
+            verified = verified_client_ip(request, self._ingress_secret)
+        except ValueError:
+            return JSONResponse(status_code=403, content={"detail": "unverified ingress"})
+        if verified is not None:
+            request.state.verified_client_ip = verified
+        peer = request.client.host if request.client else "unknown"
+        if not self._counter.hit(verified or peer):
             return JSONResponse(status_code=429, content={"detail": _TOO_MANY})
         return await call_next(request)
 
