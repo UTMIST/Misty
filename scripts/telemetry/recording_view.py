@@ -110,7 +110,11 @@ def render_recording(db, raw, view, params, role, base, period, flags, aged):
                         n,
                     ]
                 )
-        body += "<h2>Recording outcomes</h2>"
+        body += (
+            "<h2>Recording outcomes</h2>"
+            "<p>Counts include observed attempts. Total activity and the overall completion rate "
+            "are unknown because log collection cannot verify continuous bot tracing.</p>"
+        )
         if not flags:
             body += '<p class="note">No measurements configured.</p>'
         elif not healthy:
@@ -122,7 +126,7 @@ def render_recording(db, raw, view, params, role, base, period, flags, aged):
                 (traffic, iso(start), iso(end)),
             ).fetchone()
         ):
-            body += "<p>No activity in this period.</p>"
+            body += "<p>No recording attempts observed in the selected period.</p>"
         for name, covered in coverage.items():
             if not covered:
                 body += f'<p class="note">{name} period coverage is incomplete. Recording activity is unknown where evidence is missing.</p>'
@@ -134,7 +138,7 @@ def render_recording(db, raw, view, params, role, base, period, flags, aged):
                 "Started",
                 "Discord delivery confirmed",
                 "Complete",
-                "Completion rate",
+                "Completion among observed starts",
                 "Median delivery",
                 "p95 delivery",
                 "Timed samples",

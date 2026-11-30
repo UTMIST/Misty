@@ -1,10 +1,11 @@
-"""Certify historical empty periods through a real collector and projected SQLite snapshot."""
+"""Check historical collection coverage and observed recording outcomes."""
 
 from argparse import Namespace
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -20,6 +21,7 @@ HOUR = timedelta(hours=1)
 ENV = "12345678-abcd-abcd-abcd-000000000001"
 BOT = "12345678-abcd-abcd-abcd-000000000002"
 OTHER = "12345678-abcd-abcd-abcd-000000000003"
+NO_OBSERVED_ATTEMPTS = "No recording attempts observed in the selected period."
 
 
 def wire(name, when, *, drops=0, trace="e" * 32):
@@ -95,6 +97,51 @@ class RecordingCoverage(unittest.TestCase):
                 300,
             )
 
+    def test_recording_completed_while_tracing_disabled_leaves_activity_unknown(self):
+        # The recorder and PDF poster establish an independent count. stdout is
+        # what the collector would receive from this recording with tracing off.
+        run = subprocess.run(
+            ["node", "--input-type=module"],
+            cwd=Path(__file__).resolve().parents[2] / "discord-bot",
+            input="""
+                import assert from 'node:assert/strict';
+                import {createMeetingSurface} from './src/meeting/meetingSurface.js';
+                let starts = 0, pdfs = 0;
+                const surface = createMeetingSurface({
+                    meetingClient: {
+                        openStream: () => ({endAudio() {}, close() {}}),
+                        stop: async () => ({pdf_b64: 'cGRm'}),
+                    },
+                    makeRecorder: () => ({start: async () => starts++, stop: async () => {}}),
+                    poster: async () => pdfs++,
+                });
+                const start = await surface.start({
+                    guildId: '1', voiceChannel: {id: '2'}, textChannel: {id: '3'}, save: false,
+                });
+                const stop = await surface.stop('1');
+                assert.deepEqual([start.status, stop.status, starts, pdfs], ['recording','stopped',1,1]);
+            """,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        end = T0 + HOUR
+        self.poll(
+            end,
+            [
+                {"timestamp": iso(end), "message": line}
+                for line in run.stdout.splitlines()
+            ],
+        )
+        page = self.page(end)
+        self.assertIn(NO_OBSERVED_ATTEMPTS, page)
+        self.assertIn(
+            "Total activity and the overall completion rate are unknown", page
+        )
+        self.assertIn("Completion among observed starts", page)
+        self.assertNotIn("No activity in this period", page)
+        self.assertNotIn("Selected period coverage is incomplete", page)
+
     def test_rolling_overview_uses_the_last_common_recent_checkpoint(self):
         # Both actual Railway poll paths stop five seconds behind their clock.
         # The scheduler can run the two feeds at different offsets each minute.
@@ -107,7 +154,7 @@ class RecordingCoverage(unittest.TestCase):
             common = earlier - timedelta(seconds=5)
             page = self.page(None, now=now)
             self.assertIn(f'name="end" value="{iso(common)}"', page)
-            self.assertIn("No activity in this period.", page)
+            self.assertIn(NO_OBSERVED_ATTEMPTS, page)
             self.assertNotIn("Selected period coverage is incomplete", page)
             self.assertIn("Selected period coverage is incomplete", self.page(now))
 
@@ -118,57 +165,51 @@ class RecordingCoverage(unittest.TestCase):
         failed = self.page(None, now=now)
         self.assertIn("Selected period coverage is incomplete", failed)
         self.poll(now, [], source=OTHER, rolling=True)
-        self.assertIn("No activity in this period.", self.page(None, now=now))
+        self.assertIn(NO_OBSERVED_ATTEMPTS, self.page(None, now=now))
         stale = self.page(None, now=now + timedelta(minutes=10), rebuild=False)
         self.assertIn("Selected period coverage is incomplete", stale)
-        self.assertNotIn("No activity in this period.", stale)
+        self.assertNotIn(NO_OBSERVED_ATTEMPTS, stale)
 
     def test_periods_before_first_read_through_failure_gap_and_verified_recovery(self):
         first = T0 + HOUR
         second = first + HOUR
         self.poll(first, [])
         first_page = self.page(first)
-        self.assertIn("No activity in this period.", first_page)
+        self.assertIn(NO_OBSERVED_ATTEMPTS, first_page)
         self.assertIn("Previous period coverage is incomplete", first_page)
         self.assertNotIn("Selected period coverage is incomplete", first_page)
-        self.assertNotIn(
-            "No activity in this period.", self.page(first, traffic="synthetic")
-        )
+        self.assertNotIn(NO_OBSERVED_ATTEMPTS, self.page(first, traffic="synthetic"))
         with self.assertRaises(collect.ReadFailure):
             self.poll(second, collect.ReadFailure("read_failed"))
         outage = self.page(second)
         self.assertIn("Selected period coverage is incomplete", outage)
         self.assertNotIn("Previous period coverage is incomplete", outage)
-        self.assertNotIn("No activity in this period.", outage)
-        self.assertIn("No activity in this period.", self.page(first, now=second))
+        self.assertNotIn(NO_OBSERVED_ATTEMPTS, outage)
+        self.assertIn(NO_OBSERVED_ATTEMPTS, self.page(first, now=second))
         repaired = self.poll(second, [], lower=first + timedelta(minutes=5))
         self.assertEqual(repaired["gaps"], 1)
-        self.assertNotIn("No activity in this period.", self.page(second))
+        self.assertNotIn(NO_OBSERVED_ATTEMPTS, self.page(second))
         self.poll(second + HOUR, [])
         continuous = self.page(second + HOUR)
-        self.assertIn("No activity in this period.", continuous)
+        self.assertIn(NO_OBSERVED_ATTEMPTS, continuous)
         self.assertIn("Previous period coverage is incomplete", continuous)
 
     def test_overlapping_poll_invalidates_empty_snapshot_before_rebuild(self):
         end = T0 + HOUR
         self.poll(end, [])
-        self.assertIn("No activity in this period.", self.page(end))
+        self.assertIn(NO_OBSERVED_ATTEMPTS, self.page(end))
         later = end + timedelta(seconds=1)
         outside = wire("record.pdf_requested", later)
         self.poll(later, [outside], overlap=5)
-        self.assertIn(
-            "No activity in this period.", self.page(end, now=later, rebuild=False)
-        )
+        self.assertIn(NO_OBSERVED_ATTEMPTS, self.page(end, now=later, rebuild=False))
         self.poll(later, [outside], overlap=5)
-        self.assertIn(
-            "No activity in this period.", self.page(end, now=later, rebuild=False)
-        )
+        self.assertIn(NO_OBSERVED_ATTEMPTS, self.page(end, now=later, rebuild=False))
         late = end - timedelta(seconds=1)
         self.poll(
             end + timedelta(seconds=1), [wire("record.pdf_requested", late)], overlap=5
         )
-        self.assertNotIn("No activity in this period.", self.page(end, rebuild=False))
-        self.assertNotIn("No activity in this period.", self.page(end))
+        self.assertNotIn(NO_OBSERVED_ATTEMPTS, self.page(end, rebuild=False))
+        self.assertNotIn(NO_OBSERVED_ATTEMPTS, self.page(end))
 
     def test_receipt_after_window_changes_an_earlier_started_attempt(self):
         end = T0 + HOUR
@@ -224,16 +265,16 @@ class RecordingCoverage(unittest.TestCase):
         build(self.raw, self.snap, "local", end)
         with self.assertRaises(collect.ReadFailure):
             self.poll(end, collect.ReadFailure("saturated"), source=OTHER)
-        self.assertNotIn("No activity in this period.", self.page(end, rebuild=False))
-        self.assertNotIn("No activity in this period.", self.page(end))
+        self.assertNotIn(NO_OBSERVED_ATTEMPTS, self.page(end, rebuild=False))
+        self.assertNotIn(NO_OBSERVED_ATTEMPTS, self.page(end))
         self.poll(end, [], source=OTHER)
-        self.assertNotIn("No activity in this period.", self.page(end, rebuild=False))
-        self.assertIn("No activity in this period.", self.page(end))
+        self.assertNotIn(NO_OBSERVED_ATTEMPTS, self.page(end, rebuild=False))
+        self.assertIn(NO_OBSERVED_ATTEMPTS, self.page(end))
         after = end + HOUR
         rejected = wire("arbitrary-unrecognized-event", end + timedelta(seconds=5))
         self.poll(after, [rejected])
         self.poll(after, [], source=OTHER)
-        self.assertNotIn("No activity in this period.", self.page(after))
+        self.assertNotIn(NO_OBSERVED_ATTEMPTS, self.page(after))
         later = after + HOUR
         self.poll(
             later, [wire("record.pdf_requested", after + timedelta(minutes=2), drops=2)]
@@ -416,11 +457,9 @@ class RecordingCoverage(unittest.TestCase):
         row["message"] = json.dumps(record)
         self.assertEqual(self.poll(end, [row])["added"], 1)
         self.poll(end + HOUR, [])
-        self.assertIn(
-            "No activity in this period.", self.page(end + HOUR, traffic="synthetic")
-        )
+        self.assertIn(NO_OBSERVED_ATTEMPTS, self.page(end + HOUR, traffic="synthetic"))
         with self.assertRaises(collect.ReadFailure):
             self.poll(end + HOUR, collect.ReadFailure("read_failed"), source=OTHER)
         self.assertNotIn(
-            "No activity in this period.", self.page(end + HOUR, traffic="synthetic")
+            NO_OBSERVED_ATTEMPTS, self.page(end + HOUR, traffic="synthetic")
         )

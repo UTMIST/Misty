@@ -111,16 +111,18 @@ python3 -m unittest discover -s scripts/telemetry -p test_dashboard.py
 
 ### Historical collection coverage
 
-The selected period and its comparison have separate coverage checks. An empty
-recording period shows zero only when the same snapshot contains successful
-Railway reads covering that entire interval for every configured bot feed.
+The selected period and its comparison have separate collection coverage checks.
+A successful read for every configured bot feed can establish that the collector
+observed zero recording events in a period. A bot can record while tracing is
+disabled, so the actual recording count and overall completion rate remain
+unknown. The overview reports counts and completion rates for observed attempts.
 The selected traffic class must be configured on a feed or explicitly observed
 on a live feed before the end of the period. Expired provider history, an unread window,
 a reported drop or rejected event leaves coverage incomplete. An incomplete
 period shows positive counts as observed, and empty counts and completion
 rates as unknown. A missing or conflicting output request appears under **Unknown output** when a start, denial or start failure was observed. Its delivery and completion totals are unknown. Denials before capture have their own count. They do not
 enter the started or completion denominator. File replays supply individual
-observations but cannot establish that an interval was empty. Older databases
+observations. Only continuous polling establishes transport coverage for a period. Older databases
 and snapshots have no historical coverage evidence until new polls are recorded.
 An overlapping poll can uncover a late receipt or a lossy interval after projection.
 The dashboard and recovery alert withdraw coverage for the affected period until the

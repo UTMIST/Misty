@@ -608,7 +608,7 @@ class DashboardTests(unittest.TestCase):
     def test_no_activity_and_unknown_states(self):
         page = self.request("/local/overview?traffic=member", "dev")[1]
         self.assertIn("Selected period coverage is incomplete", page)
-        self.assertNotIn("No activity in this period", page)
+        self.assertNotIn("No recording attempts observed in the selected period.", page)
         with closing(sqlite3.connect(self.raw)) as db:
             db.execute("update sources set last_error='read_failed'")
             db.commit()
