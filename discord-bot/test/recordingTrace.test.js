@@ -167,7 +167,7 @@ for (const scenario of [
     }
     if (rejectReceipt) {
       assert.equal(report.link, 'link.acknowledged');
-      assert.ok(report.events.includes('link.failed'));
+      assert.ok(!report.events.includes('link.failed'));
       assert.equal(report.outcome, 'complete');
       assert.equal(posted, false);
       assert.ok(delivery.hasPendingWork());

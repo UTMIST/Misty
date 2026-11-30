@@ -31,6 +31,10 @@ resume recovery on the next ten-minute local timer tick, even during backoff;
 terminal persistence outcomes do not keep that fast retry active. Skipped timer
 ticks make no catalog request, and slow polls never overlap.
 
+A saved recording joins voice only after Discord accepts its consent notice.
+A failed status notice during stop is recorded separately and PDF delivery
+still runs.
+
 The bot reads each record again before posting so removed, disabled and incomplete
 records are skipped. Google/catalog
 `persistence_status` and Discord `delivery_status` remain independent. A delayed
@@ -45,7 +49,10 @@ Keep the PDF and meeting ID for admin recovery of a persistence failure.
 Catalog requests have one ten-second deadline covering response headers and
 the JSON body. A stalled response times out so delivery recovery can continue.
 
-Successful delivery PATCHes `posted` and `discord_message_id`. A retry with a
+Successful Discord delivery PATCHes `posted` and `discord_message_id`. If the
+reply to that update is lost, recovery reads the current state before another
+write. Discord has already acknowledged the link, so the bot skips the
+member-facing delivery failure notice. A retry with a
 receipt edits that message without pinging the requester again. Only a confirmed
 Discord message deletion allows replacing a known receipt. If send succeeded
 but its acknowledgement was lost, the process remembers the receipt; after a
@@ -118,9 +125,9 @@ failure on a tie. Clock skew between workers limits that ordering. A failed
 or uncertain save can prevent a link attempt entirely.
 
 The `link.acknowledged` milestone records Discord acceptance as soon as the
-send returns a message ID. A later catalog receipt failure remains visible
-as a failed delivery attempt. The acknowledgment still counts toward
-member-visible delivery. A successful catalog receipt appears as `link.posted`.
+send returns a message ID. If the catalog update loses its reply, the
+recording keeps this acknowledgment. Recovery re-reads the record on its
+next poll. A successful catalog receipt appears as `link.posted`.
 
 
 The reader accepts allowlisted v1 events. It skips malformed records and

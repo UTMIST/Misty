@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { MessageFlags, PermissionFlagsBits, PermissionsBitField } from 'discord.js';
 import { makeMeetingLinkPoster } from '../src/adapters/discord/meetingPosts.js';
 import { createMeetingDelivery } from '../src/meeting/meetingDelivery.js';
+import { meetingRecordNotice } from '../src/messages/meeting.js';
 
 function setup(overrides = {}) {
   const record = {
@@ -146,6 +147,35 @@ test('lost receipt plus restart with denied history fails delivery, then recover
   assert.equal(f.sends.length, 1);
   assert.equal(f.edits.length, 1);
   assert.deepEqual(f.edits[0].allowedMentions, { parse: [], users: [] });
+});
+
+test('losing the response to a committed receipt keeps the Discord post across a restart', async () => {
+  const f = setup();
+  const updates = [];
+  const records = {
+    get: async () => ({ ...f.record }),
+    list: async (status) => (f.record.delivery_status === status ? [f.record] : []),
+    update: async (_id, status, messageId) => {
+      updates.push(status);
+      f.record.delivery_status = status;
+      f.record.discord_message_id = messageId;
+      if (status === 'posted') throw new Error('response lost after durable update');
+      return { ...f.record };
+    },
+  };
+  const post = makeMeetingLinkPoster(f.client);
+  const delivery = createMeetingDelivery({ records, post });
+  const result = await delivery.deliver(f.record.meeting_id);
+  assert.deepEqual(updates, ['posted']);
+  assert.equal(f.record.delivery_status, 'posted');
+  assert.equal(meetingRecordNotice({ status: 'saved' }, f.record.meeting_id, result), null);
+  assert.equal(delivery.hasPendingWork(), true);
+  await delivery.poll();
+  assert.equal(delivery.hasPendingWork(), false);
+  await createMeetingDelivery({ records, post }).poll();
+  assert.equal(f.sends.length, 1);
+  assert.equal(f.edits.length, 0);
+  assert.equal(f.record.discord_message_id, '101');
 });
 
 test('saved link identifies title/time/requester without leaking content or granting access', async () => {

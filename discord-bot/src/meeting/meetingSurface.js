@@ -235,6 +235,8 @@ export function createMeetingSurface({
           content:
             '🔴 Recording is starting. The full transcript and minutes will be saved as a Google Doc for the configured voice channel teams, or admins only if team access is unavailable. Everyone present should consent; ask the requester to stop or contact a Misty admin to remove a record.',
         });
+        // A stop or disconnect can retire this session during the Discord send.
+        if (sessions.get(guildId)?.sessionId !== sessionId) return { status: 'error' };
       }
       await recorder.start(voiceChannel);
     } catch (err) {
@@ -352,9 +354,15 @@ export function createMeetingSurface({
           delivery = { status: 'failed' };
         }
         traceMeetingDelivery(trace, delivery, report.record.status);
-        stageError = 'notice.error';
         const content = meetingRecordNotice(report.record, sessionId, delivery);
-        if (content) await notify({ channel: textChannel, content });
+        if (content) {
+          try {
+            await notify({ channel: textChannel, content });
+          } catch {
+            trace?.mark('notice.error');
+            console.warn('Could not deliver recording status notice');
+          }
+        }
       }
       stageError = 'pdf.error';
       trace?.mark('pdf.posting');

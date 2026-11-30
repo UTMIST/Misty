@@ -26,7 +26,7 @@ export function meetingLinkMessage(record, { editing = false } = {}) {
 export function meetingRecordNotice(record, meetingId, delivery) {
   const reference = ` Meeting ID: ${meetingId}.`;
   const status = delivery?.persistenceStatus ?? record.status;
-  if (delivery?.status === 'posted') return null;
+  if (delivery?.status === 'posted' || delivery?.status === 'receipt_pending') return null;
   if (delivery?.status === 'disabled' || ['removing', 'removed', 'inaccessible'].includes(status)) {
     return (
       '⚠️ The Google Doc record is unavailable; keep the PDF and contact a Misty admin.' + reference

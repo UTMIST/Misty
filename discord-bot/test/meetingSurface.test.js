@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { makeChannelNotifier } from '../src/adapters/discord/meetingPosts.js';
 import { createMeetingSurface } from '../src/meeting/meetingSurface.js';
 
 // A dropped socket now runs the full salvage (recorder.stop -> POST /stop ->
@@ -684,4 +685,71 @@ test('save:false recordings continue to follow channel moves', async () => {
   assert.equal(surface.status('1').status, 'recording');
   assert.equal(fakes.stopCalls.length, 0);
   await surface.stop('1');
+});
+
+test('Discord notice refusal prevents a saved capture but PDF-only can still start', async () => {
+  const f = makeFakes();
+  const marks = [];
+  const surface = createMeetingSurface({
+    ...f,
+    notify: makeChannelNotifier(),
+    beginTrace: () => ({ mark: (s) => marks.push(s) }),
+  });
+  const request = {
+    guildId: 'g',
+    voiceChannel: { id: 'v' },
+    textChannel: {
+      id: 't',
+      send: async () => {
+        throw Error('write refused');
+      },
+    },
+  };
+  assert.equal((await surface.start(request)).status, 'error');
+  assert.equal(f.recorderStartCalls.length, 0);
+  assert.equal(surface.activeSession('g'), null);
+  assert.deepEqual(marks, ['record.saved_requested', 'capture.start_failed']);
+  assert.equal((await surface.start({ ...request, save: false })).status, 'recording');
+  assert.equal(f.recorderStartCalls.length, 1);
+});
+
+test('a stopped session cannot join voice after its consent notice finishes', async () => {
+  const f = makeFakes();
+  let acceptNotice;
+  const gate = new Promise((resolve) => {
+    acceptNotice = resolve;
+  });
+  const surface = createMeetingSurface({ ...f, notify: makeChannelNotifier() });
+  const starting = surface.start({
+    guildId: 'g',
+    voiceChannel: { id: 'v' },
+    textChannel: { id: 't', send: () => gate },
+  });
+  await surface.stop('g');
+  acceptNotice({ id: 'notice' });
+  assert.equal((await starting).status, 'error');
+  assert.equal(f.recorderStartCalls.length, 0);
+});
+
+test('a rejected recovery notice records its failure and still posts the independent PDF', async () => {
+  const f = makeFakes({ stopImpl: async () => ({ record: { status: 'handoff_pending' } }) });
+  const marks = [];
+  let notices = 0;
+  const surface = createMeetingSurface({
+    ...f,
+    notify: makeChannelNotifier(),
+    beginTrace: () => ({ mark: (s) => marks.push(s) }),
+  });
+  const channel = {
+    id: 't',
+    async send() {
+      if (++notices > 1) throw Error('write refused');
+      return { id: 'accepted' };
+    },
+  };
+  await surface.start({ guildId: 'g', voiceChannel: { id: 'v' }, textChannel: channel });
+  assert.equal((await surface.stop('g')).status, 'stopped');
+  assert.equal(f.posterCalls.length, 1);
+  assert.ok(marks.includes('notice.error'));
+  assert.ok(marks.includes('pdf.posted'));
 });

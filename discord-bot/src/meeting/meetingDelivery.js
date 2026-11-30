@@ -53,15 +53,22 @@ export function createMeetingDelivery({ records, post, beginTrace }) {
       if (!messageId) throw new Error('missing Discord receipt');
       trace?.mark('link.acknowledged');
       unacknowledged.set(meetingId, messageId);
-      const updated = await records.update(meetingId, 'posted', messageId, trace);
-      if (!updated) throw new Error('missing delivery acknowledgement');
+      try {
+        const updated = await records.update(meetingId, 'posted', messageId, trace);
+        if (!updated) throw new Error('missing delivery acknowledgement');
+      } catch {
+        // Discord returned a receipt. The catalog may also have committed the
+        // update before losing its response. Re-read it on the next poll.
+        console.warn('Meeting delivery receipt update unconfirmed');
+        return { status: 'receipt_pending', persistenceStatus: 'saved' };
+      }
       unacknowledged.delete(meetingId);
       return { status: 'posted' };
     } catch {
       console.warn(`meeting delivery failed: meeting_id=${meetingId}`);
       // A delivery failure never changes persistence state. Preserve any
       // message receipt so retry edits it rather than sending another copy.
-      if (record?.persistence_status === 'saved') {
+      if (record?.meeting_id === meetingId && record.persistence_status === 'saved') {
         await records.update(meetingId, 'failed', messageId, trace).catch(() => {});
       }
       return { status: 'failed', persistenceStatus: record?.persistence_status };
@@ -75,7 +82,7 @@ export function createMeetingDelivery({ records, post, beginTrace }) {
         const unfinishedSave =
           result.status === 'pending' &&
           ['pending', 'creating', 'doc_created', 'shared'].includes(result.persistenceStatus);
-        if (unfinishedSave || result.status === 'failed') {
+        if (unfinishedSave || result.status === 'failed' || result.status === 'receipt_pending') {
           awaitingRecovery.set(meetingId, trace?.traffic);
         } else {
           awaitingRecovery.delete(meetingId);

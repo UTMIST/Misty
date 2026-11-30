@@ -35,7 +35,11 @@ test('a synthetic recording preserves its class and trace through detached stop,
     const path = new URL(url).pathname;
     if (path === '/meeting-records') {
       assert.equal(new URL(url).searchParams.get('include_delivery_traffic'), 'true');
-      return response([{ ...record, delivery_traffic: 'synthetic' }]);
+      return response(
+        new URL(url).searchParams.get('delivery_status') === record.delivery_status
+          ? [{ ...record, delivery_traffic: 'synthetic' }]
+          : [],
+      );
     }
     assert.equal(options.redirect, 'error');
     assert.equal(options.headers['X-API-Key'], path.endsWith('/stop') ? 'private-m' : 'private-c');
@@ -90,7 +94,7 @@ test('a synthetic recording preserves its class and trace through detached stop,
   );
   assert.equal(started.status, 'recording');
   assert.equal((await surface.stop('private-guild')).status, 'stopped');
-  assert.equal(record.delivery_status, 'failed');
+  assert.equal(record.delivery_status, 'pending');
   // Fresh tracer and empty in-memory retry maps. The saved listing supplies only
   // its bounded origin class. Every per-record call reconstructs the stable trace.
   const restarted = createMeetingDelivery({
@@ -101,7 +105,8 @@ test('a synthetic recording preserves its class and trace through detached stop,
   await restarted.poll();
   assert.equal(record.delivery_status, 'posted');
   const marks = rows.filter((r) => r.schema === 'misty.recording.v1');
-  assert.ok(marks.some((r) => r.event_name === 'link.failed'));
+  assert.ok(marks.some((r) => r.event_name === 'link.acknowledged'));
+  assert.ok(!marks.some((r) => r.event_name === 'link.failed'));
   assert.ok(marks.some((r) => r.event_name === 'link.posted'));
   assert.ok(marks.every((r) => isRecordingEvent(r) && r.traffic === 'synthetic'));
   const [root] = marks;
@@ -111,7 +116,6 @@ test('a synthetic recording preserves its class and trace through detached stop,
     [
       `/meetings/${id}/stop`,
       `/meeting-records/${id}`,
-      `/meeting-records/${id}/delivery`,
       `/meeting-records/${id}/delivery`,
       `/meeting-records/${id}`,
       `/meeting-records/${id}/delivery`,

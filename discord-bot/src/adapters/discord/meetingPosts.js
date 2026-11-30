@@ -88,14 +88,13 @@ export function makeMeetingLinkPoster(client) {
   };
 }
 
-// Tells a meeting's text channel that its recording died on its own. Never
-// throws -- it runs inside teardown, which must complete regardless.
+// The caller decides whether a failed notice prevents capture or is best effort.
 export function makeChannelNotifier() {
   return async ({ channel, content }) => {
     try {
-      if (channel) await sendDiscordMessage((part) => channel.send(part), { content });
+      await sendDiscordMessage((part) => channel.send(part), { content });
     } catch {
-      console.error('Could not deliver meeting notice');
+      throw new Error('Could not deliver meeting notice');
     }
   };
 }
