@@ -140,7 +140,7 @@ def _catalog(db, traffic, end):
     refresh_group = "refresh_group" if "refresh_group" in fields else "null"
     lineage = "lineage_conflict_at" if "lineage_conflict_at" in fields else "null"
     jobs = f"""with jobs as (
-      select operation,started,{refresh_group} as refresh_group,{lineage} as lineage_conflict_at,case when {conflict}<:end then {conflict} else ts end as ts,
+      select operation,case when started<=ts then started end as started,{refresh_group} as refresh_group,{lineage} as lineage_conflict_at,case when {conflict}<:end then {conflict} else ts end as ts,
         case when {conflict}<:end then 'unknown' else result end as result,
         case when {conflict}<:end or {measures_conflict}<:end then '{{}}' else measures end as measures
       from health_jobs where traffic=:traffic and ts<:end and operation=:operation

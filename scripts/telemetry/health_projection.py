@@ -42,12 +42,15 @@ def materialize(raw, snap, cutoff):
         latency_conflict = measures_conflict = None
         last = None
         job_measures = refresh_group = first_owner = lineage_conflict = None
+        start_owner = None
         for row in group:
             name, ts, value, elapsed, payload = row[5:]
             last = ts
             if name == "start" and start is None:
                 start = ts
-                route = json.loads(payload).get("route", "")
+                opening = json.loads(payload)
+                route = opening.get("route", "")
+                start_owner = opening.get("link_trace_id")
             elif name == "admitted" and admitted is None:
                 admitted = ts
             elif name == "end":
@@ -95,6 +98,9 @@ def materialize(raw, snap, cutoff):
                     (traffic, ts, name),
                 )
         if job_measures is not None:
+            if op == "catalog.freshness" and start_owner and start_owner != first_owner:
+                disagreement = max(start, ended)
+                lineage_conflict = min(lineage_conflict or disagreement, disagreement)
             snap.execute(
                 "insert into health_jobs values(?,?,?,?,?,?,?,?,?,?)",
                 (

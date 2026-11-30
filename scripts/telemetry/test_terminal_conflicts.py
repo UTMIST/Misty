@@ -396,6 +396,87 @@ class TerminalConflictsTest(unittest.TestCase):
                 self.assertIn("<td>content</td><td>2</td><td>2</td>", page)
                 self.assertIn("Current document state unknown", page)
 
+    def test_freshness_start_and_end_must_identify_the_same_refresh(self):
+        run = span("catalog.refresh", "documentation-system")
+        sample = span("catalog.freshness", "documentation-system")
+        counts = {
+            name: 1 if name == "eligible" else 0
+            for name in (
+                "eligible",
+                "content_current",
+                "content_unknown",
+                "index_current",
+                "index_unknown",
+                "access_current",
+                "access_unknown",
+            )
+        }
+        for agrees in (True, False):
+            with (
+                self.subTest(agrees=agrees),
+                TemporaryDirectory() as d,
+                closing(connect(Path(d) / "raw", "local")) as db,
+                closing(sqlite3.connect(":memory:")) as snap,
+            ):
+                snap.row_factory = sqlite3.Row
+                stats = ingest(
+                    db,
+                    d,
+                    event(run, "end", "drained", 1),
+                    event(
+                        sample,
+                        "end",
+                        "success",
+                        3,
+                        link_trace_id=run["trace_id"],
+                        link_span_id="a" * 16,
+                        measures=counts,
+                    ),
+                    event(
+                        sample,
+                        "start",
+                        "started",
+                        2,
+                        link_trace_id=run["trace_id"] if agrees else uuid4().hex,
+                        link_span_id="a" * 16,
+                    ),
+                )
+                self.assertEqual(stats["added"], 3)
+                materialize(db, snap, iso(START))
+                page = _catalog(snap, "synthetic", iso(NOW))
+                self.assertIn("<td>content</td><td>1</td><td>0</td>", page)
+                self.assertEqual("Current document state unknown" in page, not agrees)
+
+    def test_catalog_does_not_publish_a_read_start_from_the_future(self):
+        sample = span("catalog.freshness", "documentation-system")
+        counts = {
+            "eligible": 1,
+            "content_current": 0,
+            "content_unknown": 1,
+            "index_current": 0,
+            "index_unknown": 1,
+            "access_current": 0,
+            "access_unknown": 1,
+        }
+        with (
+            TemporaryDirectory() as d,
+            closing(connect(Path(d) / "raw", "local")) as db,
+            closing(sqlite3.connect(":memory:")) as snap,
+        ):
+            snap.row_factory = sqlite3.Row
+            start = event(sample, "start", "started", 4)
+            end = event(sample, "end", "success", 2, measures=counts)
+            self.assertEqual(ingest(db, d, end, start)["added"], 2)
+            materialize(db, snap, iso(START))
+            for seconds in (3, 5):
+                page = _catalog(
+                    snap, "synthetic", iso(START + timedelta(seconds=seconds))
+                )
+                self.assertIn("Read start unknown", page)
+                self.assertIn("Current document state unknown", page)
+                self.assertNotIn(start["ts"], page)
+                self.assertIn("<td>content</td><td>1</td><td>0</td>", page)
+
     def test_old_snapshot_keeps_serving_undisputed_catalog_jobs(self):
         with closing(sqlite3.connect(":memory:")) as old:
             old.row_factory = sqlite3.Row
