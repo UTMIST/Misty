@@ -1,7 +1,7 @@
 import { resolvePrincipal } from './auth/principal.js';
 import { authorize } from './auth/policy.js';
 import { DirectoryUnavailable } from './clients/directoryClient.js';
-import { OUTCOME, failureOutcome, observeModel } from './toolExecutor.js';
+import { OUTCOME, failureOutcome } from './toolExecutor.js';
 import { renderHelperAnswer } from './messages/helper.js';
 
 export const LINK_PROMPT =
@@ -96,9 +96,7 @@ export async function prepareHelperReply(
   if (!toolsAvailable(appContext, context)) {
     let content;
     try {
-      ({ content } = await observeModel(() =>
-        appContext.helperService.answer({ turns: safeTurns, principal }),
-      ));
+      ({ content } = await appContext.helperService.answer({ turns: safeTurns, principal }));
     } catch (err) {
       observe(failureOutcome(err));
       console.error('helper answer failed');
@@ -124,7 +122,6 @@ export async function prepareHelperReply(
     });
     switch (result.outcome) {
       case OUTCOME.ACTION:
-        observe('action');
         return { action: result.action, canPublish: result.canPublish };
       case OUTCOME.ANSWER:
         observe('answer');

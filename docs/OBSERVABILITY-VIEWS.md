@@ -179,8 +179,9 @@ index and access in one read after guard release. A newer release can supersede 
 slow pending sample. A failed, superseded or skipped read supplies no counts.
 The view reports the UTC start of the latest finished sample and its age at period
 end. A distinct refresh finishing during or after that read leaves current
-state unknown until a newer sample arrives. The sample's own guard release
-can finish in either order. A missing start, tied sample times, a failed
+state unknown until a newer sample arrives. A sample linked to a refresh can establish current state once its own
+run reports `drained` or `gaps`. Its terminal can arrive before or after the read. If receipts disagree about which
+refresh the sample belongs to, its counts remain visible and current state is unknown. A missing start, tied sample times, a failed
 sample or a sample at least 65 minutes old also leaves current state unknown.
 Rebuild older snapshots to recover run correlation from retained receipts. Incomplete
 counter sets or a current-plus-unknown count above the eligible population also

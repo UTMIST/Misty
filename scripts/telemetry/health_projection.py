@@ -13,7 +13,7 @@ def materialize(raw, snap, cutoff):
           service text,operation text,route text,admitted_at text,ended text,result text,latency integer,conflict_at text,latency_conflict_at text);
         create index health_bounds on health_runs(traffic,started);
         create index health_crossings on health_runs(traffic,sealed,started);
-        create table health_jobs(traffic text,operation text,ts text,started text,result text,measures text,conflict_at text,measures_conflict_at text,refresh_group integer);
+        create table health_jobs(traffic text,operation text,ts text,started text,result text,measures text,conflict_at text,measures_conflict_at text,refresh_group integer,lineage_conflict_at text);
         create index job_end on health_jobs(traffic,operation,ts);
         create table health_marks(traffic text,ts text,name text,n integer, primary key(traffic,ts,name)) without rowid;
         create table health_resources(service text,observed_at text,cpu_cores real,memory_bytes integer,deployed_at text,
@@ -41,7 +41,7 @@ def materialize(raw, snap, cutoff):
         latency = 0
         latency_conflict = measures_conflict = None
         last = None
-        job_measures = refresh_group = None
+        job_measures = refresh_group = first_owner = lineage_conflict = None
         for row in group:
             name, ts, value, elapsed, payload = row[5:]
             last = ts
@@ -62,15 +62,23 @@ def materialize(raw, snap, cutoff):
                 if ended is None:
                     if op in ("catalog.refresh", "catalog.freshness"):
                         origin = (
-                            observation.get("link_trace_id", trace)
+                            observation.get("link_trace_id")
                             if op == "catalog.freshness"
                             else trace
                         )
-                        refresh_group = refresh_groups.setdefault(
-                            (traffic, origin), len(refresh_groups) + 1
-                        )
+                        first_owner = origin
+                        if origin:
+                            refresh_group = refresh_groups.setdefault(
+                                (traffic, origin), len(refresh_groups) + 1
+                            )
                     ended, result, latency, job_measures = ts, value, elapsed, measures
                 else:
+                    if (
+                        op == "catalog.freshness"
+                        and observation.get("link_trace_id") != first_owner
+                        and lineage_conflict is None
+                    ):
+                        lineage_conflict = ts
                     if value != result and conflict is None:
                         conflict = ts
                     if elapsed != latency and latency_conflict is None:
@@ -88,7 +96,7 @@ def materialize(raw, snap, cutoff):
                 )
         if job_measures is not None:
             snap.execute(
-                "insert into health_jobs values(?,?,?,?,?,?,?,?,?)",
+                "insert into health_jobs values(?,?,?,?,?,?,?,?,?,?)",
                 (
                     traffic,
                     op,
@@ -99,6 +107,7 @@ def materialize(raw, snap, cutoff):
                     conflict,
                     measures_conflict,
                     refresh_group,
+                    lineage_conflict,
                 ),
             )
         if not start:

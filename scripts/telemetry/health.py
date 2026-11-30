@@ -138,8 +138,9 @@ def _catalog(db, traffic, end):
         "measures_conflict_at" if "measures_conflict_at" in fields else "null"
     )
     refresh_group = "refresh_group" if "refresh_group" in fields else "null"
+    lineage = "lineage_conflict_at" if "lineage_conflict_at" in fields else "null"
     jobs = f"""with jobs as (
-      select operation,started,{refresh_group} as refresh_group,case when {conflict}<:end then {conflict} else ts end as ts,
+      select operation,started,{refresh_group} as refresh_group,{lineage} as lineage_conflict_at,case when {conflict}<:end then {conflict} else ts end as ts,
         case when {conflict}<:end then 'unknown' else result end as result,
         case when {conflict}<:end or {measures_conflict}<:end then '{{}}' else measures end as measures
       from health_jobs where traffic=:traffic and ts<:end and operation=:operation
@@ -231,10 +232,19 @@ def _catalog(db, traffic, end):
     # A different completed run can change the data during the database read.
     # Its terminal is sufficient evidence even when its start was lost.
     missing_after_refresh = db.execute(
-        f"""select 1 from health_jobs where operation='catalog.refresh'
-          and traffic=? and ts>=? and ts<? and
-          (? is null or {refresh_group} is null or {refresh_group}!=?) limit 1""",
-        (traffic, sample_time, end, last["refresh_group"], last["refresh_group"]),
+        jobs
+        + """select 1 where exists (select 1 from jobs where
+                ts>=:sample and (:owner is null or refresh_group is not :owner))
+             or (:owner is not null and (
+                not exists (select 1 from jobs where refresh_group=:owner)
+                or exists (select 1 from jobs where refresh_group=:owner and result not in ('drained','gaps'))
+             ))""",
+        dict(
+            bounds,
+            operation="catalog.refresh",
+            sample=sample_time,
+            owner=last["refresh_group"],
+        ),
     ).fetchone()
 
     eligible = measures.get("eligible")
@@ -260,6 +270,7 @@ def _catalog(db, traffic, end):
     if (
         not last["started"]
         or missing_after_refresh
+        or (last["lineage_conflict_at"] and last["lineage_conflict_at"] < end)
         or age >= 65
         or last["result"] != "success"
     ):

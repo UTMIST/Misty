@@ -11,10 +11,11 @@ export function createHttpClient({
   headers,
   fetchImpl = fetch,
   timeoutMs,
+  consumeResponse = (response) => response,
   networkError = () => new Error('network error'),
   parseError = () => new Error('malformed response'),
 }) {
-  async function send(path, options = {}) {
+  async function send(path, options = {}, readResponse = consumeResponse) {
     const { headers: perCall, ...rest } = options;
     const mergedHeaders = perCall ? { ...headers, ...perCall } : headers;
 
@@ -41,36 +42,50 @@ export function createHttpClient({
             redirect: 'error',
             ...(signal && { signal }),
           });
+          if (response.status >= 400)
+            span.outcome(
+              response.status === 429
+                ? 'rate_limited'
+                : [401, 403].includes(response.status)
+                  ? 'denied'
+                  : 'failed',
+            );
+          return await readResponse(response, (resp) => parseJson(resp, signal));
         } catch (error) {
           if (signal?.aborted)
             span.outcome(signal.reason?.name === 'TimeoutError' ? 'timeout' : 'cancelled');
+          if (!response) throw networkError();
           throw error;
         }
-        if (response.status >= 400)
-          span.outcome(
-            response.status === 429
-              ? 'rate_limited'
-              : [401, 403].includes(response.status)
-                ? 'denied'
-                : 'failed',
-          );
-        return response;
       });
-    } catch {
-      throw networkError();
     } finally {
       if (timer) clearTimeout(timer);
       if (controller) caller?.removeEventListener('abort', cancel);
     }
   }
 
-  async function parseJson(resp) {
+  async function parseJson(resp, signal) {
     try {
-      return await resp.json();
+      return await readResponseJson(resp, signal);
     } catch {
+      if (signal?.aborted) throw networkError();
       throw parseError();
     }
   }
 
   return { send, parseJson };
+}
+
+export function readResponseJson(response, signal) {
+  if (!signal || !response.body) return response.json();
+  const body = response.body.pipeThrough(new TransformStream(), { signal });
+  return new Response(body).json();
+}
+
+export async function discardBody(response) {
+  try {
+    await response.body?.cancel();
+  } catch {
+    /* Already closed. */
+  }
 }

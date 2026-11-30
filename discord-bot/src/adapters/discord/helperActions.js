@@ -77,11 +77,13 @@ async function previewPage(action, token, index, send) {
 
 async function deliverResult(payload, sendPrivate, sendPublic, defaultCheck) {
   let privateDelivered = false;
+  let failed = false;
   for (const reply of payload?.replies ?? [payload]) {
     const { publicReply, keepPrivate, check = defaultCheck, safeFailure, ...privateReply } = reply;
     if (safeFailure) {
       // Only the batch's generic failure receipt may bypass a failed permission
       // check, just like ACTION_FAILED; it contains no command data or labels.
+      failed = true;
       await sendPrivate(privateReply, async () => {});
       privateDelivered = true;
     } else {
@@ -92,12 +94,12 @@ async function deliverResult(payload, sendPrivate, sendPublic, defaultCheck) {
       if (publicReply && sendPublic) await sendPublic(publicReply, check);
     }
   }
-  return privateDelivered;
+  return { privateDelivered, failed };
 }
 
 /** Deliver command output directly; private data never goes through the model. */
 export async function presentHelperAction(message, send, action, appContext) {
-  if (!message || action.userId !== message.author.id) return;
+  if (!message || action.userId !== message.author.id) return false;
   let token;
   let executionStarted = false;
   try {
@@ -117,7 +119,7 @@ export async function presentHelperAction(message, send, action, appContext) {
       if (action.publicRead && !action.confirm) {
         if (!appContext.helperActions.take(token, action.userId)) throw new Error('Expired');
         executionStarted = true;
-        await deliverResult(
+        const result = await deliverResult(
           await action.execute(),
           async () => {
             throw new Error('Public result is no longer available');
@@ -125,7 +127,7 @@ export async function presentHelperAction(message, send, action, appContext) {
           action.sendPublic,
           action.check,
         );
-        return;
+        return !result.failed;
       }
     }
     let dm;
@@ -144,6 +146,7 @@ export async function presentHelperAction(message, send, action, appContext) {
           return dm.send(body);
         }, payload);
       try {
+        let failed = false;
         if (action.confirm) {
           await preview(action, token, sendPrivate);
           appContext.helperActions.presented(token, action.userId);
@@ -153,17 +156,24 @@ export async function presentHelperAction(message, send, action, appContext) {
           await sendPrivate({ content: 'Preparing your private result…' });
           if (!appContext.helperActions.take(token, action.userId)) throw new Error('Expired');
           executionStarted = true;
-          await deliverResult(await action.execute(), sendPrivate, null, action.check);
+          ({ failed } = await deliverResult(
+            await action.execute(),
+            sendPrivate,
+            null,
+            action.check,
+          ));
         }
         // A failed source-channel acknowledgement must not invalidate buttons
         // already delivered privately, or cause a successful read to run again.
         await send({
           content: action.confirm
             ? 'I sent you a private confirmation. Nothing has changed yet.'
-            : 'I sent the result to you privately.',
+            : failed
+              ? 'I sent the failure details to you privately.'
+              : 'I sent the result to you privately.',
           allowedMentions: { parse: [] },
         }).catch(() => {});
-        return;
+        return !failed;
       } catch (error) {
         if (executionStarted) throw error;
         /* No private payload is ever included in the public fallback. */
@@ -177,6 +187,7 @@ export async function presentHelperAction(message, send, action, appContext) {
       allowedMentions: { parse: [] },
     });
     if (!action.confirm) appContext.helperActions.presented(token, action.userId);
+    return true;
   } catch (error) {
     if (token) appContext.helperActions.take(token, action.userId);
     await send({
@@ -188,6 +199,7 @@ export async function presentHelperAction(message, send, action, appContext) {
             : 'This action is unavailable or expired. Check your account permissions and try again shortly.',
       allowedMentions: { parse: [] },
     });
+    return false;
   }
 }
 
@@ -264,7 +276,7 @@ export async function handleHelperActionInteraction(interaction, appContext) {
   }
   try {
     const payload = await action.execute(validation);
-    const privateDelivered = await deliverResult(
+    const { privateDelivered } = await deliverResult(
       payload,
       sendPrivate,
       action.sendPublic,

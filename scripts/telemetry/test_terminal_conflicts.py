@@ -294,6 +294,108 @@ class TerminalConflictsTest(unittest.TestCase):
             self.assertIn("Current document state unknown", page())
             self.assertIn("Current at sample", page())
 
+    def test_freshness_waits_for_its_own_completed_refresh(self):
+        service = "documentation-system"
+        measures = dict(
+            eligible=1,
+            content_current=1,
+            content_unknown=0,
+            index_current=1,
+            index_unknown=0,
+            access_current=1,
+            access_unknown=0,
+        )
+        for result in (None, "incomplete", "failed", "drained", "gaps"):
+            for finish in (1, 4):
+                with (
+                    self.subTest(result=result, finish=finish),
+                    TemporaryDirectory() as d,
+                    closing(connect(Path(d) / "raw", "local")) as db,
+                    closing(sqlite3.connect(":memory:")) as snap,
+                ):
+                    snap.row_factory = sqlite3.Row
+                    run = span("catalog.refresh", service)
+                    sample = dict(
+                        span("catalog.freshness", service),
+                        link_trace_id=run["trace_id"],
+                        link_span_id="1" * 16,
+                    )
+                    ingest(
+                        db,
+                        d,
+                        event(run, "start", "started", 0),
+                        *([event(run, "end", result, finish)] if result else []),
+                        event(sample, "start", "started", 2),
+                        event(sample, "end", "success", 3, measures=measures),
+                    )
+                    materialize(db, snap, iso(START))
+                    page = _catalog(snap, "synthetic", iso(NOW))
+                    assert "<td>content</td><td>1</td><td>1</td>" in page
+                    assert ("Current document state unknown" in page) == (
+                        result not in ("drained", "gaps")
+                    )
+
+    def test_conflicting_refresh_links_keep_counts_but_cannot_certify_freshness(self):
+        service = "documentation-system"
+        run = span("catalog.refresh", service)
+        sample = span("catalog.freshness", service)
+        measures = dict(
+            eligible=2,
+            content_current=2,
+            content_unknown=0,
+            index_current=1,
+            index_unknown=1,
+            access_current=2,
+            access_unknown=0,
+        )
+        good = event(
+            sample,
+            "end",
+            "success",
+            3,
+            measures=measures,
+            link_trace_id=run["trace_id"],
+            link_span_id="1" * 16,
+        )
+        for second in (3, 4):
+            with (
+                self.subTest(second=second),
+                TemporaryDirectory() as d,
+                closing(connect(Path(d) / "raw", "local")) as db,
+                closing(sqlite3.connect(":memory:")) as snap,
+            ):
+                snap.row_factory = sqlite3.Row
+                other = event(
+                    sample,
+                    "end",
+                    "success",
+                    second,
+                    measures=measures,
+                    link_trace_id=uuid4().hex,
+                    link_span_id="2" * 16,
+                )
+                stats = ingest(
+                    db,
+                    d,
+                    event(run, "end", "drained", 1),
+                    event(sample, "start", "started", 2),
+                    good,
+                    other,
+                    good,
+                )
+                self.assertEqual(stats["added"], 4)
+                self.assertEqual(stats["duplicate"], 1)
+                materialize(db, snap, iso(START))
+                if second > 3:
+                    before = iso(START + timedelta(seconds=second))
+                    self.assertNotIn(
+                        "Current document state unknown",
+                        _catalog(snap, "synthetic", before),
+                    )
+                page = _catalog(snap, "synthetic", iso(NOW))
+                self.assertIn("<td>content</td><td>2</td><td>2</td>", page)
+                self.assertIn("Current document state unknown", page)
+
     def test_old_snapshot_keeps_serving_undisputed_catalog_jobs(self):
         with closing(sqlite3.connect(":memory:")) as old:
             old.row_factory = sqlite3.Row

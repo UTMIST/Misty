@@ -7,6 +7,8 @@ import { createToolExecutor } from '../src/toolExecutor.js';
 import { createHttpClient } from '../src/clients/httpClient.js';
 import { createLlmClient } from '../src/clients/llmClient.js';
 
+import { createHelperService } from '../src/services/helperService.js';
+
 const cases = [
   'full',
   'partial',
@@ -92,8 +94,10 @@ async function attempt(kind) {
       },
     });
     appContext.helperToolsEnabled = false;
-    appContext.helperService.answer = () =>
-      client.chat({ messages: [], signal: AbortSignal.abort() });
+    appContext.helperService = createHelperService({
+      directory: { listTeams: async () => [], listMemberships: async () => [] },
+      llmClient: { chat: (options) => client.chat({ ...options, signal: AbortSignal.abort() }) },
+    });
   }
   await handleDirectMessage(message, { appContext, botId: 'private-bot' });
 }

@@ -1,3 +1,4 @@
+import { discardBody, readResponseJson } from './httpClient.js';
 import { traceHeaders } from '../telemetry.js';
 
 export class LlmUnavailable extends Error {
@@ -55,14 +56,16 @@ export function createLlmClient({ baseUrl, apiKey, fetchImpl = fetch, timeoutMs 
         } catch {
           throw new LlmUnavailable('network error reaching llm service', failureKind());
         }
-        if (!resp.ok)
+        if (!resp.ok) {
+          await discardBody(resp);
           throw new LlmUnavailable(
             `llm service returned ${resp.status}`,
             resp.status === 504 ? 'timeout' : 'failed',
           );
+        }
         let data;
         try {
-          data = await resp.json();
+          data = await readResponseJson(resp, controller.signal);
         } catch {
           throw new LlmUnavailable('malformed llm response', failureKind());
         }

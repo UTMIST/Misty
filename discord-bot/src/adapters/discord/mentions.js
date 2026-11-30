@@ -307,7 +307,7 @@ async function handleAnswer(message, options, run, question) {
       withSpan('answer.delivery', async (delivery) => {
         let withheld = false;
         try {
-          await sendHelperReply(send, reply, {
+          const presented = await sendHelperReply(send, reply, {
             message,
             appContext: options.appContext,
             delivered() {
@@ -320,7 +320,8 @@ async function handleAnswer(message, options, run, question) {
               withheld = true;
             },
           });
-          if (withheld && parts) prepared = 'partial';
+          if (reply.action) prepared = presented ? 'action' : 'failed';
+          else if (withheld && parts) prepared = 'partial';
           else if (prepared === 'answer')
             prepared = withheld ? 'withheld' : parts ? 'full' : 'failed';
           delivery.outcome(prepared);
