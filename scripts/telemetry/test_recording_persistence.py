@@ -281,6 +281,35 @@ class RecordingPersistenceTest(unittest.TestCase):
             )
         self.assertEqual(self.state()[0][1], "save.pending")
 
+    def test_late_parent_receipt_makes_a_previously_unlinked_save_count(self):
+        parent = self.end("meeting", "meeting.finalize", "success")
+        receipt = self.end(
+            "documentation-system",
+            "catalog.advance",
+            "confirmed",
+            trace_id=uuid4().hex,
+            link_trace_id=self.trace,
+            link_span_id=parent["span_id"],
+        )
+        self.write("documentation-system", [receipt])
+        self.assertEqual(self.state()[0][1], "save.pending")
+        self.write("meeting", [parent])
+        with (
+            closing(readonly(self.raw, "local")) as raw,
+            closing(readonly(self.snapshot, "local")) as snap,
+        ):
+            self.assertFalse(
+                covers(
+                    snap,
+                    raw,
+                    "discord-bot",
+                    self.now - timedelta(hours=1),
+                    self.now,
+                    traffic="synthetic",
+                )
+            )
+        self.assertEqual(self.state()[0][1], "save.confirmed")
+
     def test_disputed_save_link_at_same_millisecond_does_not_confirm_recording(self):
         service = "documentation-system"
         receipt = self.end(service, "catalog.advance", "confirmed")

@@ -133,11 +133,11 @@ def covers(snap, raw, service, left, right, *, traffic=None, duration=None):
         return False
     if service == "discord-bot" and traffic is not None:
         # A recording belongs to its start cohort even when its delivery or
-        # recovery comes hours later. A conflicting link can retract evidence
-        # for the original target as well as introduce a different one.
+        # recovery comes hours later. Any span in the recording trace can be
+        # the missing parent of a saved receipt. A changed link can also
+        # retract evidence for the original target.
         targets = raw.execute(
             """select trace_id from events not indexed where rowid>:after and traffic=:traffic
-                 and operation='recording'
                union
                select coalesce(peer.link_trace_id,peer.trace_id) from events e not indexed
                  join events peer on peer.trace_id=e.trace_id and peer.span_id=e.span_id
