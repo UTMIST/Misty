@@ -528,7 +528,8 @@ def test_aclose_surfaces_finals_emitted_only_after_end_stream():
     asyncio.run(scenario())
 
 
-def test_aclose_gives_up_on_a_stream_that_never_closes(speech_events):
+@pytest.mark.parametrize("input_stalls", [False, True])
+def test_aclose_gives_up_on_a_stream_that_never_closes(speech_events, input_stalls):
     """A service that accepts end_stream() but never closes its output stream
     must not hang finalize -- stop() would block the whole meeting, and the bot
     would time out and lose the minutes. Words already finalized are kept."""
@@ -537,7 +538,9 @@ def test_aclose_gives_up_on_a_stream_that_never_closes(speech_events):
         def __init__(self):
             self.output_stream = _LiveOutputStream()
             self.input_stream = _FakeInputStream(self.output_stream)
-            # end_stream() succeeds but the output stream is never finished.
+            if input_stalls:
+                self.input_stream.end_stream = asyncio.Event().wait
+            # Otherwise end_stream() succeeds but the output never finishes.
 
     class _C:
         def __init__(self):
@@ -562,7 +565,7 @@ def test_aclose_gives_up_on_a_stream_that_never_closes(speech_events):
         original = mod.FINAL_FLUSH_TIMEOUT_S
         mod.FINAL_FLUSH_TIMEOUT_S = 0.05  # keep the test fast
         try:
-            words = await asyncio.wait_for(stream.aclose(), 5)
+            words = await asyncio.wait_for(stream.aclose(), 1)
         finally:
             mod.FINAL_FLUSH_TIMEOUT_S = original
 
@@ -905,4 +908,22 @@ def test_output_error_racing_last_chunk_delivers_it_once_on_reopen():
         await asyncio.wait_for(stream.aclose(), timeout=0.5)
         assert [s.input_stream.sent_chunks for s in client.streams] == [[b"a" * 640], [b"b" * 640]]
 
+    asyncio.run(scenario())
+
+
+def test_stalled_input_cleanup_allows_speech_to_reopen(monkeypatch):
+    async def scenario():
+        client = _LiveClient()
+        stream = create_transcription_stream(region="us-east-1", client=client)
+        stream.start()
+        stream.send(bytes(640))
+        await drain(stream)
+        first = client.streams[0]
+        first.input_stream.end_stream = asyncio.Event().wait
+        first.output_stream.finish()
+        stream.send(b"b" * 640)
+        await asyncio.wait_for(stream.aclose(), 1)
+        assert [s.input_stream.sent_chunks for s in client.streams] == [[bytes(640)], [b"b" * 640]]
+
+    monkeypatch.setattr("src.stt.transcribe.FINAL_FLUSH_TIMEOUT_S", 0.05)
     asyncio.run(scenario())

@@ -204,7 +204,7 @@ def test_openai_errors_with_ambiguous_large_or_unread_body_remain_unknown(events
     assert "measures" not in events[-1] and "private-" not in json.dumps(events)
 
 
-@pytest.mark.parametrize("first_status", [307, 429])
+@pytest.mark.parametrize("first_status", [307, 429, None])
 @pytest.mark.parametrize("adapter", ["chat", "embed"])
 def test_openai_attempt_count_matches_redirects_and_sdk_retries(events, first_status, adapter):
     from openai import DefaultHttpxClient, OpenAI
@@ -214,6 +214,8 @@ def test_openai_attempt_count_matches_redirects_and_sdk_retries(events, first_st
     def receive(request):
         sends.append(request.url.path)
         if len(sends) == 1:
+            if first_status is None:
+                raise httpx.RemoteProtocolError("fixture protocol failure", request=request)
             return httpx.Response(
                 first_status,
                 headers={"location": "/v1/redirected", "retry-after-ms": "1"},
@@ -233,7 +235,7 @@ def test_openai_attempt_count_matches_redirects_and_sdk_retries(events, first_st
     with OpenAI(
         api_key="fixture",
         base_url="https://fixture.invalid/v1",
-        max_retries=int(first_status == 429),
+        max_retries=int(first_status != 307),
         http_client=DefaultHttpxClient(transport=httpx.MockTransport(receive)),
     ) as sdk:
         if adapter == "chat":
@@ -250,7 +252,7 @@ def test_openai_attempt_count_matches_redirects_and_sdk_retries(events, first_st
         "rate_limited" if first_status == 429 else "failed",
         "success",
     ]
-    assert ends[0]["measures"] == {"input_tokens": 2}
+    assert ends[0].get("measures", {}) == ({} if first_status is None else {"input_tokens": 2})
 
 
 @pytest.mark.parametrize("overlap", [False, True])

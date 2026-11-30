@@ -21,7 +21,9 @@ def _install_hooks(http):
             # HTTPX and the SDK have now handled the previous response. Inspect only
             # bytes they already buffered, including an intermediate retry receipt.
             response = series.response
-            result = "timed_out" if response is None else "failed"
+            # A retry without response headers proves a failed send. HTTPX
+            # request hooks cannot distinguish a protocol error from a timeout.
+            result = "failed"
             if response is not None:
                 if response.status_code == 429:
                     result = "rate_limited"

@@ -19,7 +19,7 @@ LANGUAGE_CODE = "en-US"
 MEDIA_ENCODING = "pcm"
 PRONUNCIATION_ITEM_TYPE = "pronunciation"
 
-# How long aclose() waits for AWS to flush its final results after end_stream().
+# Bound the input-close handshake and the remaining output flush together.
 FINAL_FLUSH_TIMEOUT_S = 15
 
 # Opening a Transcribe session has no timeout of its own. Without this a hung
@@ -411,14 +411,15 @@ class _StreamingTranscription:
                 if chunk is None:  # sentinel from aclose()
                     self._end_consumed = True
                     ended = True
-                    await stream.input_stream.end_stream()
                     # AWS flushes its last results and closes the output stream
                     # in response to end_stream(). Bound the wait anyway: a
                     # service that never closes would otherwise hang stop() --
                     # and with it the whole meeting finalize -- indefinitely.
                     # Words already finalized are kept.
                     try:
-                        await asyncio.wait_for(consume_task, FINAL_FLUSH_TIMEOUT_S)
+                        async with asyncio.timeout(FINAL_FLUSH_TIMEOUT_S):
+                            await stream.input_stream.end_stream()
+                            await consume_task
                     except asyncio.TimeoutError:
                         attempt.outcome("timed_out")
                         _logger.warning(
@@ -442,7 +443,7 @@ class _StreamingTranscription:
                     await consume_task
             if not ended:
                 with contextlib.suppress(Exception):
-                    await stream.input_stream.end_stream()
+                    await asyncio.wait_for(stream.input_stream.end_stream(), FINAL_FLUSH_TIMEOUT_S)
 
 
 def create_transcription_stream(region: str, client=None, sample_rate: int = 16000):
