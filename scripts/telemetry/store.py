@@ -311,6 +311,7 @@ def insert(db, p, service, traffic, received):
     event_id = p.get("event_id") or hashlib.sha256(payload.encode()).hexdigest()
     result = p.get("result", "unknown")
     ts = iso(utc(p["ts"]))
+    effective_traffic = p.get("traffic", traffic)
     values = (
         event_id,
         p["trace_id"],
@@ -325,15 +326,17 @@ def insert(db, p, service, traffic, received):
         p["event_name"],
         result,
         p["elapsed_ms"],
-        p.get("traffic", traffic),
+        effective_traffic,
         p.get("deployment", "unknown"),
         payload,
     )
     replay = db.execute(
-        "select payload from events where event_id=?", (event_id,)
+        "select payload,traffic from events where event_id=?", (event_id,)
     ).fetchone()
     if replay:
-        return ("duplicate" if replay[0] == payload else "rejected"), 0
+        return (
+            "duplicate" if replay == (payload, effective_traffic) else "rejected"
+        ), 0
     shared = p["schema"] == SHARED
     span_ids = (p["trace_id"], p["span_id"])
     if (

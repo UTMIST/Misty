@@ -166,6 +166,43 @@ class TerminalConflictsTest(unittest.TestCase):
             )
             self.assertEqual([(r["result"], r["n"]) for r in rows], [("unknown", 1)])
 
+    def test_tied_job_completions_keep_evidence_independent_of_trace_order(self):
+        for first_id, second_id in (("a", "b"), ("b", "a")):
+            with (
+                self.subTest(first=first_id),
+                TemporaryDirectory() as d,
+                closing(connect(Path(d) / "raw", "local")) as db,
+                closing(sqlite3.connect(":memory:")) as snap,
+            ):
+                good, bad, newer = (
+                    dict(
+                        span("catalog.refresh", "documentation-system"), trace_id=i * 32
+                    )
+                    for i in (first_id, second_id, "c")
+                )
+                clean = event(
+                    good, "end", "drained", 5, 5000, measures={"attempted": 20}
+                )
+                failed = event(bad, "end", "failed", 5, 4000, measures={"attempted": 3})
+                later = event(newer, "end", "gaps", 9, 1000, measures={"attempted": 7})
+                self.assertEqual(ingest(db, d, later, failed, clean)["added"], 3)
+                snap.row_factory = sqlite3.Row
+                materialize(db, snap, iso(START))
+                tied = _catalog(snap, "synthetic", later["ts"])
+                self.assertIn("2 refresh runs share the latest observation time", tied)
+                self.assertIn(
+                    f"<td>Mixed outcomes</td><td>{clean['ts']}</td><td>{clean['ts']}</td>",
+                    tied,
+                )
+                for disputed in (3, 20):
+                    self.assertNotIn(f"<td>{disputed}</td>", tied)
+                latest = _catalog(snap, "synthetic", iso(NOW))
+                self.assertIn(
+                    f"<td>gaps</td><td>{later['ts']}</td><td>{clean['ts']}</td>", latest
+                )
+                self.assertIn("<td>7</td>", latest)
+                self.assertNotIn("share the latest observation time", latest)
+
     def test_delayed_freshness_uses_its_refresh_lineage_and_observed_terminals(self):
         service = "documentation-system"
         first = span("catalog.refresh", service)

@@ -186,6 +186,8 @@ Rebuild older snapshots to recover run correlation from retained receipts. Incom
 counter sets or a current-plus-unknown count above the eligible population also
 leave the document state unknown. Last clean scan
 and last clean refresh remain identifiable after subsequent partial or failed runs.
+If several jobs share the latest timestamp, the view shows whether their outcomes
+agree and leaves the individual refresh counters unknown.
 
 ### Enabling workflow measurements
 

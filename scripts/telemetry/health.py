@@ -151,7 +151,11 @@ def _catalog(db, traffic, end):
     ):
         params = dict(bounds, operation=operation, good=good)
         latest = db.execute(
-            jobs + "select ts,result,measures from jobs order by ts desc limit 1",
+            jobs
+            + """select ts,count(*) as runs,
+                     case when count(distinct result)=1 then min(result) else 'Mixed outcomes' end as result,
+                     case when count(*)=1 then min(measures) else '{}' end as measures
+                 from jobs group by ts order by ts desc limit 1""",
             params,
         ).fetchone()
         success, finished = db.execute(
@@ -179,6 +183,10 @@ def _catalog(db, traffic, end):
                 [row],
             )
         )
+        if latest and latest["runs"] > 1:
+            parts.append(
+                f"<p>{latest['runs']} {label.lower()} runs share the latest observation time.</p>"
+            )
         if latest and operation == "catalog.refresh":
             m = json.loads(latest["measures"])
             parts.append(
