@@ -131,6 +131,29 @@ def covers(snap, raw, service, left, right, *, traffic=None, duration=None):
         dict(bounds, after=after),
     ).fetchone():
         return False
+    if service == "discord-bot" and traffic is not None:
+        # A recording belongs to its start cohort even when its delivery or
+        # recovery comes hours later. A conflicting link can retract evidence
+        # for the original target as well as introduce a different one.
+        targets = raw.execute(
+            """select trace_id from events not indexed where rowid>:after and traffic=:traffic
+                 and operation='recording'
+               union
+               select coalesce(peer.link_trace_id,peer.trace_id) from events e not indexed
+                 join events peer on peer.trace_id=e.trace_id and peer.span_id=e.span_id
+                   and peer.traffic=e.traffic and peer.operation=e.operation
+                 where e.rowid>:after and e.traffic=:traffic and e.operation in
+                   ('catalog.accept','catalog.advance','meeting.handoff','meeting.handoff_recovery')""",
+            dict(after=after, traffic=traffic),
+        )
+        if any(
+            snap.execute(
+                "select 1 from attempts where traffic=? and trace_id=? and cohort>=? and cohort<?",
+                (traffic, target, bounds["left"], until),
+            ).fetchone()
+            for (target,) in targets
+        ):
+            return False
     # A complete read is positive transport evidence. An overlapping read with
     # a drop or rejection can still leave the event stream incomplete.
     row = snap.execute(

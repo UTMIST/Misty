@@ -15,6 +15,7 @@ from collect import pull
 from dashboard import report_page
 from pilot import fixture
 from project import build, readonly
+from recording_coverage import covers
 from store import connect, iso
 
 
@@ -222,6 +223,63 @@ class RecordingPersistenceTest(unittest.TestCase):
             (delivered[0], delivered[3], delivered[5], signal),
             ("complete", "link.acknowledged", initial[5], "healthy"),
         )
+
+    def test_recording_save_requires_start_and_end_to_agree_on_the_link(self):
+        service = "documentation-system"
+        end = self.end(
+            service,
+            "catalog.advance",
+            "confirmed",
+            trace_id=uuid4().hex,
+            link_trace_id=self.trace,
+            link_span_id=self.bot[0]["span_id"],
+        )
+        self.write(service, [end])
+        self.assertEqual(self.state()[0][1], "save.confirmed")
+        start = dict(
+            end,
+            event_name="start",
+            result="started",
+            event_id=uuid4().hex,
+            ts=iso(self.now - timedelta(seconds=3)),
+            link_trace_id=uuid4().hex,
+        )
+        self.write(service, [start])
+        self.assertEqual(self.state()[0][1], "save.pending")
+
+    def test_late_link_correction_invalidates_coverage_for_the_original_recording(self):
+        service = "documentation-system"
+        original = self.end(
+            service,
+            "catalog.advance",
+            "confirmed",
+            trace_id=uuid4().hex,
+            link_trace_id=self.trace,
+            link_span_id=self.bot[0]["span_id"],
+        )
+        self.write(service, [original])
+        self.assertEqual(self.state()[0][1], "save.confirmed")
+        end = self.now
+        self.now += timedelta(seconds=1)
+        correction = dict(
+            original, ts=iso(self.now), event_id=uuid4().hex, link_trace_id=uuid4().hex
+        )
+        self.write(service, [correction])
+        with (
+            closing(readonly(self.raw, "local")) as raw,
+            closing(readonly(self.snapshot, "local")) as snap,
+        ):
+            self.assertFalse(
+                covers(
+                    snap,
+                    raw,
+                    "discord-bot",
+                    end - timedelta(hours=1),
+                    end,
+                    traffic="synthetic",
+                )
+            )
+        self.assertEqual(self.state()[0][1], "save.pending")
 
     def test_disputed_save_link_at_same_millisecond_does_not_confirm_recording(self):
         service = "documentation-system"

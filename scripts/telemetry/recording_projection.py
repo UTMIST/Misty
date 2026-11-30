@@ -89,12 +89,15 @@ def project_recordings(raw, snap, traffic, cutoff, bot_boot):
         # an acknowledged handoff alone does not establish a saved Google Doc.
         for _, payload in raw.execute(
             """with terminals as (
-                select trace_id,span_id,service,operation,min(result) result,min(ts) ts,
+                select trace_id,span_id,service,operation,
+                       min(case when event_name='end' then result end) result,
+                       min(case when event_name='end' then ts end) ts,
                        min(link_trace_id) origin,min(link_span_id) origin_span
-                from events where traffic=:traffic and ts>=:cutoff and event_name='end'
+                from events where traffic=:traffic and ts>=:cutoff and event_name in ('start','end')
                  and ((service='meeting' and operation in ('meeting.handoff','meeting.handoff_recovery'))
                    or (service='documentation-system' and operation in ('catalog.accept','catalog.advance')))
-                group by trace_id,span_id,service,operation having min(result)=max(result)
+                group by trace_id,span_id,service,operation
+                 having count(distinct case when event_name='end' then result end)=1
                  and count(distinct coalesce(link_trace_id,''))=1 and count(distinct coalesce(link_span_id,''))=1
             ), evidence as (
                 select coalesce(origin,trace_id) target,ts,

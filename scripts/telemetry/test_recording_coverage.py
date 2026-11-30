@@ -170,6 +170,32 @@ class RecordingCoverage(unittest.TestCase):
         self.assertNotIn("No activity in this period.", self.page(end, rebuild=False))
         self.assertNotIn("No activity in this period.", self.page(end))
 
+    def test_receipt_after_window_changes_an_earlier_started_attempt(self):
+        end = T0 + HOUR
+        self.poll(end, [wire("capture.started", T0 + timedelta(minutes=5))])
+        self.assertNotIn("Selected period coverage is incomplete", self.page(end))
+        later = end + timedelta(seconds=1)
+        self.poll(later, [wire("capture.voice_lost", later, trace="f" * 32)])
+        self.assertNotIn(
+            "Selected period coverage is incomplete",
+            self.page(end, now=later, rebuild=False),
+        )
+        after = later + timedelta(seconds=1)
+        self.poll(after, [wire("capture.voice_lost", after)])
+        stale = self.page(end, now=after, rebuild=False)
+        self.assertIn("Selected period coverage is incomplete", stale)
+        with (
+            closing(readonly(self.raw, "local")) as raw,
+            closing(readonly(self.snap, "local")) as snap,
+        ):
+            self.assertEqual(
+                evaluate(raw, snap, "member", after, 60, 1, 2, 180)["recording"][0],
+                "unknown",
+            )
+        refreshed = self.page(end, now=after)
+        self.assertNotIn("Selected period coverage is incomplete", refreshed)
+        self.assertIn("<td>interrupted</td>", refreshed)
+
     def test_overlapping_rejection_blocks_recovery_before_rebuild(self):
         end = T0 + HOUR
         self.poll(end, [wire("capture.started", T0 + timedelta(minutes=5))])
