@@ -76,6 +76,25 @@ class CollectorTest(unittest.TestCase):
     def read(self, when=NOW):
         return collect.pull(self.db, self.args, when)
 
+    def test_file_replay_honours_the_exact_inclusive_receipt_cutoff(self):
+        end = NOW - timedelta(microseconds=600)
+        self.args.until = end.isoformat()
+        self.write(
+            *[
+                {
+                    "timestamp": (end + timedelta(microseconds=delta)).isoformat(),
+                    "message": json.dumps(event(event_id=mark * 32, span_id=mark * 16)),
+                }
+                for delta, mark in [(-1, "a"), (0, "b"), (1, "c")]
+            ]
+        )
+        self.assertEqual(self.read().get("added", 0), 2)
+        self.assertEqual(self.read().get("duplicate", 0), 2)
+        self.assertCountEqual(
+            [r[0] for r in self.db.execute("select event_id from events")],
+            ["a" * 32, "b" * 32],
+        )
+
     def test_replay_collision_privacy_and_bad_event(self):
         good = event()
         self.write(

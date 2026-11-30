@@ -60,7 +60,10 @@ def utc(value):
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     if parsed.tzinfo is None:
         raise ValueError("timestamp requires offset")
-    return parsed.astimezone(timezone.utc)
+    try:
+        return parsed.astimezone(timezone.utc)
+    except OverflowError as exc:
+        raise ValueError("timestamp outside UTC range") from exc
 
 
 def iso(dt):
@@ -264,7 +267,10 @@ def prune(db, now):
         if db.execute(
             "select 1 from sqlite_master where type='table' and name='railway_samples'"
         ).fetchone():
-            db.execute("delete from railway_samples where observed_at < ?", (cutoff,))
+            db.execute(
+                "delete from railway_samples where observed_at < ?",
+                (cutoff.removesuffix("Z"),),
+            )
         db.execute("delete from summaries where bucket < ?", (hour + ":00:00.000Z",))
         for key in groups:
             rebuild_summary_hour(db, *key)

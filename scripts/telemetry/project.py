@@ -117,7 +117,10 @@ def prune_snapshot(output, env, now=None):
             ("health_resources", "observed_at"),
         ):
             if table in tables:
-                db.execute(f"delete from {table} where {stamp} < ?", (cutoff,))
+                bound = (
+                    cutoff.removesuffix("Z") if table == "health_resources" else cutoff
+                )
+                db.execute(f"delete from {table} where {stamp} < ?", (bound,))
         if "recording_classes" in tables:
             db.execute(
                 "update recording_classes set first_seen=? where first_seen<?",
