@@ -98,7 +98,11 @@ def materialize(raw, snap, cutoff):
                     (traffic, ts, name),
                 )
         if job_measures is not None:
-            if op == "catalog.freshness" and start_owner and start_owner != first_owner:
+            if (
+                op == "catalog.freshness"
+                and start is not None
+                and start_owner != first_owner
+            ):
                 disagreement = max(start, ended)
                 lineage_conflict = min(lineage_conflict or disagreement, disagreement)
             snap.execute(

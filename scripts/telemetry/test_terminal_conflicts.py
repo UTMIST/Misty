@@ -378,7 +378,14 @@ class TerminalConflictsTest(unittest.TestCase):
                     db,
                     d,
                     event(run, "end", "drained", 1),
-                    event(sample, "start", "started", 2),
+                    event(
+                        sample,
+                        "start",
+                        "started",
+                        2,
+                        link_trace_id=run["trace_id"],
+                        link_span_id="1" * 16,
+                    ),
                     good,
                     other,
                     good,
@@ -411,9 +418,17 @@ class TerminalConflictsTest(unittest.TestCase):
                 "access_unknown",
             )
         }
-        for agrees in (True, False):
+        owner = {"link_trace_id": run["trace_id"], "link_span_id": "a" * 16}
+        other = {**owner, "link_trace_id": uuid4().hex}
+        for opening, closing_link in [
+            (owner, owner),
+            ({}, {}),
+            (other, owner),
+            ({}, owner),
+            (owner, {}),
+        ]:
             with (
-                self.subTest(agrees=agrees),
+                self.subTest(opening=opening, closing=closing_link),
                 TemporaryDirectory() as d,
                 closing(connect(Path(d) / "raw", "local")) as db,
                 closing(sqlite3.connect(":memory:")) as snap,
@@ -428,24 +443,18 @@ class TerminalConflictsTest(unittest.TestCase):
                         "end",
                         "success",
                         3,
-                        link_trace_id=run["trace_id"],
-                        link_span_id="a" * 16,
                         measures=counts,
+                        **closing_link,
                     ),
-                    event(
-                        sample,
-                        "start",
-                        "started",
-                        2,
-                        link_trace_id=run["trace_id"] if agrees else uuid4().hex,
-                        link_span_id="a" * 16,
-                    ),
+                    event(sample, "start", "started", 2, **opening),
                 )
                 self.assertEqual(stats["added"], 3)
                 materialize(db, snap, iso(START))
                 page = _catalog(snap, "synthetic", iso(NOW))
                 self.assertIn("<td>content</td><td>1</td><td>0</td>", page)
-                self.assertEqual("Current document state unknown" in page, not agrees)
+                self.assertEqual(
+                    "Current document state unknown" in page, opening != closing_link
+                )
 
     def test_catalog_does_not_publish_a_read_start_from_the_future(self):
         sample = span("catalog.freshness", "documentation-system")
