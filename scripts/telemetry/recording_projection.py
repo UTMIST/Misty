@@ -138,14 +138,20 @@ def project_recordings(raw, snap, traffic, cutoff, bot_boot):
             if not cohort:  # orphan recovery cannot create a second recording
                 continue
             latency = None
-            if r["outcome"] == "complete" and row["stopped"] and row["pdf"]:
-                ack = (
-                    max(row["pdf"], row["link"] or row["pdf"])
-                    if r["mode"] == "record.saved_requested"
-                    else row["pdf"]
+            receipts = [row["pdf"]]
+            if r["mode"] == "record.saved_requested":
+                receipts.append(row["link"])
+            if (
+                row["started"]
+                and r["mode"] != "unknown"
+                and r["stop"] in ("capture.stop_requested", "capture.empty_channel")
+                and r["pdf"] == "pdf.posted"
+                and all(ts and ts >= row["stopped"] for ts in receipts)
+            ):
+                # Delivery is measurable even when another stage, e.g. drain, failed.
+                latency = round(
+                    (utc(max(receipts)) - utc(row["stopped"])).total_seconds() * 1000
                 )
-                diff = round((utc(ack) - utc(row["stopped"])).total_seconds() * 1000)
-                latency = diff if diff >= 0 else None
             outcome = r["outcome"]
             if (
                 outcome == "unconfirmed"

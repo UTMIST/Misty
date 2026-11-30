@@ -130,7 +130,11 @@ The pilot emits all eligible observations. Required workflow marks and terminal
 component spans stay unsampled. Missing terminal evidence gives an unknown
 outcome. Partial trees remain visible. Process sequence gaps and reported drops
 are evidence of loss. A replay uses the immutable event ID (or an exact recording
-payload digest). The first shared event binds its span to one service,
+payload digest). If a classless recording mark replays under a different source
+traffic class, the collector keeps the first classification, rejects the replay,
+and marks the affected live read window partial. To correct a mistaken import,
+rebuild from retained receipts with the verified source class.
+The first shared event binds its span to one service,
 traffic class, and operation. Later receipts with a different value are
 rejected. To repair a store that already contains mixed spans from an older
 collector, reimport the original receipts into a new private database while

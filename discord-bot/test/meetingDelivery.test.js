@@ -76,9 +76,18 @@ test('successful send with failed PATCH preserves receipt for retry even during 
   const delivery = createMeetingDelivery(f);
   assert.equal((await delivery.deliver('meeting-1')).status, 'receipt_pending');
   assert.equal(f.record.discord_message_id, null);
+  const get = f.records.get;
+  f.records.get = async () => {
+    throw new Error('catalog still down');
+  };
+  assert.equal((await delivery.deliver('meeting-1')).status, 'receipt_pending');
+  f.records.get = async () => null;
+  assert.equal((await delivery.deliver('meeting-1')).status, 'receipt_pending');
+  f.records.get = get;
   f.records.update = update;
   await delivery.deliver('meeting-1');
-  assert.equal(f.posts[1].discord_message_id, 'message-1');
+  assert.equal(f.posts.length, 1);
+  assert.equal(f.record.discord_message_id, 'message-1');
   assert.equal(f.record.delivery_status, 'posted');
 });
 

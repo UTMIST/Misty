@@ -31,11 +31,16 @@ export function createMeetingDelivery({ records, post, beginTrace }) {
 
   async function attempt(meetingId, trace) {
     let record;
-    let messageId = unacknowledged.get(meetingId);
+    const sentMessageId = unacknowledged.get(meetingId);
+    let messageId = sentMessageId;
     try {
       // Always re-read: a queued list or /stop result may predate removal.
       record = await records.get(meetingId, trace);
-      if (!record) return { status: 'pending' };
+      if (!record) {
+        return sentMessageId
+          ? { status: 'receipt_pending', persistenceStatus: 'saved' }
+          : { status: 'pending' };
+      }
       if (record.meeting_id !== meetingId) throw new Error('meeting reference mismatch');
       if (record.removed_at || record.delivery_status === 'disabled') {
         unacknowledged.delete(meetingId);
@@ -48,11 +53,13 @@ export function createMeetingDelivery({ records, post, beginTrace }) {
         unacknowledged.delete(meetingId);
         return { status: 'posted' };
       }
-      messageId ??= record.discord_message_id;
-      messageId = await post({ ...record, discord_message_id: messageId });
-      if (!messageId) throw new Error('missing Discord receipt');
-      trace?.mark('link.acknowledged');
-      unacknowledged.set(meetingId, messageId);
+      if (!sentMessageId) {
+        messageId = record.discord_message_id;
+        messageId = await post({ ...record, discord_message_id: messageId });
+        if (!messageId) throw new Error('missing Discord receipt');
+        trace?.mark('link.acknowledged');
+        unacknowledged.set(meetingId, messageId);
+      }
       try {
         const updated = await records.update(meetingId, 'posted', messageId, trace);
         if (!updated) throw new Error('missing delivery acknowledgement');
@@ -65,6 +72,7 @@ export function createMeetingDelivery({ records, post, beginTrace }) {
       unacknowledged.delete(meetingId);
       return { status: 'posted' };
     } catch {
+      if (sentMessageId) return { status: 'receipt_pending', persistenceStatus: 'saved' };
       console.warn(`meeting delivery failed: meeting_id=${meetingId}`);
       // A delivery failure never changes persistence state. Preserve any
       // message receipt so retry edits it rather than sending another copy.

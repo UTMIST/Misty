@@ -52,8 +52,10 @@ the JSON body. A stalled response times out so delivery recovery can continue.
 Successful Discord delivery PATCHes `posted` and `discord_message_id`. If the
 reply to that update is lost, recovery reads the current state before another
 write. Discord has already acknowledged the link, so the bot skips the
-member-facing delivery failure notice. A retry with a
-receipt edits that message without pinging the requester again. Only a confirmed
+member-facing delivery failure notice. While the process still has Discord's
+receipt, recovery retries only the catalog update for a saved, enabled record.
+After a restart, an existing receipt from the catalog lets the bot edit that
+message without pinging the requester again. Only a confirmed
 Discord message deletion allows replacing a known receipt. If send succeeded
 but its acknowledgement was lost, the process remembers the receipt; after a
 restart it searches the latest 100 channel messages for the bot's meeting ID

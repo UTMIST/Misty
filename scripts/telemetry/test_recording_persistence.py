@@ -125,6 +125,51 @@ class RecordingPersistenceTest(unittest.TestCase):
             self.assertIn("capture.started", detail)
             return tuple(row), signal
 
+    def test_delivery_timing_survives_drain_timeout_only_when_receipts_exist(self):
+        # The real stop path returns minutes after a drain timeout and can post the PDF.
+        rows = []
+        for service, envelope in fixture(self.now):
+            if service != "discord-bot":
+                continue
+            item = json.loads(envelope["message"])
+            if item["trace_id"] not in {f"{1:032x}", f"{2:032x}"}:
+                continue
+            if item["event_name"] == "stop.drain_confirmed":
+                item["event_name"] = "stop.drain_timed_out"
+            rows.append(item)
+        self.write("discord-bot", rows)
+        build(self.raw, self.snapshot, "local", self.now)
+        with (
+            closing(readonly(self.raw, "local")) as raw,
+            closing(readonly(self.snapshot, "local")) as snap,
+        ):
+            results = [
+                tuple(row)
+                for row in snap.execute(
+                    "select outcome,latency_ms from attempts order by trace_id"
+                )
+            ]
+            overview = report_page(
+                snap,
+                raw,
+                "local",
+                "overview",
+                {"traffic": "synthetic"},
+                "lead",
+                self.now,
+                300,
+            )
+        self.assertIn(
+            "<td>PDF only</td><td>0</td><td>1</td><td>1</td><td>0</td>"
+            "<td>0.0%</td><td>1200 ms</td><td>—</td><td>1</td>",
+            overview,
+        )
+        # Normal PDF delivery, voice loss, and saved output still missing its link.
+        self.assertEqual(
+            results,
+            [("observed_error", 1200), ("interrupted", None), ("unconfirmed", None)],
+        )
+
     def test_exhausted_handoff_alerts_until_durability_is_observed(self):
         meeting, catalog = "meeting", "documentation-system"
         initial, signal = self.state()

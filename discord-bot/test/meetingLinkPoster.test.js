@@ -149,6 +149,45 @@ test('lost receipt plus restart with denied history fails delivery, then recover
   assert.deepEqual(f.edits[0].allowedMentions, { parse: [], users: [] });
 });
 
+test('receipt recovery rechecks the catalog after the bot loses channel access', async () => {
+  for (const removed of [false, true]) {
+    const f = setup();
+    const writes = [];
+    const marks = [];
+    const records = {
+      get: async () => ({ ...f.record }),
+      list: async () => [],
+      update: async (_id, status, messageId) => {
+        writes.push([status, messageId]);
+        if (writes.length === 1) throw new Error('catalog unavailable before commit');
+        Object.assign(f.record, { delivery_status: status, discord_message_id: messageId });
+        return { ...f.record };
+      },
+    };
+    const trace = { mark: (event) => marks.push(event) };
+    const delivery = createMeetingDelivery({
+      records,
+      post: makeMeetingLinkPoster(f.client),
+      beginTrace: () => trace,
+    });
+    assert.equal((await delivery.deliver(f.record.meeting_id, trace)).status, 'receipt_pending');
+    f.permissions.remove(PermissionFlagsBits.ViewChannel);
+    if (removed) {
+      Object.assign(f.record, { persistence_status: 'removed', delivery_status: 'disabled' });
+    }
+    await delivery.poll();
+    assert.deepEqual(writes, Array(removed ? 1 : 2).fill(['posted', '101']));
+    assert.deepEqual(marks, [
+      'link.acknowledged',
+      ...(removed ? ['save.unavailable', 'link.disabled'] : ['save.confirmed', 'link.posted']),
+    ]);
+    assert.equal(f.sends.length, 1);
+    assert.equal(f.edits.length, 0);
+    assert.equal(f.destinations.length, 1);
+    assert.equal(delivery.hasPendingWork(), false);
+  }
+});
+
 test('losing the response to a committed receipt keeps the Discord post across a restart', async () => {
   const f = setup();
   const updates = [];

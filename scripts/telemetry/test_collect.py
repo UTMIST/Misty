@@ -421,6 +421,38 @@ class CollectorTest(unittest.TestCase):
             ("synthetic",),
         )
 
+    def test_live_replay_checks_the_effective_class_of_imported_recordings(self):
+        self.args.service = "discord-bot"
+        sample = dict(
+            schema="misty.recording.v1",
+            trace_id="a" * 32,
+            span_id="b" * 16,
+            ts=TS,
+            event_name="capture.started",
+            elapsed_ms=0,
+            dropped_before=0,
+        )
+        rows = [outer(sample), outer(dict(sample, trace_id="c" * 32, traffic="member"))]
+        self.write(*rows)
+        self.assertEqual(self.read()["added"], 2)
+
+        self.args.command = "railway"
+        self.args.traffic = "member"
+        with patch.object(collect, "railway_rows", return_value=rows):
+            counts = self.read()
+        self.assertEqual(
+            (counts.get("duplicate", 0), counts.get("rejected", 0)), (1, 1)
+        )
+        self.assertEqual(
+            self.db.execute("select partial from source_windows").fetchall(), [(1,)]
+        )
+        self.assertEqual(
+            self.db.execute(
+                "select traffic,count(*) from events group by traffic order by traffic"
+            ).fetchall(),
+            [("member", 1), ("synthetic", 1)],
+        )
+
     def test_only_valid_live_explicit_classes_qualify_their_physical_source(self):
         self.args.command = "railway"
         self.args.service = "discord-bot"
