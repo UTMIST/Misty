@@ -406,8 +406,17 @@ class _StreamingTranscription:
                 with contextlib.suppress(asyncio.CancelledError):
                     await consume_task
             if not ended:
-                with contextlib.suppress(Exception):
-                    await stream.input_stream.end_stream()
+                # An idle provider can finish its output before /stop. While
+                # this input close is pending, the pump cannot read its sentinel.
+                try:
+                    async with asyncio.timeout(FINAL_FLUSH_TIMEOUT_S):
+                        await stream.input_stream.end_stream()
+                except TimeoutError:
+                    if self._closing:
+                        self.flush_outcome = "timed_out"
+                except Exception:
+                    if self._closing:
+                        self.flush_outcome = "failed"
 
 
 def create_transcription_stream(region: str, client=None, sample_rate: int = 16000):

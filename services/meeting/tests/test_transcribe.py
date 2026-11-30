@@ -542,6 +542,7 @@ def test_aclose_gives_up_on_a_stream_that_never_closes():
         ("silent_output", "timed_out"),
         ("stalled_input", "timed_out"),
         ("failure", "failed"),
+        ("idle_close", "timed_out"),
     ],
 )
 def test_session_reports_final_flush_and_preserves_the_transcript(
@@ -566,7 +567,13 @@ def test_session_reports_final_flush_and_preserves_the_transcript(
         client.streams[0].output_stream.push(_final_event())
         await drain(stream)
 
+        idle_cleanup = asyncio.Event()
+        release_cleanup = asyncio.Event()
+
         async def interrupted_close():
+            if close_behavior == "idle_close":
+                idle_cleanup.set()
+                await release_cleanup.wait()
             if close_behavior == "stalled_input":
                 await asyncio.Future()
             if close_behavior == "failure":
@@ -575,8 +582,16 @@ def test_session_reports_final_flush_and_preserves_the_transcript(
 
         if close_behavior != "normal":
             client.streams[0].input_stream.end_stream = interrupted_close
+        if close_behavior == "idle_close":
+            # The provider finished its output before /stop, and the pump is
+            # already blocked closing this idle input when the sentinel arrives.
+            client.streams[0].output_stream.finish()
+            await asyncio.wait_for(idle_cleanup.wait(), 1)
         session.mark_audio_complete()
-        result = await asyncio.wait_for(session.stop(), timeout=2)
+        try:
+            result = await asyncio.wait_for(session.stop(), timeout=1)
+        finally:
+            release_cleanup.set()
         assert "hello world" in result.transcript
         assert result.audio_drain == "confirmed"
         ends = {e["operation"]: e["result"] for e in events if e["event_name"] == "end"}
