@@ -927,3 +927,53 @@ def test_stalled_input_cleanup_allows_speech_to_reopen(monkeypatch):
 
     monkeypatch.setattr("src.stt.transcribe.FINAL_FLUSH_TIMEOUT_S", 0.05)
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("stall_first", [False, True])
+def test_stalled_audio_submission_allows_close_and_preserves_remaining_audio(
+    monkeypatch, speech_events, stall_first
+):
+    from src.stt import transcribe
+
+    monkeypatch.setattr(transcribe, "AUDIO_SEND_TIMEOUT_S", 0.05)
+    blocked = b"b" * 640
+    tail = b"c" * 640
+
+    class StallOnce(_LiveClient):
+        async def start_stream_transcription(self, **kwargs):
+            stream = await super().start_stream_transcription(**kwargs)
+            if len(self.streams) == 1:
+                send = stream.input_stream.send_audio_event
+
+                async def submit(audio_chunk):
+                    if audio_chunk == blocked:
+                        await asyncio.Event().wait()
+                    await send(audio_chunk)
+
+                stream.input_stream.send_audio_event = submit
+            return stream
+
+    async def scenario():
+        client = StallOnce()
+        stream = create_transcription_stream(region="us-east-1", client=client)
+        stream.start()
+        if not stall_first:
+            stream.send(bytes(640))
+            await drain(stream)
+            client.streams[0].output_stream.push(_final_event())
+            await drain(stream)
+        stream.send(blocked)
+        stream.send(tail)
+        words = await asyncio.wait_for(stream.aclose(), timeout=1)
+        assert [s.input_stream.sent_chunks for s in client.streams] == [
+            [] if stall_first else [bytes(640)],
+            [tail],
+        ]
+        assert [w["text"] for w in words] == ([] if stall_first else ["hello", "world"])
+
+    asyncio.run(scenario())
+    ends = [r for r in speech_events if r["event_name"] == "end"]
+    assert [(r["result"], r["measures"]["submitted_audio_ms"]) for r in ends] == [
+        ("timed_out", 0 if stall_first else 20),
+        ("success", 20),
+    ]

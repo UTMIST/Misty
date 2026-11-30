@@ -164,6 +164,11 @@ CREATE INDEX IF NOT EXISTS event_time ON events(ts);
 CREATE INDEX IF NOT EXISTS trace ON events(trace_id,span_id);
 CREATE UNIQUE INDEX IF NOT EXISTS terminal ON events(trace_id,span_id,event_name)
  WHERE event_name IN ('start','end');
+CREATE TABLE IF NOT EXISTS rejected_receipts(
+ event_id TEXT NOT NULL, trace_id TEXT NOT NULL, span_id TEXT NOT NULL, event_name TEXT NOT NULL,
+ ts TEXT NOT NULL, PRIMARY KEY(event_id,trace_id,span_id,event_name)
+);
+CREATE INDEX IF NOT EXISTS rejected_span ON rejected_receipts(trace_id,span_id,event_name);
 CREATE TABLE IF NOT EXISTS disputed_provider_starts(event_id TEXT PRIMARY KEY);
 CREATE TRIGGER IF NOT EXISTS forget_disputed_start AFTER DELETE ON events
 WHEN OLD.event_name = 'start'
@@ -263,6 +268,7 @@ def prune(db, now):
     # Drop the partially expired summary hour as its contributing spans age out.
     with db:
         db.execute("delete from events where ts < ?", (cutoff,))
+        db.execute("delete from rejected_receipts where ts < ?", (cutoff,))
         if db.execute(
             "select 1 from sqlite_master where type='table' and name='railway_samples'"
         ).fetchone():
@@ -304,22 +310,42 @@ def insert(db, p, service, traffic, received):
         ).fetchone()
         if existing and existing[0] == payload:
             return "duplicate", 0
-        terminal = p["event_name"]
-        if terminal in ("start", "end"):
-            # Only the retained receipt has a row in events. Flag it regardless
-            # of which conflicting receipt arrived first.
-            table = (
-                "disputed_provider_starts"
-                if terminal == "start"
-                else "disputed_provider_ends"
-            )
+        # Keep only the rejected identity and its retention timestamp. A later
+        # receipt may reuse its ID even though no event row was created for it.
+        db.execute(
+            """insert into rejected_receipts values(?,?,?,?,?)
+               on conflict(event_id,trace_id,span_id,event_name) do update set ts=max(ts,excluded.ts)""",
+            (event_id, p["trace_id"], p["span_id"], p["event_name"], ts),
+        )
+        # A receipt can collide on its global ID, its span terminal, or both.
+        # Mark every retained provider receipt identified by either constraint.
+        for kind, table in (
+            ("start", "disputed_provider_starts"),
+            ("end", "disputed_provider_ends"),
+        ):
             db.execute(
                 f"""insert or ignore into {table}
-                    select event_id from events where trace_id=? and span_id=? and event_name=?
-                    and operation in ('provider.chat','provider.embed','provider.speech')""",
-                (p["trace_id"], p["span_id"], terminal),
+                    select event_id from events where event_name=?
+                    and operation in ('provider.chat','provider.embed','provider.speech')
+                    and (event_id=? or (trace_id=? and span_id=? and event_name=?))""",
+                (kind, event_id, p["trace_id"], p["span_id"], p["event_name"]),
             )
         return "rejected", 0
+    if p.get("operation") in CONTRACT["provider_models"] and p["event_name"] in (
+        "start",
+        "end",
+    ):
+        table = (
+            "disputed_provider_starts"
+            if p["event_name"] == "start"
+            else "disputed_provider_ends"
+        )
+        db.execute(
+            f"""insert or ignore into {table}
+                select ? where exists (select 1 from rejected_receipts
+                where event_id=? or (trace_id=? and span_id=? and event_name=?))""",
+            (event_id, event_id, p["trace_id"], p["span_id"], p["event_name"]),
+        )
     if p["schema"] == SHARED and p["event_name"] == "end":
         db.execute(
             """insert into summaries values(?,?,?,?,?,1,?,?)

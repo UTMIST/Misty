@@ -28,6 +28,9 @@ FINAL_FLUSH_TIMEOUT_S = 15
 # the session registered and the meeting unfinalized.
 SESSION_CONNECT_TIMEOUT_S = 20
 
+# The SDK awaits signing credentials on every submission, including mid-stream.
+AUDIO_SEND_TIMEOUT_S = 20
+
 # Consecutive AWS sessions that may end without accepting any audio before we
 # stop reopening for this speaker (prevents a hot reopen loop).
 _MAX_BARREN_SESSIONS = 3
@@ -356,6 +359,11 @@ class _StreamingTranscription:
                         submitted * 1000 // (2 * self._sample_rate),
                     )
 
+    async def _submit_audio(self, input_stream, chunk):
+        async with asyncio.timeout(AUDIO_SEND_TIMEOUT_S):
+            await input_stream.send_audio_event(audio_chunk=chunk)
+        self._delivered_bytes += len(chunk)
+
     async def _stream_audio(self, client, pending, sent_bytes_at_stream_start, attempt):
         stream = await asyncio.wait_for(
             client.start_stream_transcription(
@@ -383,8 +391,7 @@ class _StreamingTranscription:
         get_next = None
         try:
             for chunk in pending:
-                await stream.input_stream.send_audio_event(audio_chunk=chunk)
-                self._delivered_bytes += len(chunk)
+                await self._submit_audio(stream.input_stream, chunk)
             pending.clear()
 
             while True:
@@ -427,8 +434,7 @@ class _StreamingTranscription:
                             FINAL_FLUSH_TIMEOUT_S,
                         )
                     return True
-                await stream.input_stream.send_audio_event(audio_chunk=chunk)
-                self._delivered_bytes += len(chunk)
+                await self._submit_audio(stream.input_stream, chunk)
                 continue
         finally:
             # asyncio.wait leaves its children running if the pump is aborted.

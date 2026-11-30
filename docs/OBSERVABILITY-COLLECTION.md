@@ -144,7 +144,11 @@ event for diagnostics and withholds the result and units from the usage view.
 If distinct starts compete, the collector excludes the span from the usage view
 because its model, caller and reporting period may all be ambiguous. The private
 `disputed_provider_starts` table counts these excluded starts. Both kinds of
-dispute persist across replays until retention removes the event.
+dispute persist across replays until retention removes the event. Reusing an
+event ID with a different payload also disputes its retained provider receipt,
+even when the second payload names a different attempt. Rejected receipt identities
+are retained under the same event-time cutoff to detect overlapping conflicts across
+polls and restarts.
 Missing units are SQL NULL. An end without a retained start is outside this cohort.
 Each `provider.chat` end can report `input_tokens` and `output_tokens`; each
 `provider.embed` end can report `input_tokens`. Sum each known unit once per

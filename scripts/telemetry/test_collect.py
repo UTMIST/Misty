@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 import io
+from itertools import permutations, product
 import json
 from pathlib import Path
 import sqlite3
@@ -320,6 +321,103 @@ class CollectorTest(unittest.TestCase):
         collect.prune(self.db, NOW + timedelta(days=30))
         self.assertEqual(
             self.db.execute("select * from disputed_provider_starts").fetchall(), []
+        )
+
+    def test_reused_event_id_across_attempts_never_prices_an_arbitrary_winner(self):
+        self.args.service = "llm"
+        cases = product(("start", "end", "mixed"), permutations(range(4)))
+        for case, (collision, order) in enumerate(cases, 1):
+            with self.subTest(collision=collision, order=order):
+                records = []
+                for n in (0, 1):
+                    start = event(
+                        service="llm",
+                        operation="provider.chat",
+                        provider="openai",
+                        model="gpt-6.1-sol",
+                        trace_id=f"{case * 10 + n:032x}",
+                        event_id=f"{case * 10 + n * 2:032x}",
+                        event_name="start",
+                        result="started",
+                    )
+                    records.extend(
+                        (
+                            start,
+                            dict(
+                                start,
+                                event_id=f"{case * 10 + n * 2 + 1:032x}",
+                                event_name="end",
+                                result="success",
+                                measures={"input_tokens": 7 + n},
+                            ),
+                        )
+                    )
+                first, second = {"start": (0, 2), "end": (1, 3), "mixed": (0, 3)}[
+                    collision
+                ]
+                records[second]["event_id"] = records[first]["event_id"]
+                self.write(*(outer(records[i]) for i in order))
+                self.assertEqual(self.read()["rejected"], 1)
+                result = self.db.execute(
+                    "select count(*), count(input_tokens) from provider_attempt_usage "
+                    "where trace_id in (?,?)",
+                    (records[0]["trace_id"], records[2]["trace_id"]),
+                ).fetchone()
+                self.assertEqual(
+                    result, ({"start": 0, "end": 2, "mixed": 1}[collision], 0)
+                )
+
+    def test_overlapping_id_and_span_disputes_survive_reopen(self):
+        self.args.service = "llm"
+        for case, order in enumerate(permutations(range(3)), 1):
+            first = event(
+                service="llm",
+                operation="provider.embed",
+                provider="openai",
+                model="openai-embed-3-small",
+                trace_id=f"{case:032x}",
+                span_id="1" * 16,
+                event_name="start",
+                result="started",
+                event_id=f"{case * 10:032x}",
+            )
+            second = dict(first, span_id="2" * 16, event_id=f"{case * 10 + 1:032x}")
+            ends = [
+                dict(
+                    r,
+                    event_name="end",
+                    result="success",
+                    measures={"input_tokens": 2},
+                    event_id=f"{case * 10 + 2 + i:032x}",
+                )
+                for i, r in enumerate((first, second))
+            ]
+            ends.append(
+                dict(
+                    ends[0], event_id=ends[1]["event_id"], measures={"input_tokens": 9}
+                )
+            )
+            self.write(
+                outer(first), outer(second), *(outer(ends[i]) for i in order[:2])
+            )
+            self.read()
+            self.db.close()
+            self.db = connect(self.path / "data.sqlite", "local")
+            self.addCleanup(self.db.close)
+            self.write(outer(ends[order[2]]))
+            self.read()
+            with self.subTest(order=order):
+                self.assertEqual(
+                    self.db.execute(
+                        "select count(*),count(input_tokens) from provider_attempt_usage where trace_id=?",
+                        (first["trace_id"],),
+                    ).fetchone(),
+                    (2, 0),
+                )
+
+        collect.prune(self.db, NOW + timedelta(days=30))
+        self.assertEqual(
+            self.db.execute("select count(*) from rejected_receipts").fetchone(), (0,)
         )
 
     def test_replay_collision_privacy_and_bad_event(self):
