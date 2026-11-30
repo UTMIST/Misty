@@ -122,10 +122,14 @@ rates as unknown. A missing or conflicting output request appears under **Unknow
 enter the started or completion denominator. File replays supply individual
 observations but cannot establish that an interval was empty. Older databases
 and snapshots have no historical coverage evidence until new polls are recorded.
+An overlapping poll can uncover a late receipt or a lossy interval after projection.
+The dashboard and recovery alert withdraw coverage for the affected period until the
+snapshot reflects the new evidence. Lossy intervals remain visible after rebuilding.
 
 
 A fresh snapshot can still prove a recording failure while one source is down.
 Recovery requires a full recent window of verified bot coverage through the
 oldest participating feed’s checkpoint in the snapshot. An unresolved window
-keeps the existing incident open. The collection alert checks all participating
-feeds for each required service.
+keeps the existing incident open. The collection alert recovers once every required service has a live feed and every
+participating feed has a recent checkpoint from a poll with zero rejected rows or
+reported drops. File imports cannot clear the alert.

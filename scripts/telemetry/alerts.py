@@ -24,7 +24,22 @@ def evaluate(raw, snap, traffic, now, window, minimum, failures, max_age):
         0
     ]
     required = {"discord-bot", "meeting", "documentation-system", "connectors"}
-    healthy = required.issubset({r["service"] for r, s in health if s == "Current"})
+    feeds = [
+        (row, status)
+        for row, status in sources(raw, now, max_age, per_feed=True)
+        if row["service"] in required and row.get("source_id")
+    ]
+    healthy = required == {row["service"] for row, _ in feeds} and all(
+        status == "Current"
+        and raw.execute(
+            """select max(partial) from source_windows
+               where service=:service and source_id=:source_id
+                 and start<=:last_success and end>=:last_success""",
+            row,
+        ).fetchone()[0]
+        == 0
+        for row, status in feeds
+    )
     recording_source = any(
         r["service"] == "discord-bot" and s == "Current" for r, s in health
     )

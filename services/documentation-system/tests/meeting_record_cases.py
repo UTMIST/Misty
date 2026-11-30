@@ -151,6 +151,37 @@ class MeetingRecordCases:
         assert created
         return records, writer, clock, r
 
+    def test_trace_expiry_shares_the_retry_batch_limit(self, flow):
+        records, _, clock, first = flow
+        ids = [first.meeting_id, uuid4(), uuid4()]
+        for meeting_id in ids:
+            records.writer = Writer(prefix=meeting_id.hex)
+            records.accept(meeting_id, payload(), actor="meeting-key")
+            records.advance(meeting_id)
+            saved = records.storage.get_meeting(meeting_id)
+            assert saved.persistence_status == "saved"
+            records.storage.change_meeting(
+                saved,
+                {
+                    "accept_traceparent": f"00-{meeting_id.hex}-{'a' * 16}-01",
+                    "accept_traffic": "synthetic",
+                    "next_reconcile_at": clock[0] + timedelta(days=60),
+                },
+                actor="fixture",
+            )
+        clock[0] += timedelta(days=31)
+        prior = len(ids)
+        for _ in ids:
+            result = records.retry_due(1)
+            remaining = [records.storage.get_meeting(mid) for mid in ids]
+            count = sum(r.accept_traceparent is not None for r in remaining)
+            assert 0 <= prior - count <= result.attempted <= 1
+            assert all(
+                (r.accept_traceparent is None) == (r.accept_traffic is None) for r in remaining
+            )
+            prior = count
+        assert prior == 0
+
     def test_recovery_links_only_to_observed_acceptance(self, flow, monkeypatch):
         from platform_auth import telemetry
 
@@ -652,6 +683,24 @@ class MeetingRecordCases:
             k=10,
             min_cosine=0.1,
         )
+
+    def test_retry_scan_skips_work_already_completed_by_a_peer(
+        self, flow, meeting_api, monkeypatch
+    ):
+        client, headers = meeting_api
+        records, writer, _, first = flow
+        list_rows = records.storage.list_meetings
+
+        def stale_scan():
+            rows = list_rows()
+            records.advance(first.meeting_id)
+            return rows
+
+        monkeypatch.setattr(records.storage, "list_meetings", stale_scan)
+        response = client.post("/meeting-records/retry-due", headers=headers)
+        assert response.status_code == 200
+        assert response.json()["attempted"] == 0
+        assert len(writer.created) == 1
 
     def test_retry_outcomes_report_saved_and_empty_queues(self, flow, meeting_api):
         client, headers = meeting_api

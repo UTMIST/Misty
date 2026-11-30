@@ -489,6 +489,18 @@ class DashboardTests(unittest.TestCase):
             "link.acknowledged", self.request("/local/attempt/" + trace, "dev")[1]
         )
 
+    def test_call_tree_withholds_a_relationship_when_receipts_disagree(self):
+        with closing(sqlite3.connect(self.raw)) as db:
+            db.execute(
+                """update events set parent_span_id=? where trace_id=? and service='connectors'
+                   and event_name='end'""",
+                ("f" * 16, self.trace),
+            )
+            db.commit()
+        status, detail = self.request("/local/attempt/" + self.trace, "dev")
+        self.assertEqual(status, 200)
+        self.assertIn("Disputed parent or linked span", detail)
+
     def test_linked_recovery_and_parent_gap(self):
         with closing(sqlite3.connect(self.raw)) as db:
             db.execute(
@@ -610,6 +622,32 @@ class DashboardTests(unittest.TestCase):
         )
 
     def test_alert_retry_silence_and_recovery(self):
+        with (
+            closing(connect(self.raw, "local")) as raw,
+            closing(readonly(self.snapshot, "local")) as snap,
+            patch("collect.railway_rows", return_value=[]),
+        ):
+            raw.row_factory = sqlite3.Row
+            replay = evaluate(raw, snap, "synthetic", self.now, 60, 3, 1, 300)
+            self.assertEqual(replay["collection"][0], "breach")
+            services = ("discord-bot", "meeting", "documentation-system", "connectors")
+            for i, service in enumerate(services, 1):
+                pull(
+                    raw,
+                    Namespace(
+                        command="railway",
+                        service=service,
+                        environment="local",
+                        environment_id="12345678-abcd-abcd-abcd-000000000000",
+                        service_id=f"12345678-abcd-abcd-abcd-{i:012}",
+                        traffic="synthetic",
+                        until=iso(self.now),
+                        available_since=None,
+                        window_seconds=60,
+                        overlap_seconds=0,
+                    ),
+                    self.now,
+                )
         with (
             closing(readonly(self.raw, "local")) as raw,
             closing(readonly(self.snapshot, "local")) as snap,

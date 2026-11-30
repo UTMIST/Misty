@@ -161,6 +161,23 @@ def test_salvage_is_bounded_on_a_large_unparseable_response():
     assert elapsed < 0.5, f"salvage took {elapsed:.2f}s on a {len(payload)}-char response"
 
 
+def test_minutes_span_distinguishes_salvaged_and_complete_output(monkeypatch):
+    from platform_auth import telemetry
+
+    events = []
+    monkeypatch.setenv("TELEMETRY_ENV", "local")
+    monkeypatch.setenv("TELEMETRY_ENABLED", "true")
+    monkeypatch.setattr(telemetry._emitter, "offer", events.append)
+    for tail, items in [("bb", ["a"]), ('bb"]}', ["a", "bb"])]:
+        output = summarize_minutes("x", FakeLlm('{"summary":"S","action_items":["a","' + tail))
+        assert output.summary == "S"
+        assert output.action_items == items
+    assert [event["result"] for event in events if event["event_name"] == "end"] == [
+        "partial",
+        "success",
+    ]
+
+
 def test_lossy_salvage_is_logged(caplog):
     """A salvaged response silently drops whatever came after the truncation.
     The PDF then looks authoritative while a decision the model actually made is

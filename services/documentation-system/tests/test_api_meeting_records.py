@@ -178,3 +178,5 @@ def test_delivery_listing_only_exposes_bounded_attested_origin(
     assert delivery == {**plain, "delivery_traffic": expected}
     assert "accept_traceparent" not in delivery and "accept_traffic" not in delivery
     assert headers["traceparent"] not in str(delivery)
+    records.now = lambda: records.storage.get_meeting(meeting_id).created_at + timedelta(days=30)
+    assert client.get(query, headers=AUTH).json() == [plain]

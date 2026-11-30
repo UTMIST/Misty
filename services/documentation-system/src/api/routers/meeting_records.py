@@ -18,7 +18,7 @@ from src.api.deps import (
     get_target_embedder,
 )
 from src.config import get_settings
-from src.meeting_records import MeetingRecords
+from src.meeting_records import MeetingRecords, TRACE_RETENTION
 
 router = APIRouter(prefix="/meeting-records", tags=["meeting records"])
 logger = logging.getLogger("documentation_system.audit")
@@ -66,7 +66,9 @@ def list_records(
         r.public()
         | (
             {"delivery_traffic": r.accept_traffic}
-            if include_delivery_traffic and r.accept_traffic
+            if include_delivery_traffic
+            and r.accept_traffic
+            and records.now() < r.created_at + TRACE_RETENTION
             else {}
         )
         for r in records.storage.list_meetings()

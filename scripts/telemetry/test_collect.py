@@ -115,6 +115,65 @@ class CollectorTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             connect(self.path / "data.sqlite", "production")
 
+    def test_damaged_or_ambiguous_json_never_certifies_a_clean_poll(self):
+        self.args.command = "railway"
+        clean = json.dumps(event(dropped_before=0))
+        messages = [
+            clean[:-1],
+            clean.replace('"traffic":', '"traffic":"member","traffic":'),
+            "{ordinary non-telemetry log",
+        ]
+        with patch.object(
+            collect,
+            "railway_rows",
+            return_value=[{"timestamp": TS, "message": m} for m in messages],
+        ):
+            counts = self.read()
+        self.assertEqual(
+            [counts.get(k, 0) for k in ("added", "rejected", "ignored")], [0, 2, 1]
+        )
+        self.assertEqual(
+            self.db.execute("select max(partial) from source_windows").fetchone()[0], 1
+        )
+
+    def test_replay_is_idempotent_with_named_sqlite_rows(self):
+        self.db.row_factory = sqlite3.Row
+        self.write(outer(event()))
+        self.assertEqual(self.read()["added"], 1)
+        counts = self.read()
+        self.assertEqual(
+            [counts.get(k, 0) for k in ("duplicate", "rejected", "drops")], [1, 0, 0]
+        )
+
+    def test_ambiguous_transport_window_keeps_last_checkpoint(self):
+        good = json.dumps(outer(event()))
+        repeated = good.replace('"timestamp":', '"timestamp":"unknown","timestamp":')
+        self.file.write_text(good + "\n" + repeated + "\n")
+        with self.assertRaisesRegex(collect.ReadFailure, "read_failed"):
+            self.read()
+        self.assertIsNone(
+            self.db.execute("select checkpoint from sources").fetchone()[0]
+        )
+        self.assertEqual(
+            self.db.execute("select count(*) from summaries").fetchone()[0], 0
+        )
+
+        self.args.command = "railway"
+        with (
+            patch.dict("os.environ", RAILWAY_VIEWER_TOKEN="test"),
+            patch.object(collect, "build_opener") as opener,
+        ):
+            opener.return_value.open.return_value = io.BytesIO(
+                b'{"data":{"environmentLogs":[null],"environmentLogs":[]}}'
+            )
+            with self.assertRaisesRegex(collect.ReadFailure, "read_failed"):
+                self.read()
+        self.assertIsNone(
+            self.db.execute(
+                "select checkpoint from sources where source_id=?", (SOURCE,)
+            ).fetchone()[0]
+        )
+
     def test_failed_window_rolls_back_receipts_and_last_good_summary(self):
         self.write(outer(event()))
         self.read()

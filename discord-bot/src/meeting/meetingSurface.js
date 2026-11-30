@@ -21,10 +21,10 @@ export function createMeetingSurface({
 }) {
   const sessions = new Map();
 
-  function noteStartDenied(save = true) {
+  function noteStartRejected(save = true, outcome = 'capture.start_denied') {
     const trace = beginTrace?.();
     trace?.mark(save ? 'record.saved_requested' : 'record.pdf_requested');
-    trace?.mark('capture.start_denied');
+    trace?.mark(outcome);
   }
 
   // `requesterId` is the Discord user id of whoever started the recording. It's
@@ -33,7 +33,7 @@ export function createMeetingSurface({
   // the recording ends via auto-stop, where there's no interaction at all.
   async function start(request) {
     if (sessions.has(request.guildId)) {
-      noteStartDenied(request.save);
+      noteStartRejected(request.save);
       return { status: 'already-recording' };
     }
 
@@ -399,5 +399,5 @@ export function createMeetingSurface({
     return { status: 'answered', response, meetingName };
   }
 
-  return { start, noteStartDenied, status, stop, activeSession, updateVoiceChannel, qna };
+  return { start, noteStartRejected, status, stop, activeSession, updateVoiceChannel, qna };
 }

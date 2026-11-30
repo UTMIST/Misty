@@ -82,12 +82,15 @@ the reader can only detect expiration at its own retention floor.
 
 On saturation, reduce `--window-seconds` and then `--overlap-seconds` until the
 reader can certify a full page. A window with 200 or more source lines, a response
-over 8 MiB, a timed-out request, invalid provider tags or a damaged transport file
+over 8 MiB, a timed-out request, invalid provider tags, repeated transport field names or a damaged transport file
 preserves the last committed checkpoint, observations and summary. Errors update
 the source health independently. Overlapping live polls commit their receipts in short
 SQLite transactions after Railway responds. A late read can add evidence while
 preserving a newer checkpoint and health result. A row with a telemetry schema
 and malformed attributes counts as rejected and makes its read window partial.
+Duplicate JSON fields in a telemetry message also make the window partial. A
+truncated message with a recognizable Misty schema can be recovered from valid
+structured attributes on the same row.
 Extremely dense windows require a provider-side
 export with an independently verified bounded window or a reader upgrade. A hard
 process crash can lose the undelivered emitter tail. A successful empty poll

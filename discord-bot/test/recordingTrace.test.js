@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { DirectoryUnavailable } from '../src/clients/directoryClient.js';
 import { runRecordAction } from '../src/adapters/discord/recording.js';
 import { createMeetingSurface } from '../src/meeting/meetingSurface.js';
 import { createMeetingClient } from '../src/meeting/meetingClient.js';
@@ -295,6 +296,22 @@ test('denied recording start never enters capture and a failed transport start h
   assert.ok(!JSON.stringify(deniedRecords).includes('fixture'));
   await runRecordAction({ ...request, subcommand: 'status' }, appContext, command);
   assert.deepEqual(lines, []);
+  const outage = {
+    ...appContext,
+    directory: {
+      getPersonByDiscordId: async () => {
+        throw new DirectoryUnavailable('fixture');
+      },
+    },
+  };
+  const unavailable = await runRecordAction({ ...request, save: false }, outage, command);
+  assert.match(unavailable.content, /directory is unavailable/i);
+  const failed = lines.splice(0).map(JSON.parse);
+  assert.deepEqual(
+    failed.map((r) => r.event_name),
+    ['record.pdf_requested', 'capture.start_failed'],
+  );
+  assert.equal(failed[0].trace_id, failed[1].trace_id);
   admitted = true;
   await runRecordAction({ ...request, voiceChannel: null, save: false }, appContext, command);
   const noVoice = lines.splice(0).map(JSON.parse);

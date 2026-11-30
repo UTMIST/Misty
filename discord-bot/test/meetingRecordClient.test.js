@@ -61,6 +61,47 @@ test('missing reference is null; network/auth/malformed responses normalize to D
   );
 });
 
+test('record lookup closes unused and timed-out response streams', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const cancelled = [];
+  let stream;
+  let reading;
+  const bodyStarted = new Promise((resolve) => {
+    reading = resolve;
+  });
+  const client = createMeetingRecordClient({
+    baseUrl: 'http://docs',
+    apiKey: 'fixture',
+    fetchImpl: async (url) => {
+      const missing = url.endsWith('/missing');
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            stream = controller;
+          },
+          pull() {
+            if (!missing) reading();
+          },
+          cancel() {
+            cancelled.push(missing ? 'missing' : 'slow');
+          },
+        }),
+        { status: missing ? 404 : 200 },
+      );
+    },
+  });
+  assert.equal(await client.get('missing'), null);
+  assert.deepEqual(cancelled, ['missing']);
+  const pending = client.get('slow');
+  const rejected = assert.rejects(pending, /timed out/);
+  await bodyStarted;
+  t.mock.timers.tick(10_000);
+  await new Promise(setImmediate);
+  if (!cancelled.includes('slow')) stream.close();
+  await rejected;
+  assert.deepEqual(cancelled, ['missing', 'slow']);
+});
+
 for (const [operation, request] of [
   ['get', (client) => client.get('id')],
   ['list', (client) => client.list('pending')],

@@ -16,6 +16,7 @@ from src.indexing import index_doc
 from src.source_access import resolve_google_permissions, source_grant_expiry
 
 logger = logging.getLogger("documentation_system.audit")
+TRACE_RETENTION = timedelta(days=30)
 TERMINAL = {"failed", "saved", "inaccessible", "removing", "removed"}
 
 
@@ -189,7 +190,7 @@ class MeetingRecords:
         # Recovery may run in a different process. Only an observed acceptance
         # establishes the link. Legacy records start independent work.
         link = record.accept_traceparent
-        if self.now() >= record.created_at + timedelta(days=30):
+        if self.now() >= record.created_at + TRACE_RETENTION:
             link = None
         parent = parse_parent(link)
         return span(
@@ -551,12 +552,6 @@ class MeetingRecords:
         now = self.now()
         due = []
         for r in self.storage.list_meetings():
-            if (
-                r.accept_traceparent
-                and now >= r.created_at + timedelta(days=30)
-                and not (r.create_lease_until and r.create_lease_until > now)
-            ):
-                self._change(r, accept_traceparent=None, accept_traffic=None)
             times = [
                 t
                 for t in (
@@ -575,18 +570,34 @@ class MeetingRecords:
                 times.append(r.next_reconcile_at or now)
             if r.persistence_status == "failed" and r.pending_payload:
                 times.append((r.failed_at or r.generated_at) + timedelta(days=7))
-            if (
-                times
-                and min(times) <= now
-                and not (r.create_lease_until and r.create_lease_until > now)
-            ):
-                due.append((min(times), r.meeting_id))
+            if r.create_lease_until and r.create_lease_until > now:
+                continue
+            retry_record = bool(times and min(times) <= now)
+            if r.accept_traceparent:
+                times.append(r.created_at + TRACE_RETENTION)
+            if times and min(times) <= now:
+                due.append((min(times), r.meeting_id, r.version, retry_record))
         result = MeetingRetryResult()
-        for _, meeting_id in sorted(due)[:limit]:
+        for _, meeting_id, version, retry_record in sorted(due)[:limit]:
             r = self.storage.get_meeting(meeting_id)
-            phase = "persistence"
+            if (
+                r is None
+                or r.version != version
+                or (r.create_lease_until and r.create_lease_until > now)
+            ):
+                continue
+            phase = "cleanup"
             errors = set()
             try:
+                if r.accept_traceparent and r.created_at + TRACE_RETENTION <= now:
+                    r = self._change(r, accept_traceparent=None, accept_traffic=None)
+                    if r is None:
+                        continue
+                if not retry_record:
+                    result.attempted += 1
+                    result.succeeded += 1
+                    continue
+                phase = "persistence"
                 if (
                     r.persistence_status == "removing"
                     or (r.removed_at and "pending" in r.google_deletions.values())

@@ -376,10 +376,16 @@ def span_tree(rows, db, base, period):
     q = period.query
     spans = {}
     disputed = set()
+    disputed_parents = set()
     children = {}
     for r in rows:
         key = (r["trace_id"], r["span_id"])
         previous = spans.get(key)
+        if previous and any(
+            previous[k] != r[k]
+            for k in ("parent_span_id", "link_trace_id", "link_span_id")
+        ):
+            disputed_parents.add(key)
         if r["event_name"] == "end" and previous and previous["event_name"] == "end":
             if (r["result"], r["elapsed_ms"]) != (
                 previous["result"],
@@ -418,7 +424,9 @@ def span_tree(rows, db, base, period):
             if r["parent_span_id"]
             else (r["link_trace_id"], r["link_span_id"])
         )
-        if parent in spans:
+        if key in disputed_parents:
+            roots.append((key, "Disputed parent or linked span"))
+        elif parent in spans:
             children.setdefault(parent, []).append(key)
         else:
             roots.append(
@@ -467,7 +475,7 @@ def span_tree(rows, db, base, period):
                     (
                         child,
                         depth + 1,
-                        "Async link" if spans[child]["link_span_id"] else "Child",
+                        "Child" if spans[child]["parent_span_id"] else "Async link",
                     )
                 )
     return table(["Operation", "Service", "Span", "Relationship", "Elapsed"], visible)

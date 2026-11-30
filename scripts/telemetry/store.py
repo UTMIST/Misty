@@ -195,13 +195,14 @@ def connect(path, env):
             old = db.execute(
                 "select sql from sqlite_master where name='span_end_observation'"
             ).fetchone()
-            if old and "elapsed_ms" not in old[0]:
+            if old and "link_span_id" not in old[0]:
                 db.execute("drop index span_end_observation")
             db.execute("drop index if exists terminal")
             # Canonical payload JSON sorts the measure names; missing and empty
             # measures carry identical evidence.
             db.execute("""create unique index if not exists span_end_observation on
-                events(trace_id,span_id,ts,result,elapsed_ms,coalesce(json_extract(payload,'$.measures'),'{}'))
+                events(trace_id,span_id,ts,result,elapsed_ms,coalesce(json_extract(payload,'$.measures'),'{}'),
+                       coalesce(link_trace_id,''),coalesce(link_span_id,''))
                 where event_name='end'""")
             if "latency_count" not in {
                 r[1] for r in db.execute("pragma table_info(summaries)")
@@ -335,7 +336,7 @@ def insert(db, p, service, traffic, received):
     ).fetchone()
     if replay:
         return (
-            "duplicate" if replay == (payload, effective_traffic) else "rejected"
+            "duplicate" if tuple(replay) == (payload, effective_traffic) else "rejected"
         ), 0
     shared = p["schema"] == SHARED
     span_ids = (p["trace_id"], p["span_id"])

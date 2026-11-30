@@ -18,6 +18,12 @@ def materialize(raw, snap, cutoff):
         "select 1 from sqlite_master where name='source_windows'"
     ).fetchone():
         return
+    latest = raw.execute(
+        "select event_id, ts from events not indexed where ts>=? order by rowid desc limit 1",
+        (cutoff,),
+    ).fetchone()
+    snap.execute("create table recording_cursor(event_id text, ts text)")
+    snap.execute("insert into recording_cursor values(?,?)", latest or (None, None))
     snap.executemany(
         "insert into recording_sources values(?,?,?)",
         raw.execute(
@@ -90,6 +96,40 @@ def covers(snap, raw, service, left, right, *, traffic=None, duration=None):
         snap.execute("select value from meta where key='generated'").fetchone()[0]
         < until
     ):
+        return False
+    bounds = dict(service=service, traffic=traffic, left=iso(left), right=until)
+    if not raw.execute(
+        "select 1 from sqlite_master where name='source_windows'"
+    ).fetchone():
+        return False
+    if raw.execute(
+        """select 1 from source_windows where service=:service and partial=1
+                       and start<:right and end>=:left limit 1""",
+        bounds,
+    ).fetchone():
+        return False
+    if not snap.execute(
+        "select 1 from sqlite_master where name='recording_cursor'"
+    ).fetchone():
+        return False
+    cursor = snap.execute("select event_id from recording_cursor").fetchone()
+    if cursor is None:
+        return False
+    after = 0
+    if cursor[0]:
+        anchor = raw.execute(
+            "select rowid from events where event_id=?", (cursor[0],)
+        ).fetchone()
+        if not anchor:
+            return False
+        after = anchor[0]
+    if raw.execute(
+        """select 1 from events not indexed where rowid>:after and ts>=:left and ts<:right
+            and (service=:service or (:service='discord-bot' and operation in
+                 ('catalog.accept','catalog.advance','meeting.handoff','meeting.handoff_recovery')))
+            and (:traffic is null or traffic=:traffic) limit 1""",
+        dict(bounds, after=after),
+    ).fetchone():
         return False
     # A complete read is positive transport evidence. An overlapping read with
     # a drop or rejection can still leave the event stream incomplete.

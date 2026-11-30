@@ -170,7 +170,7 @@ def _salvage_truncated(cand: str):
     return best
 
 
-def _extract_json(text: str):
+def _extract_json(text: str, call):
     cand = _candidate(text)
     i, j = cand.find("{"), cand.rfind("}")
     if i != -1 and j != -1 and j > i:
@@ -182,6 +182,7 @@ def _extract_json(text: str):
         return None
     salvaged = _salvage_truncated(cand[i:])
     if salvaged is not None:
+        call.outcome("partial")
         # A salvaged response is a LOSSY success: whatever the model wrote after
         # the truncation is gone, so the PDF can look authoritative while a
         # decision it actually made is missing. Say so.
@@ -237,7 +238,7 @@ def _summarize(transcript, llm_client, model, call):
         return Minutes(
             summary="(minutes unavailable: LLM service error)", decisions=[], action_items=[]
         )
-    parsed = _extract_json(content) if _looks_like_json_response(content) else None
+    parsed = _extract_json(content, call) if _looks_like_json_response(content) else None
     if not parsed:
         # The model wrote prose instead of JSON, or the response was too mangled
         # to salvage. Use it as the summary -- but never a raw JSON fragment,

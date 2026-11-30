@@ -130,8 +130,9 @@ export async function handleRecordInteraction(interaction, appContext, recordCom
 
 export async function runRecordAction(request, appContext, recordCommand, botId) {
   const subcommand = request.subcommand;
-  const noteStartDenied = () => {
-    if (subcommand === 'start') appContext.meetingSurface?.noteStartDenied?.(request.save ?? true);
+  const noteStartRejected = (outcome) => {
+    if (subcommand === 'start')
+      appContext.meetingSurface?.noteStartRejected?.(request.save ?? true, outcome);
   };
   let payload;
   const reply = (content, publicContent) => {
@@ -143,7 +144,7 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
   };
 
   if (!request.guildId) {
-    noteStartDenied();
+    noteStartRejected();
     await reply('/record can only be used in a server channel.');
     return payload;
   }
@@ -166,6 +167,7 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
     try {
       principal = await resolvePrincipal(appContext.directory, request.requesterId);
     } catch (e) {
+      noteStartRejected('capture.start_failed');
       if (e instanceof DirectoryUnavailable) {
         await reply(authMessages.unavailable().content);
         return payload;
@@ -177,7 +179,7 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
     }
     const decision = authorize(policy, principal);
     if (!decision.ok) {
-      noteStartDenied();
+      noteStartRejected();
       await reply(authMessages.denied(decision.reason).content);
       return payload;
     }
@@ -186,7 +188,7 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
   if (subcommand === 'start') {
     const voiceChannel = request.voiceChannel;
     if (!voiceChannel) {
-      noteStartDenied();
+      noteStartRejected();
       await reply(
         'Join a voice channel first. Misty joins the voice channel you are in when recording starts.',
       );
@@ -195,7 +197,7 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
 
     const active = activeRecording(appContext.meetingSurface, request.guildId);
     if (active) {
-      noteStartDenied();
+      noteStartRejected();
       await reply(busyRecordingMessage(request, active, resolvedBotId));
       return payload;
     }

@@ -45,11 +45,20 @@ class RecordingCoverage(unittest.TestCase):
         self.addCleanup(self.db.close)
 
     def poll(
-        self, end, rows, *, lower=None, source=BOT, traffic="member", rolling=False
+        self,
+        end,
+        rows,
+        *,
+        lower=None,
+        source=BOT,
+        traffic="member",
+        rolling=False,
+        overlap=0,
+        service="discord-bot",
     ):
         args = Namespace(
             command="railway",
-            service="discord-bot",
+            service=service,
             environment="local",
             environment_id=ENV,
             service_id=source,
@@ -57,7 +66,7 @@ class RecordingCoverage(unittest.TestCase):
             until=None if rolling else iso(end),
             available_since=iso(lower) if lower else None,
             window_seconds=3600,
-            overlap_seconds=0,
+            overlap_seconds=overlap,
         )
         with patch.object(
             collect,
@@ -140,6 +149,49 @@ class RecordingCoverage(unittest.TestCase):
         self.assertIn("No activity in this period.", continuous)
         self.assertIn("Previous period coverage is incomplete", continuous)
 
+    def test_overlapping_poll_invalidates_empty_snapshot_before_rebuild(self):
+        end = T0 + HOUR
+        self.poll(end, [])
+        self.assertIn("No activity in this period.", self.page(end))
+        later = end + timedelta(seconds=1)
+        outside = wire("record.pdf_requested", later)
+        self.poll(later, [outside], overlap=5)
+        self.assertIn(
+            "No activity in this period.", self.page(end, now=later, rebuild=False)
+        )
+        self.poll(later, [outside], overlap=5)
+        self.assertIn(
+            "No activity in this period.", self.page(end, now=later, rebuild=False)
+        )
+        late = end - timedelta(seconds=1)
+        self.poll(
+            end + timedelta(seconds=1), [wire("record.pdf_requested", late)], overlap=5
+        )
+        self.assertNotIn("No activity in this period.", self.page(end, rebuild=False))
+        self.assertNotIn("No activity in this period.", self.page(end))
+
+    def test_overlapping_rejection_blocks_recovery_before_rebuild(self):
+        end = T0 + HOUR
+        self.poll(end, [wire("capture.started", T0 + timedelta(minutes=5))])
+        build(self.raw, self.snap, "local", end)
+
+        def condition():
+            with (
+                closing(readonly(self.raw, "local")) as raw,
+                closing(readonly(self.snap, "local")) as snap,
+            ):
+                return evaluate(
+                    raw, snap, "member", end + timedelta(seconds=2), 60, 1, 2, 180
+                )["recording"][0]
+
+        self.assertEqual(condition(), "healthy")
+        self.poll(
+            end + timedelta(seconds=1),
+            [wire("bad", end - timedelta(seconds=1))],
+            overlap=5,
+        )
+        self.assertEqual(condition(), "unknown")
+
     def test_read_partial_or_outside_snapshot_cannot_certify_empty(self):
         end = T0 + HOUR
         self.poll(end, [])
@@ -220,6 +272,39 @@ class RecordingCoverage(unittest.TestCase):
         self.assertIn("<td>observed_error</td><td>1</td>", page)
         self.assertNotIn("<td>Previous</td><td>Unknown output</td>", page)
 
+    def test_collection_recovery_requires_a_clean_checkpoint_on_every_live_feed(self):
+        end = T0 + HOUR
+        feeds = [
+            ("discord-bot", BOT),
+            ("meeting", OTHER),
+            ("documentation-system", ENV),
+            ("connectors", "12345678-abcd-abcd-abcd-000000000004"),
+            ("documentation-system", "12345678-abcd-abcd-abcd-000000000005"),
+        ]
+        bad_row = {"timestamp": iso(end), "message": '{"schema":"misty.telemetry.v1"}'}
+        for service, source in feeds:
+            counts = self.poll(end, [bad_row], service=service, source=source)
+            self.assertEqual(counts["rejected"], 1)
+
+        def condition(now):
+            build(self.raw, self.snap, "local", now)
+            with (
+                closing(readonly(self.raw, "local")) as raw,
+                closing(readonly(self.snap, "local")) as snap,
+            ):
+                return evaluate(raw, snap, "member", now, 60, 1, 1, 180)["collection"][
+                    0
+                ]
+
+        self.assertEqual(condition(end), "breach")
+        later = end + timedelta(minutes=1)
+        for service, source in feeds[:-1]:
+            self.poll(later, [], service=service, source=source)
+        self.assertEqual(condition(later), "breach")
+        service, source = feeds[-1]
+        self.poll(later, [], service=service, source=source)
+        self.assertEqual(condition(later), "healthy")
+
     def test_sibling_outage_still_allows_a_proven_breach_but_cannot_clear_one(self):
         end = T0 + HOUR
         batch = [
@@ -230,14 +315,11 @@ class RecordingCoverage(unittest.TestCase):
         ]
         self.poll(end, batch)
         self.poll(end, [], source=OTHER)
-        # The legacy statuses of the other required services are current.
-        with self.db:
-            self.db.executemany(
-                "insert into sources(service,last_success) values(?,?)",
-                [
-                    (s, iso(end))
-                    for s in ("meeting", "documentation-system", "connectors")
-                ],
+        for index, service in enumerate(
+            ("meeting", "documentation-system", "connectors"), 4
+        ):
+            self.poll(
+                end, [], service=service, source=f"12345678-abcd-abcd-abcd-{index:012}"
             )
         build(self.raw, self.snap, "local", end)
 

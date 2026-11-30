@@ -223,6 +223,20 @@ class RecordingPersistenceTest(unittest.TestCase):
             ("complete", "link.acknowledged", initial[5], "healthy"),
         )
 
+    def test_disputed_save_link_at_same_millisecond_does_not_confirm_recording(self):
+        service = "documentation-system"
+        receipt = self.end(service, "catalog.advance", "confirmed")
+        self.write(service, [receipt])
+        self.assertEqual(self.state()[0][1], "save.confirmed")
+        disputed = dict(
+            receipt,
+            event_id=uuid4().hex,
+            link_trace_id=uuid4().hex,
+            link_span_id=uuid4().hex[:16],
+        )
+        self.write(service, [disputed])
+        self.assertEqual(self.state()[0][1], "save.pending")
+
     def test_bot_confirmed_save_survives_a_later_removal_without_catalog_spans(self):
         now = self.now - timedelta(seconds=3)
         self.write(

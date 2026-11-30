@@ -52,6 +52,13 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def transport_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ReadFailure("read_failed")
+    return obj
+
+
 def railway_rows(args, start, end):
     token = os.getenv("RAILWAY_VIEWER_TOKEN")
     if not token:
@@ -81,7 +88,7 @@ def railway_rows(args, start, end):
             data = response.read(MAX_BYTES + 1)
         if len(data) > MAX_BYTES:
             raise ReadFailure("saturated")
-        document = json.loads(data)
+        document = json.loads(data, object_pairs_hook=transport_object)
         if document.get("errors"):
             raise ReadFailure("read_failed")
         rows = document["data"]["environmentLogs"]
@@ -99,6 +106,7 @@ def railway_rows(args, start, end):
         return rows
     except (
         KeyError,
+        RecursionError,
         ValueError,
         TypeError,
         AttributeError,
@@ -117,7 +125,7 @@ def imported(path):
             if len(line) > 64 * 1024 or total > MAX_BYTES:
                 raise ReadFailure("saturated")
             try:
-                yield json.loads(line)
+                yield json.loads(line, object_pairs_hook=transport_object)
             except (ValueError, RecursionError) as exc:
                 # Broken transport window could be a truncated response. Retry it intact.
                 raise ReadFailure("read_failed") from exc
@@ -125,19 +133,33 @@ def imported(path):
 
 def unpack(row):
     """Railway can return JSON as a message or parse it into log attributes."""
+    duplicate_fields = False
+    damaged_event = False
+
+    def object_fields(pairs):
+        nonlocal duplicate_fields
+        obj = dict(pairs)
+        duplicate_fields |= len(pairs) != len(obj)
+        return obj
+
     message = row.get("message")
     if isinstance(message, str) and message.lstrip().startswith("{"):
         try:
-            record = json.loads(message)
+            record = json.loads(message, object_pairs_hook=object_fields)
         except (ValueError, RecursionError):
             record = None
+            damaged_event = bool(re.search(r'"schema"\s*:\s*"misty\.', message))
         if isinstance(record, dict) and "schema" in record:
+            if duplicate_fields:
+                raise InvalidAttributes
             return record
     attributes = row.get("attributes", [])
     attrs = {}
     if not isinstance(attributes, list) or not any(
         isinstance(a, dict) and a.get("key") == "schema" for a in attributes
     ):
+        if damaged_event:
+            raise InvalidAttributes
         return None
     for a in attributes:
         if (
@@ -151,7 +173,10 @@ def unpack(row):
             v, str
         ):
             try:
-                v = json.loads(v)
+                duplicate_fields = False
+                v = json.loads(v, object_pairs_hook=object_fields)
+                if duplicate_fields:
+                    raise InvalidAttributes
             except (ValueError, RecursionError):
                 raise InvalidAttributes from None
         attrs[k] = v

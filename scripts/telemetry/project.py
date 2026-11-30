@@ -106,6 +106,7 @@ def prune_snapshot(output, env, now=None):
         # Expire its rows even when its projection and the raw store are absent.
         for table, stamp in (
             ("recording_windows", "end"),
+            ("recording_cursor", "ts"),
             ("recording_classes", "last_seen"),
             ("attempts", "cohort"),
             ("spans", "start"),
