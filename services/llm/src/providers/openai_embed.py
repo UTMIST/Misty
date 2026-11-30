@@ -22,7 +22,7 @@ from src.providers.base import (
 
 from src.providers.raw_responses import openai_raw_create
 
-from .usage import provider_attempt
+from .openai_attempts import track_openai
 
 _MODEL_IDS = {
     "openai-embed-3-small": "text-embedding-3-small",
@@ -110,8 +110,9 @@ class OpenAIEmbeddingProvider:
         # Start accounting after client setup and close it after normalized failures.
         with ExitStack() as scope:
             try:
-                create = self._get_client().embeddings.with_raw_response.create
-                attempt = scope.enter_context(provider_attempt("provider.embed", "openai", model))
+                client = self._get_client()
+                create = client.embeddings.with_raw_response.create
+                attempt = scope.enter_context(track_openai(client, "provider.embed", model))
                 raw_response = openai_raw_create(
                     create,
                     attempt,

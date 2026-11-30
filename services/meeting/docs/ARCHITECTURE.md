@@ -87,7 +87,9 @@ With telemetry enabled, each attempt to open an AWS Transcribe stream starts a
 under the recording’s `meeting.capture` span. An idle speaker who sends no audio
 starts no provider attempt. A disconnect can close the capture span before its
 speech workers finish. Their terminal events retain the original parent.
-Transcript polling reads the words already in memory.
+Transcript polling reads the words already in memory. If Transcribe fails during
+the final flush after consuming the end-of-audio signal, the speaker stream closes
+with the words finalized so far.
 
 The end event reports `submitted_audio_ms`. The adapter counts PCM bytes only
 after the SDK’s send call returns. It converts the total once per attempt using

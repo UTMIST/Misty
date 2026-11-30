@@ -85,6 +85,8 @@ class _StreamingTranscription:
         self._task: asyncio.Task | None = None
         self._words: list[dict] = []
         self._closing = False
+        # Only the pump can consume the sentinel; aclose() can request closure earlier.
+        self._end_consumed = False
         # Distinct from ``_closing``: abort() is a hard teardown, and it can
         # land BEFORE the scheduled _spawn() has run. ``_spawn`` checks this so
         # it doesn't create a pump that would park forever on a queue nothing
@@ -253,7 +255,9 @@ class _StreamingTranscription:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 -- a dead stream must not kill the meeting
-                pending.clear()
+                if self._end_consumed:
+                    _logger.warning("final Transcribe flush failed: %s", type(exc).__name__)
+                    return
 
                 # A session that ACCEPTED audio and then raised is not a
                 # failure: that is how AWS ends an idle session. Transcribe
@@ -273,6 +277,7 @@ class _StreamingTranscription:
 
                 # Raised WITHOUT taking any audio -- genuinely broken (connect
                 # refused, throttled, credentials). Those do count.
+                pending.clear()
                 failures += 1
                 if failures >= _MAX_SESSION_FAILURES:
                     _logger.warning(
@@ -393,20 +398,20 @@ class _StreamingTranscription:
                 # pulled off the queue here is carried into the NEXT session
                 # instead.
                 if consume_task.done():
-                    closing = False
                     if get_next.done() and not get_next.cancelled():
                         chunk = get_next.result()
-                        closing = chunk is None
-                        if not closing:
+                        self._end_consumed = chunk is None
+                        if chunk is not None:
                             pending.append(chunk)
                     await consume_task
                     attempt.outcome("disconnected")
-                    return closing
+                    return self._end_consumed
 
                 chunk = get_next.result()
                 if chunk is None:  # sentinel from aclose()
-                    await stream.input_stream.end_stream()
+                    self._end_consumed = True
                     ended = True
+                    await stream.input_stream.end_stream()
                     # AWS flushes its last results and closes the output stream
                     # in response to end_stream(). Bound the wait anyway: a
                     # service that never closes would otherwise hang stop() --

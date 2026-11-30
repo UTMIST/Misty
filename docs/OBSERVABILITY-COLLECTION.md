@@ -133,6 +133,19 @@ For LLM usage, update the reader to the contract containing `provider.chat` and
 `provider.embed` before enabling emission on the `llm` source. Earlier readers
 reject these events. Inspect the provider span's parent chain
 to identify the calling feature. Preserve unassigned usage if the chain is missing.
+The private SQLite view `provider_attempt_usage` returns one row per undisputed
+start, keyed by trace and span, with UTC `started_at` for period selection.
+A conflicting end leaves the result and units unknown if its service, operation,
+provider, model, traffic, deployment, process, parent or linked span differs from the start.
+Sequenced ends must follow their start in the same producer process. Older
+producers can omit sequence and process-start metadata on both records.
+If distinct end receipts compete for the same span, the collector keeps the first
+event for diagnostics and withholds the result and units from the usage view.
+If distinct starts compete, the collector excludes the span from the usage view
+because its model, caller and reporting period may all be ambiguous. The private
+`disputed_provider_starts` table counts these excluded starts. Both kinds of
+dispute persist across replays until retention removes the event.
+Missing units are SQL NULL. An end without a retained start is outside this cohort.
 Each `provider.chat` end can report `input_tokens` and `output_tokens`; each
 `provider.embed` end can report `input_tokens`. Sum each known unit once per
 span, including units on failed attempts. Calculate coverage using starts as

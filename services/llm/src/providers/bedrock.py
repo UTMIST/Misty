@@ -23,7 +23,7 @@ from src.providers.base import (
     ProviderTimeout,
     ProviderUnavailable,
 )
-from src.providers import bedrock_attempts
+from src.providers import sdk_attempts
 from src.providers.raw_responses import decode_json_object
 from src.providers.tool_blocks import (
     content_list,
@@ -113,7 +113,7 @@ def _meter_client(sdk, timeout):
     http = sdk._client
 
     def before_send(request):
-        if series := bedrock_attempts.current(http):
+        if series := sdk_attempts.current(http, "bedrock"):
             series.start()
 
     # Install once on a shared transport, including when multiple adapters use it.
@@ -122,7 +122,7 @@ def _meter_client(sdk, timeout):
         http.event_hooks["request"].append(before_send)
 
     def meter(request, call_next):
-        series = bedrock_attempts.current(http)
+        series = sdk_attempts.current(http, "bedrock")
         try:
             response = call_next(request)
         except (anthropic.APITimeoutError, anthropic.APIConnectionError):
@@ -160,7 +160,7 @@ class BedrockClaudeProvider:
 
     def chat(self, request: LLMRequest) -> LLMResult:
         model = request.model or self._default_model
-        with bedrock_attempts.track(self._meter_owner, "bedrock", model):
+        with sdk_attempts.track(self._meter_owner, "bedrock", model):
             if tool_mode(request):
                 return self._chat_with_tools(request)
             return self._chat_plain(request, model)

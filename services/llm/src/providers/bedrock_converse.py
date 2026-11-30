@@ -35,7 +35,7 @@ from src.providers.base import (
     ProviderTimeout,
     ProviderUnavailable,
 )
-from src.providers import bedrock_attempts
+from src.providers import sdk_attempts
 from src.providers.raw_responses import validate_converse_response
 from src.providers.tool_blocks import (
     content_list,
@@ -167,11 +167,11 @@ class BedrockConverseProvider:
             )
 
     def _before_send(self, **kwargs):
-        if series := bedrock_attempts.current(self):
+        if series := sdk_attempts.current(self, "bedrock-converse"):
             series.start()
 
     def _response_received(self, response_dict, parsed_response, exception, **kwargs):
-        series = bedrock_attempts.current(self)
+        series = sdk_attempts.current(self, "bedrock-converse")
         if not series:
             return
         if exception:
@@ -184,7 +184,7 @@ class BedrockConverseProvider:
             )
 
     def _before_parse(self, operation_model, response_dict, **kwargs) -> None:
-        if series := bedrock_attempts.current(self):
+        if series := sdk_attempts.current(self, "bedrock-converse"):
             series.wire_usage(response_dict.get("body"), "inputTokens", "outputTokens")
         if _ACTIVE_TOOL_PROVIDER.get() is self:
             try:
@@ -200,7 +200,7 @@ class BedrockConverseProvider:
 
     def chat(self, request: LLMRequest) -> LLMResult:
         model = request.model or self._default_model
-        with bedrock_attempts.track(self, "bedrock-converse", model):
+        with sdk_attempts.track(self, "bedrock-converse", model):
             if tool_mode(request):
                 return self._chat_with_tools(request)
             return self._chat_plain(request, model)

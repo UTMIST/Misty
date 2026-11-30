@@ -164,6 +164,17 @@ CREATE INDEX IF NOT EXISTS event_time ON events(ts);
 CREATE INDEX IF NOT EXISTS trace ON events(trace_id,span_id);
 CREATE UNIQUE INDEX IF NOT EXISTS terminal ON events(trace_id,span_id,event_name)
  WHERE event_name IN ('start','end');
+CREATE TABLE IF NOT EXISTS disputed_provider_starts(event_id TEXT PRIMARY KEY);
+CREATE TRIGGER IF NOT EXISTS forget_disputed_start AFTER DELETE ON events
+WHEN OLD.event_name = 'start'
+BEGIN
+ DELETE FROM disputed_provider_starts WHERE event_id = OLD.event_id;
+END;
+CREATE TABLE IF NOT EXISTS disputed_provider_ends(event_id TEXT PRIMARY KEY);
+CREATE TRIGGER IF NOT EXISTS forget_disputed_end AFTER DELETE ON events
+BEGIN
+ DELETE FROM disputed_provider_ends WHERE event_id = OLD.event_id;
+END;
 CREATE TABLE IF NOT EXISTS sources(
  service TEXT PRIMARY KEY, checkpoint TEXT,observed_at TEXT,last_success TEXT,last_error TEXT,
  gaps INTEGER NOT NULL DEFAULT 0,rejected INTEGER NOT NULL DEFAULT 0,drops INTEGER NOT NULL DEFAULT 0
@@ -174,6 +185,32 @@ CREATE TABLE IF NOT EXISTS summaries(
  PRIMARY KEY(service,traffic,operation,result,bucket)
 );
 """
+
+
+PROVIDER_ATTEMPT_VIEW = """CREATE VIEW provider_attempt_usage AS
+SELECT s.trace_id, s.span_id, s.parent_span_id, s.ts AS started_at,
+       s.service, s.traffic, s.operation,
+       json_extract(s.payload, '$.provider') AS provider,
+       json_extract(s.payload, '$.model') AS model, e.result,
+       json_extract(e.payload, '$.measures.input_tokens') AS input_tokens,
+       json_extract(e.payload, '$.measures.output_tokens') AS output_tokens,
+       json_extract(e.payload, '$.measures.submitted_audio_ms') AS submitted_audio_ms
+FROM events AS s
+LEFT JOIN events AS e ON e.trace_id = s.trace_id AND e.span_id = s.span_id
+    AND e.service = s.service AND e.operation = s.operation AND e.event_name = 'end'
+    AND NOT EXISTS (SELECT 1 FROM disputed_provider_ends WHERE event_id = e.event_id)
+    AND e.traffic = s.traffic AND e.deployment = s.deployment
+    AND e.parent_span_id IS s.parent_span_id
+    AND e.link_trace_id IS s.link_trace_id AND e.link_span_id IS s.link_span_id
+    AND json_extract(e.payload, '$.process_id') = json_extract(s.payload, '$.process_id')
+    AND json_extract(e.payload, '$.process_started_at') IS json_extract(s.payload, '$.process_started_at')
+    AND (json_type(s.payload, '$.sequence') IS NULL AND json_type(e.payload, '$.sequence') IS NULL
+         OR json_extract(s.payload, '$.sequence') < json_extract(e.payload, '$.sequence'))
+    AND json_extract(e.payload, '$.provider') = json_extract(s.payload, '$.provider')
+    AND json_extract(e.payload, '$.model') = json_extract(s.payload, '$.model')
+WHERE s.event_name = 'start'
+    AND NOT EXISTS (SELECT 1 FROM disputed_provider_starts WHERE event_id = s.event_id)
+    AND s.operation IN ('provider.chat', 'provider.embed', 'provider.speech')"""
 
 
 def connect(path, env):
@@ -200,6 +237,12 @@ def connect(path, env):
         db.executescript(SCHEMA)
         with db:
             bind(db, "environment", env)
+            previous = db.execute(
+                "select sql from sqlite_master where type='view' and name='provider_attempt_usage'"
+            ).fetchone()
+            if previous != (PROVIDER_ATTEMPT_VIEW,):
+                db.execute("drop view if exists provider_attempt_usage")
+                db.execute(PROVIDER_ATTEMPT_VIEW)
         return db
     except BaseException:
         db.close()
@@ -259,7 +302,24 @@ def insert(db, p, service, traffic, received):
         existing = db.execute(
             "select payload from events where event_id=?", (event_id,)
         ).fetchone()
-        return ("duplicate" if existing and existing[0] == payload else "rejected"), 0
+        if existing and existing[0] == payload:
+            return "duplicate", 0
+        terminal = p["event_name"]
+        if terminal in ("start", "end"):
+            # Only the retained receipt has a row in events. Flag it regardless
+            # of which conflicting receipt arrived first.
+            table = (
+                "disputed_provider_starts"
+                if terminal == "start"
+                else "disputed_provider_ends"
+            )
+            db.execute(
+                f"""insert or ignore into {table}
+                    select event_id from events where trace_id=? and span_id=? and event_name=?
+                    and operation in ('provider.chat','provider.embed','provider.speech')""",
+                (p["trace_id"], p["span_id"], terminal),
+            )
+        return "rejected", 0
     if p["schema"] == SHARED and p["event_name"] == "end":
         db.execute(
             """insert into summaries values(?,?,?,?,?,1,?,?)

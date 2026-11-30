@@ -202,3 +202,106 @@ def test_openai_errors_with_ambiguous_large_or_unread_body_remain_unknown(events
         embed._provider(client=client).embed(EmbeddingRequest(["private-input"]))
     assert create.call_count == 1 and events[-1]["result"] == "rate_limited"
     assert "measures" not in events[-1] and "private-" not in json.dumps(events)
+
+
+@pytest.mark.parametrize("first_status", [307, 429])
+@pytest.mark.parametrize("adapter", ["chat", "embed"])
+def test_openai_attempt_count_matches_redirects_and_sdk_retries(events, first_status, adapter):
+    from openai import DefaultHttpxClient, OpenAI
+
+    sends = []
+
+    def receive(request):
+        sends.append(request.url.path)
+        if len(sends) == 1:
+            return httpx.Response(
+                first_status,
+                headers={"location": "/v1/redirected", "retry-after-ms": "1"},
+                json={
+                    "error": {"message": "retry fixture"},
+                    "usage": {"input_tokens": 2, "prompt_tokens": 2},
+                },
+            )
+        if adapter == "embed":
+            return httpx.Response(
+                200,
+                content=json.dumps(embed._response(), default=vars),
+                headers={"Content-Type": "application/json"},
+            )
+        return httpx.Response(200, json=chat._response())
+
+    with OpenAI(
+        api_key="fixture",
+        base_url="https://fixture.invalid/v1",
+        max_retries=int(first_status == 429),
+        http_client=DefaultHttpxClient(transport=httpx.MockTransport(receive)),
+    ) as sdk:
+        if adapter == "chat":
+            provider = chat.OpenAIChatProvider(
+                client=sdk, api_key="", default_model=chat._MODEL, timeout_s=3
+            )
+            provider.chat(LLMRequest(messages=[LLMMessage("user", "sample")]))
+        else:
+            embed._provider(client=sdk).embed(EmbeddingRequest(["sample"]))
+
+    ends = [row for row in events if row["event_name"] == "end"]
+    assert len(sends) == len({row["span_id"] for row in ends}) == 2
+    assert [row["result"] for row in ends] == [
+        "rate_limited" if first_status == 429 else "failed",
+        "success",
+    ]
+    assert ends[0]["measures"] == {"input_tokens": 2}
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_shared_http_client_counts_one_send_per_sdk(events, overlap):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from anthropic import AnthropicBedrockMantle
+    from openai import OpenAI
+
+    from src.providers.bedrock import BedrockClaudeProvider
+    from tests import test_bedrock_usage as bedrock
+
+    sends = []
+    both_sending = Barrier(2)
+
+    def receive(request):
+        sends.append(request.url.path)
+        if overlap:
+            both_sending.wait(timeout=3)
+        body = (
+            chat._response()
+            if request.url.path.endswith("/responses")
+            else bedrock.payload("bedrock")
+        )
+        return httpx.Response(200, json=body)
+
+    with httpx.Client(transport=httpx.MockTransport(receive)) as http:
+        aws = AnthropicBedrockMantle(api_key="fixture", aws_region="us-east-1", http_client=http)
+        sdk = OpenAI(api_key="fixture", base_url="https://fixture.invalid/v1", http_client=http)
+        mantle = BedrockClaudeProvider(
+            aws_region="us-east-1", default_model=bedrock.MODEL, timeout_s=1, client=aws
+        )
+        openai = chat.OpenAIChatProvider(
+            client=sdk, api_key="", default_model=chat._MODEL, timeout_s=1
+        )
+        if overlap:
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                calls = [
+                    workers.submit(provider.chat, bedrock.chat()) for provider in (openai, mantle)
+                ]
+                for call in calls:
+                    call.result()
+        else:
+            openai.chat(bedrock.chat())
+            mantle.chat(bedrock.chat())
+
+    assert len(sends) == 2
+    ends = [r for r in events if r["event_name"] == "end"]
+    assert sorted((r["provider"], r["result"]) for r in ends) == [
+        ("bedrock", "success"),
+        ("openai", "success"),
+    ]
+    assert len({r["span_id"] for r in ends}) == len(sends)

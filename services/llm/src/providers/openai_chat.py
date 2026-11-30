@@ -33,7 +33,7 @@ from src.providers.tool_blocks import (
     validate_tool_request,
 )
 
-from .usage import provider_attempt
+from .openai_attempts import track_openai
 
 _logger = logging.getLogger(__name__)
 
@@ -272,8 +272,9 @@ class OpenAIChatProvider:
         # Start accounting after client setup and close it after normalized failures.
         with ExitStack() as scope:
             try:
-                create = self._get_client().responses.with_raw_response.create
-                attempt = scope.enter_context(provider_attempt("provider.chat", "openai", model))
+                client = self._get_client()
+                create = client.responses.with_raw_response.create
+                attempt = scope.enter_context(track_openai(client, "provider.chat", model))
                 response = openai_raw_create(
                     create, attempt, "input_tokens", "output_tokens", **kwargs
                 )

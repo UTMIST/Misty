@@ -57,7 +57,9 @@ Chat provider selection is a `Callable` registry in `src/providers/registry.py` 
 
 With collection enabled, the adapter emits a child span for each chat or
 embedding provider attempt. A caller retry and an SDK retry each get a fresh
-span ID. The trace and parent IDs tie the attempts to the calling workflow
+span ID. OpenAI HTTP redirects also begin a new attempt. For a retried OpenAI
+send, the previous attempt closes when the next send begins, so its elapsed time
+can include SDK backoff. The trace and parent IDs tie the attempts to the calling workflow
 when its spans are available. A direct call with no observed feature ancestor
 has unknown feature attribution.
 

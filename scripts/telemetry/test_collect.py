@@ -75,6 +75,253 @@ class CollectorTest(unittest.TestCase):
     def read(self, when=NOW):
         return collect.pull(self.db, self.args, when)
 
+    def test_provider_usage_counts_starts_and_joins_late_units(self):
+        self.args.service = "llm"
+        start = event(
+            service="llm",
+            operation="provider.chat",
+            provider="openai",
+            model="gpt-6.1-sol",
+            event_name="start",
+            result="started",
+        )
+        retry = dict(start, event_id="5" * 32, span_id="6" * 16)
+        later = NOW + timedelta(days=1)
+        end = dict(
+            start,
+            event_id="7" * 32,
+            ts=iso(later),
+            event_name="end",
+            result="failed",
+            measures={"input_tokens": 10, "output_tokens": 0},
+        )
+        self.args.until = iso(later)
+        self.write({"timestamp": iso(later), "message": json.dumps(end)})
+        self.assertEqual(self.read(later)["added"], 1)
+        query = (
+            "select started_at, input_tokens, output_tokens from provider_attempt_usage "
+            "order by span_id"
+        )
+        self.assertEqual(self.db.execute(query).fetchall(), [])
+        self.write(outer(start), outer(retry), outer(end))
+        counts = self.read(later)
+        self.assertEqual((counts["added"], counts["duplicate"]), (2, 1))
+        self.assertEqual(
+            self.db.execute(query).fetchall(), [(TS, 10, 0), (TS, None, None)]
+        )
+        collect.prune(self.db, NOW + timedelta(days=29))
+        self.assertEqual(self.db.execute(query).fetchall(), [])
+
+    def test_existing_embedding_and_speech_events_visible_after_store_upgrade(self):
+        # Simulate a collector that still has the earlier view definition.
+        self.db.execute("drop view provider_attempt_usage")
+        self.db.execute("create view provider_attempt_usage as select 1 as stale")
+        for index, (service, operation, provider, model, measures) in enumerate(
+            (
+                (
+                    "llm",
+                    "provider.embed",
+                    "openai",
+                    "openai-embed-3-small",
+                    {"input_tokens": 0},
+                ),
+                (
+                    "meeting",
+                    "provider.speech",
+                    "aws-transcribe",
+                    "standard-streaming",
+                    {"submitted_audio_ms": 35},
+                ),
+            ),
+            start=1,
+        ):
+            self.args.service = service
+            start = event(
+                service=service,
+                operation=operation,
+                provider=provider,
+                model=model,
+                trace_id=f"{index:032x}",
+                event_id=f"{2 * index:032x}",
+                event_name="start",
+                result="started",
+            )
+            end = dict(
+                start,
+                event_id=f"{2 * index + 1:032x}",
+                event_name="end",
+                result="cancelled",
+                measures=measures,
+            )
+            self.write(outer(end), outer(start))
+            self.assertEqual(self.read()["added"], 2)
+        self.db.close()
+        self.db = connect(self.path / "data.sqlite", "local")
+        self.addCleanup(self.db.close)
+        self.assertEqual(
+            self.db.execute(
+                "select operation, result, input_tokens, output_tokens, submitted_audio_ms "
+                "from provider_attempt_usage order by operation"
+            ).fetchall(),
+            [
+                ("provider.embed", "cancelled", 0, None, None),
+                ("provider.speech", "cancelled", None, None, 35),
+            ],
+        )
+
+    def test_conflicting_terminal_identity_cannot_assign_usage_to_a_start(self):
+        self.args.service = "llm"
+        start = event(
+            service="llm",
+            operation="provider.chat",
+            provider="openai",
+            model="gpt-6.1-sol",
+            event_name="start",
+            result="started",
+        )
+        start.update(process_started_at=TS, sequence=2)
+        rows = []
+        for i, change in enumerate(
+            (
+                {"provider": "bedrock", "model": "claude-sonnet-4-6"},
+                {"model": "gpt-6.2-sol"},
+                {"traffic": "member"},
+                {"parent_span_id": "a" * 16},
+                {"process_id": "c" * 16},
+                {"deployment": "d" * 40},
+                {"process_started_at": iso(NOW - timedelta(minutes=2))},
+                {"sequence": 1},
+                {"sequence": 2},
+                {"link_trace_id": "7" * 32, "link_span_id": "8" * 16},
+            ),
+            start=1,
+        ):
+            opening = dict(start, span_id=f"{i:016x}", event_id=f"{2 * i:032x}")
+            closing = dict(
+                opening,
+                event_name="end",
+                result="success",
+                event_id=f"{2 * i + 1:032x}",
+                measures={"input_tokens": 17},
+                **change,
+            )
+            if "sequence" not in change:
+                closing["sequence"] = 3
+            rows.extend([outer(opening), outer(closing)])
+        self.write(*rows)
+        self.assertEqual(self.read()["added"], len(rows))
+        self.assertEqual(
+            self.db.execute(
+                "select count(*), count(result), count(input_tokens) "
+                "from provider_attempt_usage"
+            ).fetchone(),
+            (len(rows) // 2, 0, 0),
+        )
+
+    def test_conflicting_provider_receipts_are_order_independent(self):
+        self.args.service = "llm"
+        end = event(
+            service="llm",
+            operation="provider.chat",
+            provider="openai",
+            model="gpt-6.1-sol",
+            measures={"input_tokens": 12},
+        )
+        start = dict(end, event_name="start", result="started")
+        del start["measures"]
+        conflict = dict(end, model="gpt-6.2-sol")
+        observations = []
+        for index, ordered in enumerate(
+            ((start, end, conflict), (start, conflict, end), (conflict, end, start)),
+            start=1,
+        ):
+            trace_id = f"{index:032x}"
+            records = [
+                dict(record, trace_id=trace_id, event_id=f"{index * 10 + offset:032x}")
+                for offset, record in enumerate(ordered)
+            ]
+            self.write(*(outer(record) for record in records))
+            counts = self.read()
+            self.assertEqual(counts["rejected"], 1)
+            observations.append(
+                self.db.execute(
+                    "select input_tokens from provider_attempt_usage where trace_id=?",
+                    (trace_id,),
+                ).fetchone()
+            )
+        self.assertEqual(observations, [(None,)] * 3)
+        self.db.close()
+        self.db = connect(self.path / "data.sqlite", "local")
+        self.addCleanup(self.db.close)
+        self.assertEqual(self.read()["duplicate"], 2)
+        self.assertEqual(
+            self.db.execute(
+                "select count(*), count(result), count(input_tokens) from provider_attempt_usage"
+            ).fetchone(),
+            (3, 0, 0),
+        )
+        collect.prune(self.db, NOW + timedelta(days=30))
+        self.assertEqual(
+            self.db.execute("select * from disputed_provider_ends").fetchall(), []
+        )
+
+    def test_conflicting_provider_starts_preserve_replay_order_independence(self):
+        self.args.service = "llm"
+        start = event(
+            service="llm",
+            operation="provider.chat",
+            provider="openai",
+            model="gpt-6.1-sol",
+            event_name="start",
+            result="started",
+        )
+        conflict = dict(start, model="gpt-6.2-sol", event_id="5" * 32)
+        end = dict(
+            start,
+            event_name="end",
+            result="success",
+            event_id="6" * 32,
+            measures={"input_tokens": 12},
+        )
+        rows = []
+        for i, ordered in enumerate(
+            ((start, conflict, end), (conflict, start, end)), 1
+        ):
+            trace_id = f"{i:032x}"
+            self.write(
+                *(
+                    outer(
+                        dict(
+                            r, trace_id=trace_id, event_id=f"{i:x}" + r["event_id"][1:]
+                        )
+                    )
+                    for r in ordered
+                )
+            )
+            self.assertEqual(self.read()["rejected"], 1)
+            rows.append(
+                self.db.execute(
+                    "select model,input_tokens from provider_attempt_usage where trace_id=?",
+                    (trace_id,),
+                ).fetchone()
+            )
+        self.assertEqual(rows, [None, None])
+        self.db.close()
+        self.db = connect(self.path / "data.sqlite", "local")
+        self.addCleanup(self.db.close)
+        self.assertEqual(self.read()["duplicate"], 2)
+        self.assertEqual(
+            self.db.execute("select * from provider_attempt_usage").fetchall(), []
+        )
+        self.assertEqual(
+            self.db.execute("select count(*) from disputed_provider_starts").fetchone(),
+            (2,),
+        )
+        collect.prune(self.db, NOW + timedelta(days=30))
+        self.assertEqual(
+            self.db.execute("select * from disputed_provider_starts").fetchall(), []
+        )
+
     def test_replay_collision_privacy_and_bad_event(self):
         good = event()
         self.write(
@@ -146,6 +393,40 @@ class CollectorTest(unittest.TestCase):
         counts = self.read()
         self.assertEqual((counts["added"], counts["rejected"]), (1, len(invalid)))
         self.assertNotIn("private-canary", " ".join(self.db.iterdump()))
+
+    def test_ambiguous_usage_does_not_consume_the_terminal_event(self):
+        self.args.service = "llm"
+        end = event(
+            service="llm",
+            operation="provider.embed",
+            provider="openai",
+            model="openai-embed-3-small",
+            measures={"input_tokens": 7},
+        )
+        start = dict(end, event_id="8" * 32, event_name="start", result="started")
+        del start["measures"]
+        ambiguous = '{"input_tokens": 7, "input_tokens": 900}'
+        row = outer(end)
+        row["message"] = row["message"].replace(json.dumps(end["measures"]), ambiguous)
+        attributes = [
+            {
+                "key": k,
+                "value": ambiguous
+                if k == "measures"
+                else (v if isinstance(v, str) else json.dumps(v)),
+            }
+            for k, v in end.items()
+        ]
+        self.write(
+            outer(start), row, {"timestamp": TS, "attributes": attributes}, outer(end)
+        )
+        self.read()
+        self.assertEqual(
+            self.db.execute(
+                "select input_tokens from provider_attempt_usage"
+            ).fetchall(),
+            [(7,)],
+        )
 
     def test_speech_usage_rejects_unobserved_billing_and_private_fields(self):
         good = event(

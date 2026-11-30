@@ -852,3 +852,57 @@ def test_transcribe_quota_error_marks_only_the_attempt(speech_events, caplog):
     assert speech_events[-1]["measures"] == {"submitted_audio_ms": 0}
     assert "private quota" not in json.dumps(speech_events)
     assert "LimitExceededException" in caplog.text and "private quota" not in caplog.text
+
+
+@pytest.mark.parametrize("failure_at", ["end_input", "read_output"])
+def test_aclose_finishes_if_provider_raises_during_final_flush(speech_events, failure_at):
+    async def scenario():
+        client = _IdlingClient()
+        stream = create_transcription_stream(region="us-east-1", client=client)
+        stream.start()
+        stream.send(b"a" * 640)
+        await drain(stream)
+        current = client.streams[0]
+        current.output_stream.push(_final_event())
+        await drain(stream)
+        calls = []
+
+        async def end_stream():
+            calls.append(1)
+            failure = RuntimeError("provider disconnected during final flush")
+            if failure_at == "end_input":
+                raise failure
+            current.output_stream.raise_next(failure)
+
+        current.input_stream.end_stream = end_stream
+        words = await asyncio.wait_for(stream.aclose(), timeout=0.5)
+        assert [word["text"] for word in words] == ["hello", "world"]
+        assert calls == [1]
+        assert len(client.streams) == 1
+
+    asyncio.run(scenario())
+    assert speech_events[-1]["result"] == "failed"
+    assert speech_events[-1]["measures"] == {"submitted_audio_ms": 20}
+
+
+def test_output_error_racing_last_chunk_delivers_it_once_on_reopen():
+    class ReopeningClient(_LiveClient):
+        async def start_stream_transcription(self, **kwargs):
+            if not self.streams:
+                first = _RaisingStream()
+                self.streams.append(first)
+                return first
+            return await super().start_stream_transcription(**kwargs)
+
+    async def scenario():
+        client = ReopeningClient()
+        stream = create_transcription_stream(region="us-east-1", client=client)
+        stream.start()
+        stream.send(b"a" * 640)
+        await drain(stream)
+        client.streams[0].output_stream.raise_next(RuntimeError("provider closed stream"))
+        stream.send(b"b" * 640)
+        await asyncio.wait_for(stream.aclose(), timeout=0.5)
+        assert [s.input_stream.sent_chunks for s in client.streams] == [[b"a" * 640], [b"b" * 640]]
+
+    asyncio.run(scenario())
