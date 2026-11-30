@@ -181,6 +181,16 @@ class RecordingPersistenceTest(unittest.TestCase):
             (row[:3], signal), (("observed_error", "save.failed", "accepted"), "breach")
         )
         self.write(catalog, [self.end(catalog, "catalog.advance", "confirmed")])
+        with (
+            closing(readonly(self.raw, "local")) as raw,
+            closing(readonly(self.snapshot, "local")) as snap,
+        ):
+            self.assertEqual(
+                evaluate(raw, snap, "synthetic", self.now, 60, 1, 1, 300)["recording"][
+                    0
+                ],
+                "unknown",
+            )
         row, signal = self.state()
         self.assertEqual((row[1], signal), ("save.confirmed", "unknown"))
 

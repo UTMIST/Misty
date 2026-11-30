@@ -127,7 +127,7 @@ The dashboard and recovery alert withdraw coverage for the affected period until
 snapshot reflects the new evidence. Lossy intervals remain visible after rebuilding.
 
 
-A fresh snapshot can still prove a recording failure while one source is down.
+A fresh snapshot can still prove a recording failure while one source is down. When new evidence arrives for a projected recording, the evaluator excludes that recording from the breach thresholds until the next projection.
 Recovery requires a full recent window of verified bot coverage through the
 oldest participating feed’s checkpoint in the snapshot. An unresolved window
 keeps the existing incident open. The collection alert recovers once every required service has a live feed and every

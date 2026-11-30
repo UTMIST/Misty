@@ -14,7 +14,12 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from dashboard_ui import sources
 from recording_view import RUNBOOK
-from recording_coverage import covers, recent_bot_checkpoint
+from recording_coverage import (
+    changed_recordings,
+    covers,
+    recent_bot_checkpoint,
+    snapshot_cursor,
+)
 from project import ENVIRONMENTS, TRAFFIC, iso, parsed, readonly
 
 
@@ -58,7 +63,22 @@ def evaluate(raw, snap, traffic, now, window, minimum, failures, max_age):
     recording = "unknown"
     through = ""
     if fresh_snapshot and count >= minimum and bad >= failures:
-        recording = "breach"
+        after = snapshot_cursor(snap, raw)
+        if after is not None:
+            # New evidence can revise a projected outcome or move its start
+            # cohort. Only unchanged recordings can substantiate this breach.
+            for (trace,) in changed_recordings(raw, after, traffic):
+                row = snap.execute(
+                    """select outcome from attempts where started=1 and traffic=? and trace_id=?
+                       and cohort>=? and cohort<?""",
+                    (traffic, trace, iso(now - duration), iso(now)),
+                ).fetchone()
+                if row:
+                    count -= 1
+                    bad -= row[0] in ("interrupted", "observed_error")
+                    unsettled -= row[0] in ("open", "unconfirmed")
+            if count >= minimum and bad >= failures:
+                recording = "breach"
     elif fresh_snapshot and recording_source and bad + unsettled < failures:
         # Polls trail the clock. Recover against a full recent window ending at
         # the latest common checkpoint captured alongside the recording evidence.
