@@ -231,3 +231,57 @@ def test_sdk_preparation_fails_before_any_send(provider, events, monkeypatch):
         with pytest.raises((ProviderUnavailable, NoCredentialsError)):
             backend.chat(chat())
     assert sent == [] and events == []
+
+
+@pytest.mark.parametrize("tools", [False, True])
+@pytest.mark.parametrize("status", [403, 429])
+def test_converse_http_status_without_modeled_code(events, monkeypatch, tools, status):
+    from src.providers.base import ProviderRateLimited
+
+    receipt = {"message": "quota", "usage": {"inputTokens": 2, "outputTokens": 0}}
+    with adapter("bedrock-converse", [(status, receipt)] * 2, monkeypatch) as (backend, sent):
+        with pytest.raises(ProviderRateLimited if status == 429 else ProviderUnavailable):
+            backend.chat(chat(tools))
+    ends = [row for row in events if row["event_name"] == "end"]
+    assert len(ends) == len(sent) > 0
+    assert all(row["result"] == ("rate_limited" if status == 429 else "failed") for row in ends)
+    assert all(row["measures"] == {"input_tokens": 2, "output_tokens": 0} for row in ends)
+
+
+def test_mantle_shared_http_concurrent_registration_emits_one_span_per_send(events):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, BrokenBarrierError
+
+    # Force a thread switch between deciding to install and publishing the hook.
+    interleave = Barrier(2)
+
+    class InterleavedHooks(list):
+        def append(self, callback):
+            try:
+                interleave.wait(timeout=0.25)
+            except BrokenBarrierError:
+                pass
+            super().append(callback)
+
+    sent = []
+
+    def receive(request):
+        sent.append(request.url.path)
+        return httpx.Response(200, json=payload("bedrock"))
+
+    with httpx.Client(transport=httpx.MockTransport(receive)) as http:
+        http.event_hooks["request"] = InterleavedHooks(http.event_hooks["request"])
+        sdk = AnthropicBedrockMantle(api_key="fixture", aws_region="us-east-1", http_client=http)
+
+        def build():
+            return BedrockClaudeProvider(
+                aws_region="us-east-1", default_model=MODEL, timeout_s=1, client=sdk
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            tasks = [workers.submit(build) for _ in range(2)]
+            providers = [task.result() for task in tasks]
+        for provider in providers:
+            provider.chat(chat())
+    assert len(sent) == 2
+    assert [r["result"] for r in events if r["event_name"] == "end"] == ["success", "success"]

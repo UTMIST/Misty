@@ -162,6 +162,7 @@ Enable speech observations with a reader that accepts `meeting.capture` and
 `provider.speech` from the `meeting` source. To join the bot recording marks, enable
 `RECORDING_TRACE_ENABLED` on the recording bot and shared telemetry on meeting.
 Without a bot parent, meeting still groups its streams under a local capture.
+A live bot session keeps the capture root as the parent of its manual or disconnect-triggered stop.
 Group attempts by their recording parent to investigate concurrent speakers and reopens. Use `submitted_audio_ms`
 to quantify what the SDK accepted from the app. Provider-billed seconds and
 invoice amounts are separate measurements. [Speech usage per stream](../services/meeting/docs/ARCHITECTURE.md#speech-usage-per-stream)

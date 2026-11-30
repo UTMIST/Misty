@@ -5,6 +5,7 @@ credits apply). Never AnthropicAWS / Claude Platform on AWS (Marketplace CCU).
 """
 
 import json
+from threading import Lock
 
 import anthropic
 import httpx
@@ -104,6 +105,9 @@ def _from_mantle_block(value) -> LLMContentBlock:
     raise ValueError("unsupported Mantle content block")
 
 
+_hook_lock = Lock()
+
+
 def _meter_client(sdk, timeout):
     # HTTPX's request hook fires after SigV4 preparation and immediately before
     # a send. The Anthropic middleware runs *inside* the official retry loop,
@@ -117,9 +121,10 @@ def _meter_client(sdk, timeout):
             series.start()
 
     # Install once on a shared transport, including when multiple adapters use it.
-    if not any(getattr(h, "_misty_bedrock_meter", False) for h in http.event_hooks["request"]):
-        before_send._misty_bedrock_meter = True
-        http.event_hooks["request"].append(before_send)
+    with _hook_lock:
+        if not any(getattr(h, "_misty_bedrock_meter", False) for h in http.event_hooks["request"]):
+            before_send._misty_bedrock_meter = True
+            http.event_hooks["request"].append(before_send)
 
     def meter(request, call_next):
         series = sdk_attempts.current(http, "bedrock")

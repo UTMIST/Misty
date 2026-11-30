@@ -714,3 +714,36 @@ test('the audio socket receives the same recording span that marks capture start
   assert.equal(fakes.openStreamCalls[0].opts.trace, trace);
   assert.deepEqual(marks, ['record.saved_requested', 'capture.started']);
 });
+
+test('manual and disconnect stops keep the live recording as their span parent', async () => {
+  const { createMeetingClient } = await import('../src/meeting/meetingClient.js');
+  const { createStopTracer } = await import('../src/meeting/stopTrace.js');
+  for (const manual of [true, false]) {
+    const fakes = makeFakes();
+    const records = [];
+    const beginTrace = createStopTracer({
+      write(line, done) {
+        records.push(JSON.parse(line));
+        done();
+      },
+    });
+    const client = createMeetingClient({
+      baseUrl: 'https://meeting.invalid',
+      apiKey: 'fixture',
+      beginTrace,
+      fetchImpl: async () => ({ ok: true, json: async () => ({ audio_drain: 'confirmed' }) }),
+    });
+    const surface = createMeetingSurface({
+      ...fakes,
+      meetingClient: { ...fakes.meetingClient, stop: client.stop },
+      beginTrace,
+    });
+    await surface.start({ guildId: 'guild', voiceChannel: { id: 'voice' }, textChannel: {} });
+    if (manual) await surface.stop('guild');
+    else await fakes.openStreamOpts[0].onClose();
+    const started = records.find((row) => row.event_name === 'capture.started');
+    const stopping = records.find((row) => row.event_name === 'stop.request');
+    assert.equal(stopping.trace_id, started.trace_id);
+    assert.equal(stopping.parent_span_id, started.span_id);
+  }
+});

@@ -199,6 +199,7 @@ export function createMeetingSurface({
     // actually find the session and tear it down (it keys off sessionId).
     sessions.set(guildId, {
       sessionId,
+      trace,
       stream,
       recorder,
       textChannel,
@@ -318,10 +319,11 @@ export function createMeetingSurface({
             participants: [...session.participants.values()],
           }
         : undefined;
-      const report = await meetingClient.stop(sessionId, {
-        title: name,
-        ...(record ? { record } : {}),
-      });
+      const report = await meetingClient.stop(
+        sessionId,
+        { title: name, ...(record ? { record } : {}) },
+        session.trace,
+      );
       if (report.record) {
         // Independent of the PDF: a failed attachment must not suppress the
         // durable link, and a failed delivery must not fail finalization.

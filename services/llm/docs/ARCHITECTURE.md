@@ -74,6 +74,9 @@ a buffered JSON body of up to 16 KiB. Bedrock metering reads the SDK’s buffere
 response within the existing 1 MiB JSON guard. An unavailable or oversized
 buffer leaves units unknown. A start without an end has unknown usage.
 
+Bedrock Converse treats HTTP 429 and modeled throttling codes as rate limits in
+both chat responses and usage observations.
+
 For collection and usage coverage, see the [measurement catalog](../../../docs/OBSERVABILITY-COLLECTION.md#event-contract-and-measurements).
 
 ## Embedding capability
