@@ -66,11 +66,14 @@ def render_recording(db, raw, view, params, role, base, period, flags, aged):
             for mode, title in [
                 ("record.saved_requested", "Saved Doc, link and PDF"),
                 ("record.pdf_requested", "PDF only"),
+                ("unknown", "Unknown output"),
             ]:
                 rows = db.execute(
                     "select outcome,started,latency_ms,pdf,link from attempts where traffic=? and mode=? and cohort>=? and cohort<?",
                     (traffic, mode, iso(left), iso(right)),
                 ).fetchall()
+                if mode == "unknown" and not rows:
+                    continue
                 started = sum(r["started"] for r in rows)
                 done = sum(r["outcome"] == "complete" for r in rows)
                 delivered = sum(
@@ -95,9 +98,13 @@ def render_recording(db, raw, view, params, role, base, period, flags, aged):
                             covered,
                         ),
                         observed_count(started, covered),
-                        observed_count(delivered, covered),
-                        observed_count(done, covered),
-                        f"{done / started:.1%}" if started and covered else "—",
+                        observed_count(delivered, covered)
+                        if mode != "unknown"
+                        else "—",
+                        observed_count(done, covered) if mode != "unknown" else "—",
+                        f"{done / started:.1%}"
+                        if started and covered and mode != "unknown"
+                        else "—",
                         ms(median),
                         ms(p95),
                         n,

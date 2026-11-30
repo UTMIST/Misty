@@ -178,6 +178,37 @@ class RecordingPersistenceTest(unittest.TestCase):
             ("complete", "link.acknowledged", initial[5], "healthy"),
         )
 
+    def test_bot_confirmed_save_survives_a_later_removal_without_catalog_spans(self):
+        now = self.now - timedelta(seconds=3)
+        self.write(
+            "discord-bot",
+            [
+                dict(self.bot[-1], event_name="save.confirmed", ts=iso(now)),
+                dict(
+                    self.bot[-1],
+                    event_name="save.unavailable",
+                    ts=iso(now + timedelta(seconds=1)),
+                ),
+                dict(
+                    self.bot[-1],
+                    event_name="link.disabled",
+                    ts=iso(now + timedelta(seconds=1)),
+                ),
+            ],
+        )
+        row, signal = self.state()
+        self.assertEqual(
+            row[:5],
+            (
+                "unconfirmed",
+                "save.confirmed",
+                "accepted",
+                "link.disabled",
+                "pdf.posted",
+            ),
+        )
+        self.assertEqual(signal, "unknown")
+
     def test_unrelated_calls_and_disputed_spans_do_not_prove_a_save(self):
         catalog = "documentation-system"
         disputed = self.end(catalog, "catalog.advance", "confirmed")

@@ -14,7 +14,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from dashboard_ui import sources
 from recording_view import RUNBOOK
-from recording_coverage import covers
+from recording_coverage import covers, recent_bot_checkpoint
 from project import ENVIRONMENTS, TRAFFIC, iso, parsed, readonly
 
 
@@ -47,21 +47,14 @@ def evaluate(raw, snap, traffic, now, window, minimum, failures, max_age):
     elif fresh_snapshot and recording_source and bad + unsettled < failures:
         # Polls trail the clock. Recover against a full recent window ending at
         # the latest common checkpoint captured alongside the recording evidence.
-        if snap.execute(
-            "select 1 from sqlite_master where name='recording_windows'"
-        ).fetchone():
-            stamp = snap.execute("""select min(last_end) from (
-                 select max(end) last_end from recording_windows where service='discord-bot'
-                 group by source_id)""").fetchone()[0]
-            if stamp:
-                end = min(now, parsed(generated), parsed(stamp))
-                if now - end <= timedelta(seconds=max_age) and covers(
-                    snap, raw, "discord-bot", end - duration, end, traffic=traffic
-                ):
-                    count, bad, unsettled = observations(end)
-                    through = f" through {iso(end)}"
-                    if count >= minimum and bad + unsettled < failures:
-                        recording = "healthy"
+        end = recent_bot_checkpoint(snap, now, generated, max_age)
+        if end and covers(
+            snap, raw, "discord-bot", end - duration, end, traffic=traffic
+        ):
+            count, bad, unsettled = observations(end)
+            through = f" through {iso(end)}"
+            if count >= minimum and bad + unsettled < failures:
+                recording = "healthy"
     return {
         "collection": (
             "healthy" if healthy and fresh_snapshot else "breach",

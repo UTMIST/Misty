@@ -39,7 +39,10 @@ export function createRecordingProjection() {
       return choices.find((choice) => events.has(choice)) ?? 'unknown';
     }
 
-    const mode = first('record.saved_requested', 'record.pdf_requested');
+    const modes = ['record.saved_requested', 'record.pdf_requested'].filter((mark) =>
+      events.has(mark),
+    );
+    const mode = modes.length === 1 ? modes[0] : 'unknown';
     const stop = first(
       'capture.voice_lost',
       'capture.stream_lost',
@@ -93,7 +96,7 @@ export function createRecordingProjection() {
     if (mode === 'record.saved_requested') {
       // This is historical proof of the save. A bot status read can be stale
       // or unavailable, and later access revocation is a separate operation.
-      if (persistence.has('saved')) save = 'save.confirmed';
+      if (events.has('save.confirmed') || persistence.has('saved')) save = 'save.confirmed';
       if (save === 'save.confirmed' || persistence.has('accepted')) {
         handoff = 'accepted';
       } else if (persistence.has('exhausted')) {
@@ -141,7 +144,6 @@ export function createRecordingProjection() {
       !events.has('capture.end_signal_error') &&
       !events.has('capture.start_denied') &&
       drain === 'confirmed' &&
-      !(events.has('record.saved_requested') && events.has('record.pdf_requested')) &&
       outputs &&
       pdf === 'pdf.posted'
     )

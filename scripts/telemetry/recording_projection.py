@@ -127,14 +127,14 @@ def project_recordings(raw, snap, traffic, cutoff, bot_boot):
                 """select
                min(case when event_name like 'record.%requested' then ts end) requested,
                min(case when event_name='capture.started' then ts end) started,
-               min(case when event_name='capture.start_denied' then ts end) denied,
+               min(case when event_name in ('capture.start_denied','capture.start_failed') then ts end) refused_or_failed,
                min(case when event_name in ('capture.stop_requested','capture.empty_channel') then ts end) stopped,
                min(case when event_name='pdf.posted' then ts end) pdf,
                min(case when event_name in ('link.acknowledged','link.posted') then ts end) link,max(ts) last_seen
                from events where trace_id=? and service='discord-bot' and traffic=? and ts>=?""",
                 (r["trace_id"], traffic, cutoff),
             ).fetchone()
-            cohort = row["started"] or row["requested"] or row["denied"]
+            cohort = row["started"] or row["requested"] or row["refused_or_failed"]
             if not cohort:  # orphan recovery cannot create a second recording
                 continue
             latency = None

@@ -22,10 +22,10 @@ BOT = "12345678-abcd-abcd-abcd-000000000002"
 OTHER = "12345678-abcd-abcd-abcd-000000000003"
 
 
-def wire(name, when, *, drops=0):
+def wire(name, when, *, drops=0, trace="e" * 32):
     record = dict(
         schema="misty.recording.v1",
-        trace_id="e" * 32,
+        trace_id=trace,
         span_id="a" * 16,
         event_name=name,
         ts=iso(when),
@@ -44,7 +44,9 @@ class RecordingCoverage(unittest.TestCase):
         self.db = connect(self.raw, "local")
         self.addCleanup(self.db.close)
 
-    def poll(self, end, rows, *, lower=None, source=BOT, traffic="member"):
+    def poll(
+        self, end, rows, *, lower=None, source=BOT, traffic="member", rolling=False
+    ):
         args = Namespace(
             command="railway",
             service="discord-bot",
@@ -52,7 +54,7 @@ class RecordingCoverage(unittest.TestCase):
             environment_id=ENV,
             service_id=source,
             traffic=traffic,
-            until=iso(end),
+            until=None if rolling else iso(end),
             available_since=iso(lower) if lower else None,
             window_seconds=3600,
             overlap_seconds=0,
@@ -78,11 +80,39 @@ class RecordingCoverage(unittest.TestCase):
                 raw,
                 "local",
                 "overview",
-                {"traffic": traffic, "end": iso(end), "hours": 1},
+                {"traffic": traffic, **({"end": iso(end)} if end else {}), "hours": 1},
                 "lead",
                 now,
                 300,
             )
+
+    def test_rolling_overview_uses_the_last_common_recent_checkpoint(self):
+        # Both actual Railway poll paths stop five seconds behind their clock.
+        # The scheduler can run the two feeds at different offsets each minute.
+        self.poll(T0 + timedelta(minutes=30), [], rolling=True)
+        for minute in range(2):
+            now = T0 + HOUR + timedelta(minutes=minute)
+            earlier = now - timedelta(seconds=10)
+            self.poll(earlier, [], source=OTHER, rolling=True)
+            self.poll(now, [], rolling=True)
+            common = earlier - timedelta(seconds=5)
+            page = self.page(None, now=now)
+            self.assertIn(f'name="end" value="{iso(common)}"', page)
+            self.assertIn("No activity in this period.", page)
+            self.assertNotIn("Selected period coverage is incomplete", page)
+            self.assertIn("Selected period coverage is incomplete", self.page(now))
+
+        with self.assertRaises(collect.ReadFailure):
+            self.poll(
+                now, collect.ReadFailure("read_failed"), source=OTHER, rolling=True
+            )
+        failed = self.page(None, now=now)
+        self.assertIn("Selected period coverage is incomplete", failed)
+        self.poll(now, [], source=OTHER, rolling=True)
+        self.assertIn("No activity in this period.", self.page(None, now=now))
+        stale = self.page(None, now=now + timedelta(minutes=10), rebuild=False)
+        self.assertIn("Selected period coverage is incomplete", stale)
+        self.assertNotIn("No activity in this period.", stale)
 
     def test_periods_before_first_read_through_failure_gap_and_verified_recovery(self):
         first = T0 + HOUR
@@ -159,6 +189,36 @@ class RecordingCoverage(unittest.TestCase):
             "<td>Selected</td><td>PDF only</td><td>1</td><td>0</td><td>0</td><td>0</td><td>—</td>",
             page,
         )
+
+    def test_lost_or_disputed_requested_output_keeps_observed_admissions(self):
+        end = T0 + HOUR
+        at = T0 + timedelta(minutes=4)
+        rows = [
+            wire("capture.started", at, trace="1" * 32),
+            wire("capture.start_denied", at, trace="2" * 32),
+            wire("capture.start_failed", at, trace="3" * 32),
+        ]
+        for mark in (
+            "record.pdf_requested",
+            "record.saved_requested",
+            "capture.started",
+        ):
+            rows.append(wire(mark, at, trace="4" * 32))
+        for mark in ("record.pdf_requested", "capture.started"):
+            rows.append(wire(mark, at, trace="5" * 32))
+        self.assertEqual(self.poll(end, rows)["added"], len(rows))
+        page = self.page(end)
+        self.assertIn(
+            "<td>Selected</td><td>Unknown output</td><td>1</td><td>2</td><td>—</td><td>—</td><td>—</td>",
+            page,
+        )
+        self.assertIn("<td>Selected</td><td>PDF only</td><td>0</td><td>1</td>", page)
+        self.assertIn(
+            "<td>Selected</td><td>Saved Doc, link and PDF</td><td>0</td><td>0</td>",
+            page,
+        )
+        self.assertIn("<td>observed_error</td><td>1</td>", page)
+        self.assertNotIn("<td>Previous</td><td>Unknown output</td>", page)
 
     def test_sibling_outage_still_allows_a_proven_breach_but_cannot_clear_one(self):
         end = T0 + HOUR

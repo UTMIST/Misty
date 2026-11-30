@@ -1,6 +1,8 @@
 """Use coverage from the same collector snapshot as the projected attempts."""
 
-from project import iso
+from datetime import timedelta
+
+from project import iso, parsed
 
 
 def materialize(raw, snap, cutoff):
@@ -39,6 +41,22 @@ def materialize(raw, snap, cutoff):
             (cutoff, cutoff),
         ),
     )
+
+
+def recent_bot_checkpoint(snap, now, generated, max_age):
+    if not snap.execute(
+        "select 1 from sqlite_master where name='recording_windows'"
+    ).fetchone():
+        return None
+    stamp = snap.execute("""select case when count(*)=count(last_end) then min(last_end) end
+        from (select s.source_id,max(w.end) last_end from recording_sources s
+              left join recording_windows w on w.service=s.service and w.source_id=s.source_id
+              where s.service='discord-bot' group by s.source_id)""").fetchone()[0]
+    if stamp:
+        end = min(now, parsed(generated), parsed(stamp))
+        if now - end <= timedelta(seconds=max_age):
+            return end
+    return None
 
 
 def covers(snap, raw, service, left, right, *, traffic=None, duration=None):
