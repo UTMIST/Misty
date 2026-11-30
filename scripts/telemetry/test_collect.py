@@ -676,7 +676,7 @@ class CollectorTest(unittest.TestCase):
             [json.loads(s)["count"] for s in summaries.splitlines()], [1, 1]
         )
         self.assertNotIn(rows[0]["trace_id"], summaries)
-        with sqlite3.connect(self.path / "cli.sqlite") as db:
+        with closing(sqlite3.connect(self.path / "cli.sqlite")) as db:
             self.assertEqual(
                 db.execute("select count(distinct trace_id) from events").fetchone(),
                 (1,),
