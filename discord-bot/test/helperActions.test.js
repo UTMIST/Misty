@@ -86,8 +86,9 @@ function buttonId(messages, label) {
     .find((b) => b.label === label)?.custom_id;
 }
 
-test('mixed mention and name/email removals share private review and execute once', async () => {
+test('mixed mention and name/email removals share private review and execute once', async (t) => {
   const f = fixture();
+  const issueToken = t.mock.method(f.ctx.helperActions, 'add');
   f.message.guildId = 'guild';
   f.message.author.createDM = async () => assert.fail('Thread actions must not open a DM');
   const admin = { id: 'admin', active: true, access_level: 'admin' };
@@ -137,12 +138,15 @@ test('mixed mention and name/email removals share private review and execute onc
   await sendHelperReply(f.send, result, { message: f.message, appContext: f.ctx });
   assert.equal(active.size, 2);
   assert.equal(f.privateMessages.length, 0);
-  assert.doesNotMatch(
-    JSON.stringify(f.publicMessages),
-    /Alex|Sam|Infrastructure|example.org|p1|p2/,
-  );
   const reviewId = buttonId(f.publicMessages, 'Review privately');
-  assert.ok(reviewId);
+  assert.equal(issueToken.mock.callCount(), 1);
+  const issued = issueToken.mock.calls[0].result;
+  assert.match(issued, /^[A-Za-z0-9_-]{24}$/);
+  assert.equal(reviewId, `helper:review:${issued}`);
+  const publicFields = JSON.stringify(f.publicMessages, (key, value) =>
+    key === 'custom_id' && value === reviewId ? 'helper:review' : value,
+  );
+  assert.doesNotMatch(publicFields, /Alex|Sam|Infrastructure|example\.org|p1|p2/);
   const intruder = button(reviewId, 'intruder');
   await f.handlers.interactionCreate(intruder);
   assert.doesNotMatch(JSON.stringify(intruder.replies), /Alex|Sam/);
