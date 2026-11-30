@@ -73,10 +73,14 @@ export function createMeetingDelivery({ records, post, beginTrace }) {
       return { status: 'posted' };
     } catch {
       if (sentMessageId) return { status: 'receipt_pending', persistenceStatus: 'saved' };
+      if (!record || record.meeting_id !== meetingId) {
+        console.warn('Meeting delivery reference unavailable');
+        return { status: 'lookup_failed' };
+      }
       console.warn(`meeting delivery failed: meeting_id=${meetingId}`);
       // A delivery failure never changes persistence state. Preserve any
       // message receipt so retry edits it rather than sending another copy.
-      if (record?.meeting_id === meetingId && record.persistence_status === 'saved') {
+      if (record.persistence_status === 'saved') {
         await records.update(meetingId, 'failed', messageId, trace).catch(() => {});
       }
       return { status: 'failed', persistenceStatus: record?.persistence_status };
@@ -90,7 +94,10 @@ export function createMeetingDelivery({ records, post, beginTrace }) {
         const unfinishedSave =
           result.status === 'pending' &&
           ['pending', 'creating', 'doc_created', 'shared'].includes(result.persistenceStatus);
-        if (unfinishedSave || result.status === 'failed' || result.status === 'receipt_pending') {
+        if (
+          unfinishedSave ||
+          ['failed', 'lookup_failed', 'receipt_pending'].includes(result.status)
+        ) {
           awaitingRecovery.set(meetingId, trace?.traffic);
         } else {
           awaitingRecovery.delete(meetingId);

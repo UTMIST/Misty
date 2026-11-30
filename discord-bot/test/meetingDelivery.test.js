@@ -1,6 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createMeetingDelivery, startMeetingDelivery } from '../src/meeting/meetingDelivery.js';
+import {
+  createMeetingDelivery,
+  startMeetingDelivery,
+  traceMeetingDelivery,
+} from '../src/meeting/meetingDelivery.js';
 import { meetingRecordNotice } from '../src/messages/meeting.js';
 
 function setup(overrides = {}) {
@@ -29,6 +33,24 @@ function setup(overrides = {}) {
   };
   return { record, records, post, posts, updates };
 }
+
+test('catalog lookup failure retries without reporting a Discord failure', async () => {
+  const f = setup();
+  const delivery = createMeetingDelivery(f);
+  const get = f.records.get;
+  f.records.get = async () => {
+    throw new Error('catalog unavailable');
+  };
+  const result = await delivery.deliver('meeting-1');
+  const marks = [];
+  traceMeetingDelivery({ mark: (mark) => marks.push(mark) }, result, 'pending');
+  assert.deepEqual(marks, ['save.pending']);
+  assert.equal(f.posts.length, 0);
+  assert.equal(delivery.hasPendingWork(), true);
+  f.records.get = get;
+  await delivery.poll();
+  assert.equal(f.posts.length, 1);
+});
 
 test('concurrent immediate/recovery deliveries post once and retain a durable receipt', async () => {
   const f = setup();
@@ -252,6 +274,11 @@ test('a missing record stops fast retries and leaves later discovery to the save
   await delivery.poll();
   assert.equal(delivery.hasPendingWork(), false);
   assert.deepEqual(await delivery.poll(), { empty: true });
+  const result = await delivery.deliver('meeting-1');
+  assert.match(
+    meetingRecordNotice({ status: 'saved' }, 'meeting-1', result),
+    /Delivery of its link is unconfirmed/,
+  );
 });
 
 test('a failed listing is not treated as empty and retries after ten minutes', async () => {

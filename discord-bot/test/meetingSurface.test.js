@@ -607,14 +607,16 @@ test('link delivery precedes PDF so attachment failure cannot suppress a saved r
   assert.equal(fakes.notifies.length, 1); // consent only, no false delivery failure
 });
 
-test('failed link delivery reports recovery and still delivers the PDF', async () => {
+test('an unexpected delivery rejection leaves link delivery unconfirmed and still posts the PDF', async () => {
+  const marks = [];
   const fakes = makeFakes({
     stopImpl: async () => ({ record: { status: 'saved' }, pdf_b64: 'p' }),
   });
   const surface = createMeetingSurface({
     ...fakes,
+    beginTrace: () => ({ mark: (mark) => marks.push(mark) }),
     deliverRecord: async () => {
-      throw new Error('Discord denied');
+      throw new Error('delivery outcome unavailable');
     },
   });
   await surface.start({
@@ -625,7 +627,9 @@ test('failed link delivery reports recovery and still delivers the PDF', async (
   });
   assert.equal((await surface.stop('g1')).status, 'stopped');
   assert.equal(fakes.posterCalls.length, 1);
-  assert.match(fakes.notifies.at(-1).content, /saved, but its link could not be delivered/);
+  assert.match(fakes.notifies.at(-1).content, /Delivery of its link is unconfirmed/);
+  assert.ok(marks.includes('save.confirmed'));
+  assert.ok(!marks.some((mark) => mark.startsWith('link.')));
 });
 
 test('a saved recording stops forwarding immediately on a channel move', async () => {

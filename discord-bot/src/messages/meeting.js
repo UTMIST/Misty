@@ -32,11 +32,14 @@ export function meetingRecordNotice(record, meetingId, delivery) {
       '⚠️ The Google Doc record is unavailable; keep the PDF and contact a Misty admin.' + reference
     );
   }
-  if (status === 'saved') {
+  if (status === 'saved' && delivery?.status === 'failed') {
     return (
       '⚠️ The Google Doc is saved, but its link could not be delivered. Misty will retry delivery automatically from the saved meeting reference.' +
       reference
     );
+  }
+  if (status === 'saved') {
+    return 'The Google Doc is saved. Delivery of its link is unconfirmed.' + reference;
   }
   if (status === 'failed') {
     return (

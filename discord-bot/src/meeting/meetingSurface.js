@@ -351,7 +351,8 @@ export function createMeetingSurface({
         try {
           delivery = await deliverRecord?.(sessionId, trace);
         } catch {
-          delivery = { status: 'failed' };
+          // Only a returned delivery outcome can establish a failed attempt.
+          console.warn('Could not confirm meeting link delivery');
         }
         traceMeetingDelivery(trace, delivery, report.record.status);
         const content = meetingRecordNotice(report.record, sessionId, delivery);
