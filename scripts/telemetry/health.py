@@ -137,8 +137,9 @@ def _catalog(db, traffic, end):
     measures_conflict = (
         "measures_conflict_at" if "measures_conflict_at" in fields else "null"
     )
+    refresh_group = "refresh_group" if "refresh_group" in fields else "null"
     jobs = f"""with jobs as (
-      select operation,started,case when {conflict}<:end then {conflict} else ts end as ts,
+      select operation,started,{refresh_group} as refresh_group,case when {conflict}<:end then {conflict} else ts end as ts,
         case when {conflict}<:end then 'unknown' else result end as result,
         case when {conflict}<:end or {measures_conflict}<:end then '{{}}' else measures end as measures
       from health_jobs where traffic=:traffic and ts<:end and operation=:operation
@@ -192,7 +193,9 @@ def _catalog(db, traffic, end):
                 )
             )
     last = db.execute(
-        jobs + "select ts,result,measures from jobs order by ts desc limit 1",
+        jobs
+        + """select *,count(*) over(partition by coalesce(started,ts)) as peers from jobs
+          order by coalesce(started,ts) desc limit 1""",
         dict(bounds, operation="catalog.freshness"),
     ).fetchone()
     if not last:
@@ -200,19 +203,30 @@ def _catalog(db, traffic, end):
             "".join(parts)
             + "<p>No catalog summary received. Current state unknown.</p>"
         )
-    age = _minutes(last["ts"], end)
-    parts.append(
-        f"<p>Catalog summary at {escape(last['ts'])} · {age} min old at period end.</p>"
-    )
+    if last["peers"] > 1:
+        return (
+            "".join(parts)
+            + "<p>Concurrent catalog summaries. Current document state unknown.</p>"
+        )
+    sample_time = last["started"] or last["ts"]
+    age = _minutes(sample_time, end)
+    if last["started"]:
+        parts.append(
+            f"<p>Catalog summary at {escape(sample_time)} · {age} min old at period end.</p>"
+        )
+    else:
+        parts.append(
+            f"<p>Catalog summary ended at {escape(last['ts'])}. Read start unknown.</p>"
+        )
     measures = json.loads(last["measures"])
-    # Guard release schedules the sample. Its terminal may precede or follow
-    # the runner's completion, even when the sample belongs to that run.
-    # Compare the next refresh START with the sample, after its run has ended.
+    # Only this release's own refresh may end during or after its sample.
+    # A different completed run can change the data during the database read.
+    # Its terminal is sufficient evidence even when its start was lost.
     missing_after_refresh = db.execute(
-        """
-        select 1 from health_jobs where operation='catalog.refresh' and traffic=? and started>? and ts<? limit 1
-    """,
-        (traffic, last["ts"], end),
+        f"""select 1 from health_jobs where operation='catalog.refresh'
+          and traffic=? and ts>=? and ts<? and
+          (? is null or {refresh_group} is null or {refresh_group}!=?) limit 1""",
+        (traffic, sample_time, end, last["refresh_group"], last["refresh_group"]),
     ).fetchone()
 
     eligible = measures.get("eligible")
@@ -235,7 +249,12 @@ def _catalog(db, traffic, end):
             "".join(parts)
             + "<p>Incomplete or inconsistent catalog counts. Current document state unknown.</p>"
         )
-    if missing_after_refresh or age >= 65 or last["result"] != "success":
+    if (
+        not last["started"]
+        or missing_after_refresh
+        or age >= 65
+        or last["result"] != "success"
+    ):
         parts.append("<p>Current document state unknown.</p>")
     rows = []
     for name in ("content", "index", "access"):

@@ -13,7 +13,7 @@ def materialize(raw, snap, cutoff):
           service text,operation text,route text,admitted_at text,ended text,result text,latency integer,conflict_at text,latency_conflict_at text);
         create index health_bounds on health_runs(traffic,started);
         create index health_crossings on health_runs(traffic,sealed,started);
-        create table health_jobs(traffic text,operation text,ts text,started text,result text,measures text,conflict_at text,measures_conflict_at text);
+        create table health_jobs(traffic text,operation text,ts text,started text,result text,measures text,conflict_at text,measures_conflict_at text,refresh_group integer);
         create index job_end on health_jobs(traffic,operation,ts);
         create table health_marks(traffic text,ts text,name text,n integer, primary key(traffic,ts,name)) without rowid;
         create table health_resources(service text,observed_at text,cpu_cores real,memory_bytes integer,deployed_at text,
@@ -30,14 +30,18 @@ def materialize(raw, snap, cutoff):
     """,
         (cutoff,),
     )
+    # Refresh cron runs have one root trace. The asynchronous API sample links
+    # back to it through the guard-release request. Keep only a snapshot-local
+    # number in the aggregate database so the UI can compare their intervals.
+    refresh_groups = {}
     for identity, group in groupby(events, key=lambda row: tuple(row[:5])):
-        service, traffic, op, _, _ = identity
+        service, traffic, op, trace, _ = identity
         start = admitted = ended = conflict = result = None
         route = ""
         latency = 0
         latency_conflict = measures_conflict = None
         last = None
-        job_measures = None
+        job_measures = refresh_group = None
         for row in group:
             name, ts, value, elapsed, payload = row[5:]
             last = ts
@@ -49,12 +53,22 @@ def materialize(raw, snap, cutoff):
             elif name == "end":
                 measures = None
                 if op in ("catalog.discovery", "catalog.refresh", "catalog.freshness"):
+                    observation = json.loads(payload)
                     measures = json.dumps(
-                        json.loads(payload).get("measures", {}),
+                        observation.get("measures", {}),
                         sort_keys=True,
                         separators=(",", ":"),
                     )
                 if ended is None:
+                    if op in ("catalog.refresh", "catalog.freshness"):
+                        origin = (
+                            observation.get("link_trace_id", trace)
+                            if op == "catalog.freshness"
+                            else trace
+                        )
+                        refresh_group = refresh_groups.setdefault(
+                            (traffic, origin), len(refresh_groups) + 1
+                        )
                     ended, result, latency, job_measures = ts, value, elapsed, measures
                 else:
                     if value != result and conflict is None:
@@ -74,7 +88,7 @@ def materialize(raw, snap, cutoff):
                 )
         if job_measures is not None:
             snap.execute(
-                "insert into health_jobs values(?,?,?,?,?,?,?,?)",
+                "insert into health_jobs values(?,?,?,?,?,?,?,?,?)",
                 (
                     traffic,
                     op,
@@ -84,6 +98,7 @@ def materialize(raw, snap, cutoff):
                     job_measures,
                     conflict,
                     measures_conflict,
+                    refresh_group,
                 ),
             )
         if not start:

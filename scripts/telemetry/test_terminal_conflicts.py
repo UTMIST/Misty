@@ -166,6 +166,97 @@ class TerminalConflictsTest(unittest.TestCase):
             )
             self.assertEqual([(r["result"], r["n"]) for r in rows], [("unknown", 1)])
 
+    def test_delayed_freshness_uses_its_refresh_lineage_and_observed_terminals(self):
+        service = "documentation-system"
+        first = span("catalog.refresh", service)
+        other = span("catalog.refresh", service)
+        sample = dict(
+            span("catalog.freshness", service),
+            link_trace_id=first["trace_id"],
+            link_span_id="a" * 16,  # the guard-release HTTP span inside this run
+        )
+        measures = {
+            "eligible": 2,
+            "content_current": 1,
+            "content_unknown": 0,
+            "index_current": 1,
+            "index_unknown": 0,
+            "access_current": 2,
+            "access_unknown": 0,
+        }
+        wire = [
+            event(first, "start", "started", 0),
+            event(sample, "start", "started", 2),
+            event(first, "end", "drained", 4, 4000),
+            event(sample, "end", "success", 5, 3000, measures=measures),
+        ]
+        with (
+            TemporaryDirectory() as d,
+            closing(connect(Path(d) / "raw", "local")) as db,
+        ):
+
+            def page():
+                with closing(sqlite3.connect(":memory:")) as snap:
+                    snap.row_factory = sqlite3.Row
+                    materialize(db, snap, iso(START))
+                    return _catalog(snap, "synthetic", iso(NOW))
+
+            self.assertEqual(ingest(db, d, *reversed(wire))["added"], len(wire))
+            self.assertNotIn("Current document state unknown", page())
+            # Another run finished while the prior run's read was in flight.
+            # Its start was lost. The old sample cannot attest the intervening run.
+            terminal = event(other, "end", "drained", 4, 1000)
+            self.assertEqual(ingest(db, d, terminal)["added"], 1)
+            self.assertIn("Current document state unknown", page())
+            self.assertEqual(
+                ingest(db, d, event(other, "start", "started", 3))["added"], 1
+            )
+            self.assertIn("Current document state unknown", page())
+            fresh = dict(
+                sample,
+                trace_id=uuid4().hex,
+                span_id=uuid4().hex[:16],
+                link_trace_id=other["trace_id"],
+            )
+            self.assertEqual(
+                ingest(
+                    db,
+                    d,
+                    event(fresh, "start", "started", 6),
+                    event(fresh, "end", "success", 7, 1000, measures=measures),
+                )["added"],
+                2,
+            )
+            self.assertNotIn("Current document state unknown", page())
+
+            # A late terminal from an older, superseded read must not obscure
+            # the successful newer sample. Equal start times remain ambiguous.
+            stale = span("catalog.freshness", service)
+            ingest(
+                db,
+                d,
+                event(stale, "start", "started", 1),
+                event(stale, "end", "incomplete", 8, 7000),
+            )
+            self.assertNotIn("Current document state unknown", page())
+            tied = span("catalog.freshness", service)
+            ingest(
+                db,
+                d,
+                event(tied, "start", "started", 6),
+                event(tied, "end", "success", 8, 2000, measures=measures),
+            )
+            self.assertIn("Concurrent catalog summaries", page())
+            self.assertNotIn("<td>index</td>", page())
+            missing_start = span("catalog.freshness", service)
+            ingest(
+                db,
+                d,
+                event(missing_start, "end", "success", 9, 1000, measures=measures),
+            )
+            self.assertIn("Current document state unknown", page())
+            self.assertIn("Current at sample", page())
+
     def test_old_snapshot_keeps_serving_undisputed_catalog_jobs(self):
         with closing(sqlite3.connect(":memory:")) as old:
             old.row_factory = sqlite3.Row

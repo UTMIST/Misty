@@ -177,9 +177,12 @@ cancellations and unknown outcomes still count toward total searches.
 Select background traffic for scheduled catalog runs. The catalog measures content,
 index and access in one read after guard release. A newer release can supersede a
 slow pending sample. A failed, superseded or skipped read supplies no counts.
-The view reports the UTC sample time and its age at period end. An absent or failed
-sample, a sample at least 65 minutes old on the hourly schedule, or a newer
-finished run with no sample leaves current document state unknown. Incomplete
+The view reports the UTC start of the latest finished sample and its age at period
+end. A distinct refresh finishing during or after that read leaves current
+state unknown until a newer sample arrives. The sample's own guard release
+can finish in either order. A missing start, tied sample times, a failed
+sample or a sample at least 65 minutes old also leaves current state unknown.
+Rebuild older snapshots to recover run correlation from retained receipts. Incomplete
 counter sets or a current-plus-unknown count above the eligible population also
 leave the document state unknown. Last clean scan
 and last clean refresh remain identifiable after subsequent partial or failed runs.

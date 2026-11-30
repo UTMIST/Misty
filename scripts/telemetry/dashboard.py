@@ -59,6 +59,19 @@ def report_page(db, raw, env, view, params, role, now, stale):
         or end <= now - RETENTION
     ):
         raise ValueError("invalid period or traffic")
+    generated = db.execute("select value from meta where key='generated'").fetchone()[0]
+    aged = not -60 <= (now - parsed(generated)).total_seconds() <= stale
+    recording = "recording" in FEATURES and (
+        view in ("overview", "component") or view.startswith("attempt/")
+    )
+    flags = sources(raw, now, stale) if recording else ()
+    if view == "overview" and recording and not params.get("end") and not aged:
+        from recording_coverage import recent_bot_checkpoint
+
+        if any(
+            r["service"] == "discord-bot" and status == "Current" for r, status in flags
+        ):
+            end = recent_bot_checkpoint(db, now, generated, stale) or end
     retention_floor = now - RETENTION
     previous_full = end - timedelta(hours=2 * hours)
     start = max(end - timedelta(hours=hours), retention_floor)
@@ -66,8 +79,6 @@ def report_page(db, raw, env, view, params, role, now, stale):
     period = Period(traffic, hours, start, end, previous, retention_floor)
     q = period.query
     base = "/" + env + "/"
-    generated = db.execute("select value from meta where key='generated'").fetchone()[0]
-    aged = not -60 <= (now - parsed(generated)).total_seconds() <= stale
 
     def options(choices, selected):
         return "".join(
@@ -130,14 +141,10 @@ def report_page(db, raw, env, view, params, role, now, stale):
             stale,
             source_db=raw,
         )
-    elif "recording" in FEATURES and (
-        view in ("overview", "component") or view.startswith("attempt/")
-    ):
+    elif recording:
         from recording_view import render_recording
 
-        body += render_recording(
-            db, raw, view, params, role, base, period, sources(raw, now, stale), aged
-        )
+        body += render_recording(db, raw, view, params, role, base, period, flags, aged)
     else:
         raise LookupError
     return body + '<script defer src="/' + env + '/ui.js"></script></main>'
