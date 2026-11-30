@@ -253,9 +253,11 @@ def pull(db, args, now):
             start = covered_from - timedelta(seconds=args.overlap_seconds)
         else:
             start = now - RETENTION
-        # Use the same millisecond boundaries locally and in the Railway query.
-        start = utc(iso(max(start, floor)))
-        end = utc(iso(end))
+        start = max(start, floor)
+        if args.command == "railway":
+            # Match the millisecond boundaries actually sent to Railway.
+            start = utc(iso(start))
+            end = utc(iso(end))
         if start > end:
             raise ValueError("end precedes the start of this source")
         if args.command == "railway" and prior and end < prior:

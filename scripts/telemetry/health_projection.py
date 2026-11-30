@@ -166,6 +166,6 @@ def materialize(raw, snap, cutoff):
             "insert into health_resources values(?,?,?,?,?)",
             raw.execute(
                 "select service,observed_at,cpu_cores,memory_bytes,deployed_at from railway_samples where observed_at>=?",
-                (cutoff,),
+                (cutoff.removesuffix("Z"),),
             ),
         )

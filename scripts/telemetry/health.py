@@ -301,16 +301,19 @@ def _resources(db, start, end, previous_start):
             + "<p>No resource samples imported. CPU, memory and deployment time unknown.</p>"
         )
     rows = []
+    # Without the trailing Z, an exact millisecond sorts before later samples
+    # in that millisecond, including rows written by the older importer.
     for period, left, right in (
         ("Current", start, end),
         ("Previous", previous_start, start),
     ):
         for service, last, n, cpu, mem, deploy in db.execute(
             """
-            select service,max(observed_at),count(*),avg(cpu_cores),max(memory_bytes),max(deployed_at)
+            select service,max(rtrim(observed_at,'Z')) || 'Z',count(*),avg(cpu_cores),max(memory_bytes),
+                   max(rtrim(deployed_at,'Z')) || 'Z'
             from health_resources where observed_at>=? and observed_at<? group by service order by service
         """,
-            (left, right),
+            (left.removesuffix("Z"), right.removesuffix("Z")),
         ):
             rows.append(
                 (

@@ -473,6 +473,45 @@ class HealthTest(unittest.TestCase):
             self.page(),
         )
 
+    def test_distinct_resource_samples_within_one_millisecond_reach_the_dashboard(self):
+        base = self.start
+        observations = [
+            (base - timedelta(microseconds=1), 8),
+            (base, 1),
+            (base + timedelta(microseconds=321), 3),
+            (END - timedelta(milliseconds=1), 3),
+            (END - timedelta(microseconds=1), 5),
+            (END, 20),
+        ]
+        data = StringIO()
+        writer = csv.writer(data)
+        writer.writerow(FIELDS)
+        for stamp, cpu in observations:
+            writer.writerow(
+                [
+                    "local",
+                    "gateway",
+                    stamp.isoformat(),
+                    cpu,
+                    cpu * 1048576,
+                    stamp.isoformat(),
+                ]
+            )
+        for _ in range(2):
+            data.seek(0)
+            import_samples(self.db, "local", data, END)
+        page = self.page()
+        latest = "2026-11-20T13:59:59.999999Z"
+        self.assertIn(
+            f"<td>Current</td><td>gateway</td><td>4</td><td>3.000</td><td>5.0</td><td>{latest}</td><td>0</td><td>{latest}</td>",
+            page,
+        )
+        self.assertIn("<td>Previous</td><td>gateway</td><td>1</td><td>8.000</td>", page)
+        prune(self.db, base + RETENTION)
+        self.assertEqual(
+            self.db.execute("select count(*) from railway_samples").fetchone()[0], 5
+        )
+
     def test_resource_import_is_atomic_replay_safe_and_bound_to_environment(self):
         def data(rows):
             stream = StringIO()
@@ -498,6 +537,8 @@ class HealthTest(unittest.TestCase):
             (0, "staging"),
             (1, "private-member"),
             (2, iso(END + timedelta(seconds=2))),
+            (2, "0001-01-01T00:00:00+01:00"),
+            (5, "9999-12-31T23:59:59-01:00"),
             (3, "NaN"),
             (4, -1),
             (5, iso(END + timedelta(seconds=2))),

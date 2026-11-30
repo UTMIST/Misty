@@ -262,7 +262,9 @@ environment,service,observed_at,cpu_cores,memory_bytes,deployed_at
 local,gateway,2026-11-27T17:00:00.000Z,0.12,104857600,2026-11-27T16:30:00.000Z
 ```
 
-`observed_at` is the source observation time with timezone. `cpu_cores` is
+`observed_at` is the source observation time with timezone. Observations and
+deployment times retain microsecond precision. The dashboard displays period
+boundaries in milliseconds. `cpu_cores` is
 cores in use, with 1.0 meaning one full core. Convert memory to bytes before
 import. Use the actual deployment timestamp, or leave the last field empty.
 Supply exactly one service-level observation per sample time. Select the environment

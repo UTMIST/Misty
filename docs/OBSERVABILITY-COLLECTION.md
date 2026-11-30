@@ -195,7 +195,8 @@ python3 -m unittest discover -s scripts/telemetry -p test_collect.py
 ```
 
 Import treats each input file as a trusted, complete transport window through its
-target end. Supply `--until` when replaying a bounded historical export.
+target end. An explicit `--until` includes receipts at that instant, down to
+microseconds. Railway polls use the millisecond boundaries sent to its API.
 Unknown application logs are ignored in memory. Unsupported schemas or malformed
 recognized events increment rejects. Keep local replays on a separate volume.
 [Example and expected outcomes](../scripts/telemetry/fixtures/recording-v1.json)

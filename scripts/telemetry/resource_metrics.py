@@ -7,7 +7,7 @@ import math
 from pathlib import Path
 import re
 
-from store import ENVIRONMENTS, RETENTION, SERVICES, connect, iso, utc
+from store import ENVIRONMENTS, RETENTION, SERVICES, connect, utc
 
 FIELDS = [
     "environment",
@@ -22,6 +22,12 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS railway_samples(
     memory_bytes INTEGER NOT NULL, deployed_at TEXT, PRIMARY KEY(service,observed_at))"""
 
 
+def sample_timestamp(stamp):
+    # Preserve the existing key for millisecond observations and their replays.
+    precision = "microseconds" if stamp.microsecond % 1000 else "milliseconds"
+    return stamp.isoformat(timespec=precision).replace("+00:00", "Z")
+
+
 def import_samples(db, env, stream, now):
     stored_env = db.execute("select value from meta where key='environment'").fetchone()
     if not stored_env or stored_env[0] != env:
@@ -32,7 +38,10 @@ def import_samples(db, env, stream, now):
     oldest = now - RETENTION
     with db:
         db.execute(SCHEMA)
-        db.execute("delete from railway_samples where observed_at < ?", (iso(oldest),))
+        db.execute(
+            "delete from railway_samples where rtrim(observed_at,'Z') < ?",
+            (sample_timestamp(oldest).removesuffix("Z"),),
+        )
         count = 0
         for count, row in enumerate(rows, 1):
             if count > 10000:
@@ -56,7 +65,13 @@ def import_samples(db, env, stream, now):
                 or memory >= 2**63
             ):
                 raise ValueError("invalid resource sample")
-            values = (service, iso(stamp), cpu, memory, iso(deploy) if deploy else None)
+            values = (
+                service,
+                sample_timestamp(stamp),
+                cpu,
+                memory,
+                sample_timestamp(deploy) if deploy else None,
+            )
             previous = db.execute(
                 "select cpu_cores,memory_bytes,deployed_at from railway_samples where service=? and observed_at=?",
                 values[:2],

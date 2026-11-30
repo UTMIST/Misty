@@ -18,8 +18,8 @@ import unittest
 from urllib.parse import urlsplit
 
 from dashboard import load_access
-from project import FEATURES
-from store import connect, insert, iso
+from project import FEATURES, prune_snapshot
+from store import RETENTION, connect, insert, iso, prune
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = Path("scripts/telemetry")
@@ -124,6 +124,39 @@ def get(url, path, auth=True):
 
 
 class DashboardHostTests(unittest.TestCase):
+    def test_retention_keeps_resource_samples_at_and_after_the_cutoff(self):
+        cutoff = datetime(2026, 11, 20, tzinfo=timezone.utc)
+        now = cutoff + RETENTION
+        times = [
+            "2026-11-19T23:59:59.999999Z",
+            iso(cutoff),
+            "2026-11-20T00:00:00.000001Z",
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            for table in ("railway_samples", "health_resources"):
+                with self.subTest(table=table):
+                    path = Path(folder) / table
+                    with closing(connect(path, "local")) as db:
+                        db.execute(f"create table {table}(observed_at text)")
+                        db.executemany(
+                            f"insert into {table} values(?)", [(t,) for t in times]
+                        )
+                        db.execute(
+                            "insert into meta values('generated', ?)", (iso(now),)
+                        )
+                        db.commit()
+                        if table == "railway_samples":
+                            prune(db, now)
+                        else:
+                            prune_snapshot(path, "local", now)
+                        self.assertCountEqual(
+                            [
+                                r[0]
+                                for r in db.execute(f"select observed_at from {table}")
+                            ],
+                            times[1:],
+                        )
+
     def test_access_rejects_public_file_link_and_fifo(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
