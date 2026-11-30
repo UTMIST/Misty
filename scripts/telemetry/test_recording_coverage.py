@@ -258,23 +258,32 @@ class RecordingCoverage(unittest.TestCase):
         end = T0 + HOUR
         at = T0 + timedelta(minutes=1)
         rows = []
-        for i, stamp in enumerate(
-            (
-                iso(at),
-                at.strftime("%Y-%m-%dT%H:%M:%S.000+00"),
-                (at - timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M:%S.000-05"),
-                at.strftime("%Y%m%dT%H%M%S.000+0000"),
-            ),
-            start=1,
-        ):
+        stamps = (
+            iso(at),
+            "2026-11-20T12:01:00.000+00",
+            "2026-11-20T07:01:00.000-05",
+            "20261120T120100.000+0000",
+            "2026-11-20 1201+00:00",
+            "20261120 12:01:00,000000123+00:00",
+            "2026-W47-5T12:01:00.00+00:00",
+            "2026-11-20 12:01:31.125+00:00:31.125",
+        )
+        for i, stamp in enumerate(stamps, start=1):
             for mark in ("record.pdf_requested", "capture.start_denied"):
                 row = wire(mark, at, trace=f"{i:032x}")
+                row["timestamp"] = stamp
                 row["message"] = json.dumps(dict(json.loads(row["message"]), ts=stamp))
                 rows.append(row)
         counts = self.poll(end, rows)
         self.assertEqual(counts["added"], len(rows))
+        self.assertEqual(
+            self.db.execute("select distinct ts, received_at from events").fetchall(),
+            [(iso(at), iso(at))],
+        )
         page = self.page(end)
-        self.assertIn("<td>Selected</td><td>PDF only</td><td>4</td><td>0</td>", page)
+        self.assertIn(
+            f"<td>Selected</td><td>PDF only</td><td>{len(stamps)}</td><td>0</td>", page
+        )
 
     def test_denial_is_observed_separately_from_started_and_completion(self):
         end = T0 + HOUR
