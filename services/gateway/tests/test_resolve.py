@@ -50,6 +50,13 @@ def test_resolves_discord_id():
     assert r.status_code == 200 and r.json() == {"discord_id": "42"}
 
 
+def test_resolver_rejects_trailing_slash_without_redirect():
+    client = TestClient(create_app(), follow_redirects=False)
+    response = client.get("/v1/resolve/discord/octocat/")
+    assert response.status_code == 404
+    assert "location" not in response.headers
+
+
 def test_login_not_found_404():
     c, h = _client(FakeDir(person=None))
     assert c.get("/v1/resolve/discord/ghost", headers=h).status_code == 404

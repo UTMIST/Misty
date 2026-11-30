@@ -25,6 +25,7 @@ def create_app() -> FastAPI:
         version="0.1.0",
         description="External API gateway.",
         docs_url="/docs",
+        redirect_slashes=False,
         lifespan=lifespan,
     )
     # Order matters, and add_middleware prepends: the last one added is the
