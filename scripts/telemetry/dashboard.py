@@ -15,14 +15,22 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from store import RETENTION
-from project import ENVIRONMENTS, TRAFFIC, FEATURES, iso, parsed, readonly
+from project import (
+    ENVIRONMENTS,
+    TRAFFIC,
+    FEATURES,
+    iso,
+    parsed,
+    readonly,
+    snapshot_generated_at,
+)
 from dashboard_ui import DETAIL_ROLES, Period, esc, link, sources
 
 CLIENT = b"""const loading = document.querySelector('#loading');
 function pending() {if(loading) loading.hidden=false;}
 document.addEventListener('submit',pending);
 document.addEventListener('click',e=>{if(e.target.closest('a')?.origin===location.origin) pending();});
-if(!new URLSearchParams(location.search).has('end')) setTimeout(()=>location.reload(),60000);
+if(!new URLSearchParams(location.search).get('end')) setTimeout(()=>location.reload(),60000);
 """
 NAV = (
     ("recording", "overview", "Recordings"),
@@ -59,8 +67,8 @@ def report_page(db, raw, env, view, params, role, now, stale):
         or end <= now - RETENTION
     ):
         raise ValueError("invalid period or traffic")
-    generated = db.execute("select value from meta where key='generated'").fetchone()[0]
-    aged = not -60 <= (now - parsed(generated)).total_seconds() <= stale
+    generated = snapshot_generated_at(db)
+    aged = not -60 <= (now - generated).total_seconds() <= stale
     recording = "recording" in FEATURES and (
         view in ("overview", "component") or view.startswith("attempt/")
     )
@@ -108,6 +116,8 @@ def report_page(db, raw, env, view, params, role, now, stale):
         + '</select></label><label>Period (hours)<select name="hours">'
         + options((1, 6, 24, 168), hours)
         + '</select></label><label>End (UTC)<input name="end" value="'
+        + (esc(iso(end)) if params.get("end") else "")
+        + '" placeholder="'
         + esc(iso(end))
         + '"></label>'
     )
@@ -117,7 +127,7 @@ def report_page(db, raw, env, view, params, role, now, stale):
                 '<input type="hidden" name="' + k + '" value="' + esc(params[k]) + '">'
             )
     filters += "<button>Apply</button></form>"
-    info = f"<p>Compared with {esc(iso(previous))} to {esc(iso(start))}. Snapshot built at {esc(generated)}.</p>"
+    info = f"<p>Selected period ends at {esc(iso(end))}. Compared with {esc(iso(previous))} to {esc(iso(start))}. Snapshot built at {esc(iso(generated))}.</p>"
     body = (
         header
         + '<main><p role="status" id="loading" hidden>Loading observations…</p>'

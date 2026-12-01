@@ -1,6 +1,7 @@
 """Evaluate recording and collector alerts against stored observations."""
 
 import argparse
+from http.client import HTTPException
 import json
 import os
 import re
@@ -8,7 +9,6 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -21,14 +21,12 @@ from recording_coverage import (
     recent_bot_checkpoint,
     snapshot_cursor,
 )
-from project import ENVIRONMENTS, TRAFFIC, iso, parsed, readonly
+from project import ENVIRONMENTS, TRAFFIC, iso, parsed, readonly, snapshot_generated_at
 
 
 def evaluate(raw, snap, traffic, now, window, minimum, failures, max_age):
     health = sources(raw, now, max_age)
-    generated = snap.execute("select value from meta where key='generated'").fetchone()[
-        0
-    ]
+    generated = snapshot_generated_at(snap)
     required = {"discord-bot", "meeting", "documentation-system", "connectors"}
     feeds = [
         (row, status)
@@ -58,7 +56,7 @@ def evaluate(raw, snap, traffic, now, window, minimum, failures, max_age):
     recording_source = any(
         r["service"] == "discord-bot" and s == "Current" for r, s in health
     )
-    fresh_snapshot = -60 <= (now - parsed(generated)).total_seconds() <= max_age
+    fresh_snapshot = -60 <= (now - generated).total_seconds() <= max_age
     duration = timedelta(minutes=window)
 
     def observations(end):
@@ -133,7 +131,7 @@ def discord_send(url):
             {"content": content, "allowed_mentions": {"parse": []}}
         ).encode()
         req = Request(
-            url,
+            url + "?wait=true",
             data=data,
             headers={
                 "Content-Type": "application/json",
@@ -142,8 +140,17 @@ def discord_send(url):
         )
         try:
             with build_opener(NoRedirect()).open(req, timeout=5) as response:
-                return 200 <= response.status < 300
-        except (OSError, HTTPError):
+                if response.status != 200:
+                    return False
+                body = response.read(65537)
+                if len(body) > 65536 or response.length:
+                    return False
+                receipt = json.loads(body)
+                message_id = receipt.get("id") if isinstance(receipt, dict) else None
+                return isinstance(message_id, str) and bool(
+                    re.fullmatch(r"[1-9][0-9]{0,19}", message_id)
+                )
+        except (OSError, HTTPException, ValueError, RecursionError):
             return False
 
     return deliver

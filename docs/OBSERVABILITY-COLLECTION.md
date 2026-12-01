@@ -82,11 +82,13 @@ the reader can only detect expiration at its own retention floor.
 
 On saturation, reduce `--window-seconds` and then `--overlap-seconds` until the
 reader can certify a full page. A window with 200 or more source lines, a response
-over 8 MiB, a timed-out request, invalid provider tags, repeated transport field names or a damaged transport file
+over 8 MiB, an incomplete HTTP body, a timed-out request, invalid provider tags, repeated transport field names or a damaged transport file
 preserves the last committed checkpoint, observations and summary. Errors update
 the source health independently. Overlapping live polls commit their receipts in short
 SQLite transactions after Railway responds. A late read can add evidence while
-preserving a newer checkpoint and health result. A row with a telemetry schema
+preserving a newer checkpoint and health result. If a concurrent success covers
+only the first part of a failed read, the checkpoint advances through that part
+and the failure stays visible until a successful retry. A row with a telemetry schema
 and malformed attributes counts as rejected and makes its read window partial.
 Duplicate JSON fields in a telemetry message also make the window partial. A
 truncated message with a recognizable Misty schema can be recovered from valid
@@ -96,6 +98,9 @@ export with an independently verified bounded window or a reader upgrade. A hard
 process crash can lose the undelivered emitter tail. A successful empty poll
 confirms the reader covered that source window. It cannot certify an idle producer
 was running. Late provider receipts beyond the overlap require a replay import.
+If an older collector rejected a terminal observation that differed only in its
+parent span, replay the retained source log after upgrading and rebuild the
+snapshot to expose the disputed relationship. The call still counts once.
 
 ```sh
 python3 scripts/telemetry/collect.py status --environment staging --db /path/to/private-pilot/events.sqlite
@@ -174,7 +179,7 @@ unknown while preserving any agreed result.
 | Answer, search and login lifecycle from workflow spans | Workflow maintainer | Distinct observed admissions/ends per workflow, downstream attempts per span | Environment, traffic, operation, bounded result/mark | Next poll |
 | Discovery and refresh from runner spans | Catalog maintainer | Run outcomes per ended run, attempted and failed item counts per run | Environment, traffic, runner, bounded measure | Next poll after run |
 | Freshness from catalog.freshness end | Catalog maintainer | Current or unknown eligible items per dimension divided by eligible count | Environment, traffic, content/index/access | After completed inventory |
-| Reader coverage from sources table | William | Seconds since covered time per service, cumulative gap/reject/drop counters | Environment, service, fixed status | Check after each poll. Over 180 seconds is stale. |
+| Reader coverage from sources table | William | Seconds since covered time per service, cumulative gap/reject/drop counters | Environment, service, fixed status | Check after each poll. Over 180 seconds old or more than 60 seconds ahead of the reader clock is stale. |
 
 `events` contains private attempt detail. `summaries` counts shared span ends
 once. It stores hours in UTC and has no trace IDs. `sources.checkpoint` and

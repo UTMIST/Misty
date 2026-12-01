@@ -11,7 +11,7 @@ from importlib import import_module
 from pathlib import Path
 from urllib.parse import quote
 
-from store import RETENTION
+from store import RETENTION, utc
 
 ENVIRONMENTS = ("local", "staging", "production")
 TRAFFIC = ("synthetic", "member", "background")
@@ -36,6 +36,18 @@ def parsed(value):
     if dt.tzinfo is None:
         raise ValueError("UTC offset required")
     return dt
+
+
+def stored_time(value, field):
+    try:
+        return utc(value)
+    except ValueError as exc:
+        raise sqlite3.DatabaseError(f"invalid {field}") from exc
+
+
+def snapshot_generated_at(db):
+    row = db.execute("select value from meta where key='generated'").fetchone()
+    return stored_time(row[0] if row else None, "snapshot generation time")
 
 
 def readonly(path, environment):

@@ -130,6 +130,39 @@ class RecordingPersistenceTest(unittest.TestCase):
             self.assertIn("capture.started", detail)
             return tuple(row), signal
 
+    def test_speech_flush_timeout_preserves_delivery_but_prevents_completion(self):
+        self.write("discord-bot", [dict(self.bot[-1], event_name="link.posted")])
+        self.assertEqual(self.state()[0][0], "complete")
+        flush = self.end("meeting", "meeting.speech_flush", "timed_out")
+        self.write("meeting", [flush])
+        row, alert = self.state()
+        self.assertEqual(
+            (row[0], row[3], row[4], alert),
+            ("observed_error", "link.posted", "pdf.posted", "breach"),
+        )
+        self.write("meeting", [dict(flush, event_id=uuid4().hex, result="success")])
+        row, alert = self.state()
+        self.assertEqual((row[0], alert), ("unconfirmed", "unknown"))
+
+    def test_delivery_clock_cannot_start_before_capture(self):
+        # A backwards producer-clock adjustment leaves the delivery receipts
+        # intact, but wall time cannot measure this stop-to-delivery interval.
+        rows = []
+        for service, envelope in fixture(self.now):
+            item = json.loads(envelope["message"])
+            if service == "discord-bot" and item["trace_id"] == f"{1:032x}":
+                if item["event_name"] == "capture.stop_requested":
+                    item["ts"] = iso(self.now - timedelta(minutes=55))
+                rows.append(item)
+        self.write("discord-bot", rows)
+        build(self.raw, self.snapshot, "local", self.now)
+        with closing(readonly(self.snapshot, "local")) as snap:
+            row = snap.execute(
+                "select outcome,pdf,latency_ms from attempts where trace_id=?",
+                (f"{1:032x}",),
+            ).fetchone()
+            self.assertEqual(tuple(row), ("complete", "pdf.posted", None))
+
     def test_delivery_timing_survives_drain_timeout_only_when_receipts_exist(self):
         # The real stop path returns minutes after a drain timeout and can post the PDF.
         rows = []
@@ -197,6 +230,48 @@ class RecordingPersistenceTest(unittest.TestCase):
             )
         row, signal = self.state()
         self.assertEqual((row[1], signal), ("save.confirmed", "unknown"))
+
+    def check_catalog_state_after_exhaustion(self, event, expected_signal):
+        self.write(
+            "meeting", [self.end("meeting", "meeting.handoff_recovery", "failed")]
+        )
+        row, signal = self.state()
+        self.assertEqual((row[2], signal), ("exhausted", "breach"))
+        self.write("discord-bot", [dict(self.bot[-1], event_name=event)])
+        row, signal = self.state()
+        self.assertEqual((row[1], row[2], signal), (event, "accepted", expected_signal))
+
+    def test_bot_receipt_confirms_pending_save_after_handoff_exhaustion(self):
+        self.write(
+            "meeting", [self.end("meeting", "meeting.handoff_recovery", "failed")]
+        )
+        row, signal = self.state()
+        self.assertEqual((row[2], signal), ("exhausted", "breach"))
+        self.write("discord-bot", [dict(self.bot[-1], event_name="save.accepted")])
+        row, signal = self.state()
+        self.assertEqual(
+            (row[1], row[2], signal), ("save.pending", "accepted", "unknown")
+        )
+
+    def test_uncertain_create_proves_handoff(self):
+        self.check_catalog_state_after_exhaustion("save.uncertain", "unknown")
+
+    def test_unavailable_catalog_record_proves_handoff(self):
+        self.check_catalog_state_after_exhaustion("save.unavailable", "unknown")
+
+    def test_failed_save_proves_handoff_but_keeps_save_breach(self):
+        self.check_catalog_state_after_exhaustion("save.failed", "breach")
+
+    def test_explicit_failure_wins_a_tie_with_unavailable_status(self):
+        self.write(
+            "discord-bot",
+            [
+                dict(self.bot[-1], event_name=event)
+                for event in ("save.failed", "save.unavailable")
+            ],
+        )
+        row, signal = self.state()
+        self.assertEqual((row[1], signal), ("save.failed", "breach"))
 
     def test_lost_discord_reply_withdraws_a_prior_delivery_breach(self):
         # A definite rejection is followed by a retry with a lost reply. A
@@ -336,6 +411,26 @@ class RecordingPersistenceTest(unittest.TestCase):
             link_trace_id=uuid4().hex,
         )
         self.write(service, [start])
+        self.assertEqual(self.state()[0][1], "save.pending")
+
+    def test_disputed_start_receipt_retracts_save_confirmation(self):
+        service = "documentation-system"
+        end = self.end(service, "catalog.advance", "confirmed")
+        start = dict(end, event_name="start", result="started", event_id=uuid4().hex)
+        self.write(service, [start, end])
+        self.assertEqual(self.state()[0][1], "save.confirmed")
+        # A second start receipt disputes the original recording association.
+        self.write(
+            service,
+            [
+                dict(
+                    start,
+                    event_id=uuid4().hex,
+                    link_trace_id=uuid4().hex,
+                    link_span_id=self.bot[0]["span_id"],
+                )
+            ],
+        )
         self.assertEqual(self.state()[0][1], "save.pending")
 
     def test_late_link_correction_invalidates_coverage_for_the_original_recording(self):
@@ -552,6 +647,7 @@ class RecordingPersistenceTest(unittest.TestCase):
                     ts=late,
                     event_name="end",
                     result="success",
+                    parent_span_id=self.bot[0]["span_id"],
                     elapsed_ms=456,
                     event_id=uuid4().hex,
                 ),
@@ -564,7 +660,10 @@ class RecordingPersistenceTest(unittest.TestCase):
             current = tree()
             for call in (duration, outcome, open_call):
                 self.assertIn(cell(call, "—"), current)
-            self.assertIn(cell(delayed, "456 ms"), current)
+            self.assertIn(
+                f"<td>{delayed['span_id']}</td><td>Disputed parent or linked span</td><td>456 ms</td>",
+                current,
+            )
 
         assert_timings()
         build(self.raw, self.snapshot, "local", self.now)

@@ -2,7 +2,7 @@
 
 from datetime import timedelta
 
-from project import iso, parsed
+from project import iso, snapshot_generated_at, stored_time
 
 
 def materialize(raw, snap, cutoff):
@@ -78,8 +78,8 @@ def recent_bot_checkpoint(snap, now, generated, max_age):
         from (select s.source_id,max(w.end) last_end from recording_sources s
               left join recording_windows w on w.service=s.service and w.source_id=s.source_id
               where s.service='discord-bot' group by s.source_id)""").fetchone()[0]
-    if stamp:
-        end = min(now, parsed(generated), parsed(stamp))
+    if stamp is not None:
+        end = min(now, generated, stored_time(stamp, "recording window end"))
         if now - end <= timedelta(seconds=max_age):
             return end
     return None
@@ -112,10 +112,7 @@ def covers(snap, raw, service, left, right, *, traffic=None, duration=None):
     if live != feeds:
         return False
     until = iso(right)
-    if (
-        snap.execute("select value from meta where key='generated'").fetchone()[0]
-        < until
-    ):
+    if snapshot_generated_at(snap) < right:
         return False
     bounds = dict(service=service, traffic=traffic, left=iso(left), right=until)
     if not raw.execute(

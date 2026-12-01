@@ -4,6 +4,7 @@ from argparse import Namespace
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import json
+import sqlite3
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -153,7 +154,10 @@ class RecordingCoverage(unittest.TestCase):
             self.poll(now, [], rolling=True)
             common = earlier - timedelta(seconds=5)
             page = self.page(None, now=now)
-            self.assertIn(f'name="end" value="{iso(common)}"', page)
+            self.assertIn(f'name="end" value="" placeholder="{iso(common)}"', page)
+            self.assertIn(
+                f'name="end" value="{iso(common)}"', self.page(common, now=now)
+            )
             self.assertIn(NO_OBSERVED_ATTEMPTS, page)
             self.assertNotIn("Selected period coverage is incomplete", page)
             self.assertIn("Selected period coverage is incomplete", self.page(now))
@@ -169,6 +173,75 @@ class RecordingCoverage(unittest.TestCase):
         stale = self.page(None, now=now + timedelta(minutes=10), rebuild=False)
         self.assertIn("Selected period coverage is incomplete", stale)
         self.assertNotIn(NO_OBSERVED_ATTEMPTS, stale)
+
+    def test_failed_poll_in_same_minute_withdraws_only_rolling_coverage(self):
+        end = T0 + HOUR
+        self.poll(end, [])
+        self.assertIn(NO_OBSERVED_ATTEMPTS, self.page(end))
+        now = end + timedelta(seconds=15)
+        with self.assertRaises(collect.ReadFailure):
+            self.poll(now, collect.ReadFailure("read_failed"))
+        rolling = self.page(None, now=now, rebuild=False)
+        self.assertIn("Selected period coverage is incomplete", rolling)
+        self.assertNotIn(NO_OBSERVED_ATTEMPTS, rolling)
+        self.assertIn(NO_OBSERVED_ATTEMPTS, self.page(end, now=now, rebuild=False))
+        self.poll(now, [])
+        self.assertIn(NO_OBSERVED_ATTEMPTS, self.page(None, now=now))
+
+    def test_component_rolling_empty_count_requires_current_source(self):
+        end = T0 + HOUR
+        now = end + timedelta(seconds=15)
+        self.poll(end, [], service="meeting")
+        build(self.raw, self.snap, "local", end)
+        with self.assertRaises(collect.ReadFailure):
+            self.poll(now, collect.ReadFailure("read_failed"), service="meeting")
+        with (
+            closing(readonly(self.raw, "local")) as raw,
+            closing(readonly(self.snap, "local")) as snap,
+        ):
+            for pinned in (False, True):
+                params = {"service": "meeting", "operation": "meeting.finalize"}
+                if pinned:
+                    params["end"] = iso(end)
+                page = report_page(
+                    snap, raw, "local", "component", params, "lead", now, 300
+                )
+                selected = page.split("<h3>Selected period</h3>")[1].split(
+                    "<h3>Previous"
+                )[0]
+                self.assertIn(
+                    "0 observed calls"
+                    if pinned
+                    else "Unknown number of observed calls",
+                    selected,
+                )
+
+    def test_invalid_rolling_window_checkpoint_is_a_storage_error(self):
+        end = T0 + HOUR
+        self.poll(end, [])
+        self.assertIn(NO_OBSERVED_ATTEMPTS, self.page(None, now=end))
+        with closing(sqlite3.connect(self.snap)) as db:
+            db.execute("update recording_windows set end='invalid'")
+            db.commit()
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.page(None, now=end, rebuild=False)
+
+    def test_snapshot_generation_offset_uses_the_instant_for_coverage(self):
+        end = T0 + HOUR
+        self.poll(end, [])
+        self.assertIn(NO_OBSERVED_ATTEMPTS, self.page(end))
+        for generated, offset, covered in (
+            (end, -5, True),
+            (end - timedelta(seconds=1), 5, False),
+        ):
+            with self.subTest(offset=offset), closing(sqlite3.connect(self.snap)) as db:
+                stamp = generated.astimezone(
+                    timezone(timedelta(hours=offset))
+                ).isoformat()
+                db.execute("update meta set value=? where key='generated'", (stamp,))
+                db.commit()
+                page = self.page(end, rebuild=False)
+                self.assertEqual(NO_OBSERVED_ATTEMPTS in page, covered)
 
     def test_periods_before_first_read_through_failure_gap_and_verified_recovery(self):
         first = T0 + HOUR

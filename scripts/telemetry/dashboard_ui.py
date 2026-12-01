@@ -6,7 +6,7 @@ from html import escape
 from itertools import groupby
 from urllib.parse import urlencode
 
-from project import iso, parsed
+from project import iso, stored_time
 
 DETAIL_ROLES = {"developer", "admin"}
 
@@ -57,9 +57,11 @@ def sources(db, end, max_age, *, per_feed=False):
         # interval is already counted in the source's historical gaps.
         if r["last_error"] and r["last_error"] != "window_expired":
             return "Read failed"
-        if not r["last_success"]:
+        if r["last_success"] is None:
             return "No successful read"
-        age = (end - parsed(r["last_success"])).total_seconds()
+        age = (
+            end - stored_time(r["last_success"], "source checkpoint")
+        ).total_seconds()
         return "Current" if -60 <= age <= max_age else "Stale"
 
     if per_feed:

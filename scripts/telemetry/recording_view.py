@@ -46,6 +46,19 @@ def render_recording(db, raw, view, params, role, base, period, flags, aged):
         and not aged
     )
 
+    def period_covered(service, name, left, right, current, *, traffic=None):
+        if name == "Selected" and not params.get("end") and not current:
+            return False
+        return covers(
+            db,
+            raw,
+            service,
+            left,
+            right,
+            traffic=traffic,
+            duration=timedelta(hours=period.hours),
+        )
+
     if view == "overview":
         counts = []
         coverage = {}
@@ -53,14 +66,8 @@ def render_recording(db, raw, view, params, role, base, period, flags, aged):
             ("Selected", start, end),
             ("Previous", previous, start),
         ]:
-            covered = covers(
-                db,
-                raw,
-                "discord-bot",
-                left,
-                right,
-                traffic=traffic,
-                duration=timedelta(hours=period.hours),
+            covered = period_covered(
+                "discord-bot", name, left, right, healthy, traffic=traffic
             )
             coverage[name] = covered
             for mode, title in [
@@ -337,15 +344,7 @@ def render_recording(db, raw, view, params, role, base, period, flags, aged):
             n, p50, p95 = percentiles(times)
             count = (
                 str(sum(outcomes.values()))
-                if outcomes
-                or covers(
-                    db,
-                    raw,
-                    service,
-                    left,
-                    right,
-                    duration=timedelta(hours=period.hours),
-                )
+                if outcomes or period_covered(service, name, left, right, current)
                 else "Unknown number of"
             )
             body += (
@@ -398,18 +397,24 @@ def span_tree(rows, db, raw, base, period):
     # The timeline is capped, and a later raw receipt may already supersede
     # the snapshot. Check every retained terminal for each visible shared span.
     shared_keys = [key for key, r in spans.items() if r["operation"] != "recording"]
-    durations = {
-        (trace, span): elapsed
-        for trace, span, elapsed in raw.execute(
-            """select e.trace_id,e.span_id,min(e.elapsed_ms)
-               from json_each(?) v cross join events e
-               where e.trace_id=json_extract(v.value,'$[0]') and e.span_id=json_extract(v.value,'$[1]')
-                 and e.event_name='end' and e.ts>=? and e.traffic in (?,'background')
-               group by e.trace_id,e.span_id
-               having min(e.result)=max(e.result) and min(e.elapsed_ms)=max(e.elapsed_ms)""",
-            (json.dumps(shared_keys), iso(period.retention_floor), period.traffic),
-        )
-    }
+    durations = {}
+    for trace, span, disputed, elapsed in raw.execute(
+        """select e.trace_id,e.span_id,
+                  count(distinct coalesce(e.parent_span_id,''))>1
+                    or count(distinct coalesce(e.link_trace_id,''))>1
+                    or count(distinct coalesce(e.link_span_id,''))>1,
+                  case when count(distinct case when e.event_name='end' then e.result end)=1
+                        and count(distinct case when e.event_name='end' then e.elapsed_ms end)=1
+                       then min(case when e.event_name='end' then e.elapsed_ms end) end
+           from json_each(?) v cross join events e
+           where e.trace_id=json_extract(v.value,'$[0]') and e.span_id=json_extract(v.value,'$[1]')
+             and e.ts>=? and e.traffic in (?,'background') and e.operation!='recording'
+           group by e.trace_id,e.span_id""",
+        (json.dumps(shared_keys), iso(period.retention_floor), period.traffic),
+    ):
+        durations[trace, span] = elapsed
+        if disputed:
+            disputed_parents.add((trace, span))
     # Only link to a component if this snapshot actually lists that specific
     # span in the selected period and traffic class. The raw timeline can lead
     # the snapshot and can also contain late or background recovery work.

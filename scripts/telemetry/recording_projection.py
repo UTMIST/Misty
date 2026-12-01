@@ -149,6 +149,7 @@ def project_recordings(raw, snap, traffic, cutoff, bot_boot):
                 row["started"]
                 and r["mode"] != "unknown"
                 and r["stop"] in ("capture.stop_requested", "capture.empty_channel")
+                and row["stopped"] >= row["started"]
                 and r["pdf"] == "pdf.posted"
                 and all(ts and ts >= row["stopped"] for ts in receipts)
             ):
@@ -157,10 +158,32 @@ def project_recordings(raw, snap, traffic, cutoff, bot_boot):
                     (utc(max(receipts)) - utc(row["stopped"])).total_seconds() * 1000
                 )
             outcome = r["outcome"]
+            last_seen = max(
+                row["last_seen"], r.get("last_persistence") or row["last_seen"]
+            )
+            # A report can be delivered using words retained before a speech failure.
+            # Reconcile each producer span independently so a replay counts once.
+            flush_seen = False
+            if row["started"]:
+                for low, high, stamp in raw.execute(
+                    """select min(result),max(result),max(ts) from events
+                       where trace_id=? and traffic=? and service='meeting'
+                         and operation='meeting.speech_flush' and event_name='end' and ts>=?
+                       group by span_id""",
+                    (r["trace_id"], traffic, cutoff),
+                ):
+                    flush_seen = True
+                    last_seen = max(last_seen, stamp)
+                    if low == high and low in ("timed_out", "failed"):
+                        if outcome != "interrupted":
+                            outcome = "observed_error"
+                    elif low != high and outcome == "complete":
+                        outcome = "unconfirmed"
             if (
                 outcome == "unconfirmed"
                 and row["started"]
                 and r["stop"] == "unknown"
+                and not flush_seen
                 and not r.get("last_persistence")
                 and set(r["events"])
                 <= {
@@ -187,9 +210,7 @@ def project_recordings(raw, snap, traffic, cutoff, bot_boot):
                     r["link"],
                     r["pdf"],
                     latency,
-                    max(
-                        row["last_seen"], r.get("last_persistence") or row["last_seen"]
-                    ),
+                    last_seen,
                     r["handoff"],
                 ),
             )

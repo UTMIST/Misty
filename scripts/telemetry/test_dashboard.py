@@ -3,6 +3,8 @@ import hashlib
 import http.client
 import json
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -397,20 +399,122 @@ class DashboardTests(unittest.TestCase):
                 "unknown",
             )
 
+    def test_refresh_after_filter_submission_keeps_only_rolling_views_live(self):
+        status, script = self.request("/local/ui.js", "lead")
+        self.assertEqual(status, 200)
+        subprocess.run(
+            [
+                "node",
+                "-e",
+                """
+            const assert = require('node:assert/strict');
+            const script = require('node:fs').readFileSync(0, 'utf8');
+            const {runInNewContext} = require('node:vm');
+            for (const [search, rolling] of [
+                ['?hours=6', true],
+                ['?traffic=member&hours=6&end=', true],
+                ['?traffic=member&hours=6&end=2026-11-20T12:00:00Z', false],
+            ]) {
+                const timers = [];
+                let reloads = 0;
+                runInNewContext(script, {
+                    URLSearchParams,
+                    document: {querySelector() { return null; }, addEventListener() {}},
+                    location: {search, reload() { reloads++; }},
+                    setTimeout(callback, delay) { timers.push({callback, delay}); },
+                });
+                assert.deepEqual(timers.map(t => t.delay), rolling ? [60000] : [], search);
+                for (const timer of timers) timer.callback();
+                assert.equal(reloads, Number(rolling), search);
+            }
+            """,
+            ],
+            input=script,
+            text=True,
+            check=True,
+        )
+
+    def test_invalid_snapshot_generation_reports_storage_outage(self):
+        for value in ("bad timestamp", None):
+            with closing(sqlite3.connect(self.snapshot)) as db:
+                if value is None:
+                    db.execute("delete from meta where key='generated'")
+                else:
+                    db.execute(
+                        "update meta set value=? where key='generated'", (value,)
+                    )
+                db.commit()
+            self.assert_storage_outage()
+
+    def test_invalid_collector_checkpoint_reports_storage_outage(self):
+        with closing(sqlite3.connect(self.raw)) as db:
+            db.execute(
+                "update sources set last_success='invalid' where service='discord-bot'"
+            )
+            db.commit()
+        self.assert_storage_outage()
+
+    def assert_storage_outage(self):
+        status, page = self.request("/local/overview", "lead")
+        self.assertEqual(status, 503)
+        self.assertIn("Measurements unavailable", page)
+        conditions = json.loads(
+            subprocess.check_output(
+                [
+                    sys.executable,
+                    str(Path(__file__).with_name("alerts.py")),
+                    "--db",
+                    str(self.raw),
+                    "--snapshot",
+                    str(self.snapshot),
+                    "--state",
+                    str(self.root / "state"),
+                    "--owner",
+                    "fixture",
+                    "--dashboard-url",
+                    "http://127.0.0.1",
+                    "--environment",
+                    "local",
+                    "--traffic",
+                    "synthetic",
+                    "--window-minutes",
+                    "60",
+                    "--min-started",
+                    "1",
+                    "--failure-count",
+                    "1",
+                    "--max-age-seconds",
+                    "300",
+                ]
+            )
+        )
+        self.assertEqual(conditions["collection"][0], "breach")
+        self.assertEqual(conditions["recording"][0], "unknown")
+
     def test_discord_wire_payload_and_failed_delivery(self):
         received = []
-        responses = iter((429, 204, 302, 204))
+        responses = iter(
+            (
+                (429, b""),
+                (204, b""),
+                (200, b"{}"),
+                (200, b'{"id":"123"}'),
+                (302, b""),
+                (200, b'{"id":"456"}'),
+            )
+        )
 
         class Receiver(BaseHTTPRequestHandler):
             def do_POST(self):
                 received.append(
                     json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 )
-                status = next(responses)
+                status, body = next(responses)
                 self.send_response(status)
                 if status == 302:
                     self.send_header("Location", "/other")
                 self.end_headers()
+                self.wfile.write(body)
 
             def log_message(self, *_):
                 pass
@@ -426,7 +530,7 @@ class DashboardTests(unittest.TestCase):
 
             def open(self, req, timeout):
                 # Replace only the final network destination with a local listener.
-                if req.full_url != "https://discord.com/api/webhooks/1/fake":
+                if req.full_url != "https://discord.com/api/webhooks/1/fake?wait=true":
                     raise AssertionError("unexpected destination")
                 local = Request(
                     f"http://127.0.0.1:{server.server_port}/messages",
@@ -452,7 +556,10 @@ class DashboardTests(unittest.TestCase):
                         send=deliver,
                     )
 
-                self.assertEqual(transition("breach"), [("recording", "breach", False)])
+                for _ in range(3):
+                    self.assertEqual(
+                        transition("breach"), [("recording", "breach", False)]
+                    )
                 self.assertEqual(transition("breach"), [("recording", "breach", True)])
                 self.assertEqual(transition("breach"), [])
                 self.assertEqual(
@@ -464,7 +571,7 @@ class DashboardTests(unittest.TestCase):
                 self.assertEqual(
                     transition("healthy"), [("recording", "recovery", True)]
                 )
-        self.assertEqual(len(received), 4)
+        self.assertEqual(len(received), 6)
         self.assertTrue(
             all(
                 r["allowed_mentions"] == {"parse": []}

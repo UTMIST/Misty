@@ -193,7 +193,6 @@ CREATE TABLE IF NOT EXISTS events(
 );
 CREATE INDEX IF NOT EXISTS event_time ON events(ts);
 CREATE INDEX IF NOT EXISTS trace ON events(trace_id,span_id);
-CREATE UNIQUE INDEX IF NOT EXISTS span_start ON events(trace_id,span_id) WHERE event_name='start';
 CREATE TABLE IF NOT EXISTS summaries(
  service TEXT NOT NULL,traffic TEXT NOT NULL,operation TEXT NOT NULL,result TEXT NOT NULL,bucket TEXT NOT NULL,
  count INTEGER NOT NULL,total_ms INTEGER NOT NULL,max_ms INTEGER NOT NULL,latency_count INTEGER NOT NULL,
@@ -227,17 +226,23 @@ def connect(path, env):
         with db:
             bind(db, "environment", env)
             configure_sources(db)
+            # Preserve conflicting start edges for projection and trace inspection.
+            db.execute("drop index if exists span_start")
+            db.execute("""create unique index if not exists span_start_observation on
+                events(trace_id,span_id,coalesce(parent_span_id,''),
+                       coalesce(link_trace_id,''),coalesce(link_span_id,''))
+                where event_name='start'""")
             old = db.execute(
                 "select sql from sqlite_master where name='span_end_observation'"
             ).fetchone()
-            if old and "link_span_id" not in old[0]:
+            if old and "parent_span_id" not in old[0]:
                 db.execute("drop index span_end_observation")
             db.execute("drop index if exists terminal")
             # Canonical payload JSON sorts the measure names; missing and empty
             # measures carry identical evidence.
             db.execute("""create unique index if not exists span_end_observation on
                 events(trace_id,span_id,ts,result,elapsed_ms,coalesce(json_extract(payload,'$.measures'),'{}'),
-                       coalesce(link_trace_id,''),coalesce(link_span_id,''))
+                       coalesce(parent_span_id,''),coalesce(link_trace_id,''),coalesce(link_span_id,''))
                 where event_name='end'""")
             if "latency_count" not in {
                 r[1] for r in db.execute("pragma table_info(summaries)")

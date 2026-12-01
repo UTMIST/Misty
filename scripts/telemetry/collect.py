@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -86,8 +87,12 @@ def railway_rows(args, start, end):
     try:
         with build_opener(NoRedirect()).open(request, timeout=10) as response:
             data = response.read(MAX_BYTES + 1)
-        if len(data) > MAX_BYTES:
-            raise ReadFailure("saturated")
+            if len(data) > MAX_BYTES:
+                raise ReadFailure("saturated")
+            # A bounded HTTPResponse.read can return a short body without raising.
+            # length is the number of Content-Length bytes still outstanding.
+            if response.length:
+                raise ReadFailure("read_failed")
         document = json.loads(data, object_pairs_hook=transport_object)
         if document.get("errors"):
             raise ReadFailure("read_failed")
@@ -105,6 +110,7 @@ def railway_rows(args, start, end):
                 raise ReadFailure("read_failed")
         return rows
     except (
+        HTTPException,
         KeyError,
         RecursionError,
         ValueError,
@@ -375,8 +381,8 @@ def pull(db, args, now):
                 """insert into sources(service,source_id,observed_at,last_error) values(?,?,?,?)
                        on conflict(service,source_id) do update set observed_at=excluded.observed_at,
                        last_error=excluded.last_error where (sources.observed_at is null or sources.observed_at<=excluded.observed_at)
-                       and sources.checkpoint is ?""",
-                (args.service, source_id, observed, error, last),
+                       and (sources.checkpoint is ? or sources.checkpoint < ?)""",
+                (args.service, source_id, observed, error, last, iso(end)),
             )
         raise ReadFailure(error) from None
     finally:
@@ -392,21 +398,25 @@ def status(db, now):
     for service in sorted(set(SERVICES) - seen):
         yield {"service": service, "state": "unknown", "age_seconds": None}
     for row in rows:
-        age = (
-            max(0, int((now - utc(row["last_success"])).total_seconds()))
-            if row["last_success"]
-            else None
-        )
-        if row["last_error"]:
-            state = row["last_error"]
-        elif age is None or age > 180:
-            state = "stale"
-        else:
-            state = "fresh"
+        age = None
+        state = row["last_error"] or "stale"
+        if row["last_success"] is not None:
+            try:
+                age = (now - utc(row["last_success"])).total_seconds()
+            except ValueError:
+                state = "read_failed"
+            else:
+                if not row["last_error"] and -60 <= age <= 180:
+                    state = "fresh"
         holes = db.execute(
             "select count(*) from sequence_gaps where source_id=?", (row["source_id"],)
         ).fetchone()[0]
-        yield dict(row, age_seconds=age, state=state, sequence_gaps=holes)
+        yield dict(
+            row,
+            age_seconds=max(0, int(age)) if age is not None else None,
+            state=state,
+            sequence_gaps=holes,
+        )
 
 
 def main():
