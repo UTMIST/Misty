@@ -10,7 +10,7 @@ def test_generation_is_sent_on_write_and_delete():
 
     def handler(request):
         requests.append(request)
-        return httpx.Response(204)
+        return httpx.Response(200, json={}) if request.method == "PUT" else httpx.Response(204)
 
     directory = HttpGitHubDirectory(
         "https://directory.example",
@@ -32,3 +32,25 @@ def test_directory_dependency_errors_are_not_revocations(status):
     )
     with pytest.raises(GitHubOAuthError, match="directory_unavailable"):
         directory.validate("person", "123")
+
+
+@pytest.mark.parametrize("status", [202, 302, 307, 308])
+@pytest.mark.parametrize("operation", ["verify", "unlink"])
+def test_mutations_fail_on_unexpected_status_without_following_redirects(status, operation):
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(status, headers={"Location": "https://other.example"})
+
+    directory = HttpGitHubDirectory(
+        "https://directory.example",
+        "fake",
+        client=httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True),
+    )
+    with pytest.raises(GitHubOAuthError, match="directory_unavailable"):
+        if operation == "verify":
+            directory.verify("person", "123", 77, "name", "generation")
+        else:
+            directory.unlink("person", "generation")
+    assert len(requests) == 1
