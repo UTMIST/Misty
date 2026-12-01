@@ -235,3 +235,27 @@ def test_existing_team_requires_explicit_adoption_unless_marker_matches_recovery
         == 77
     )
     assert len(posts) == 1
+
+
+@pytest.mark.parametrize("children", [None, {}, "", False])
+def test_inspection_rejects_malformed_child_team_list(children):
+    def handle(request):
+        if request.url.path == "/orgs/UTMIST":
+            return httpx.Response(200, json={"id": 123})
+        if request.url.path == "/teams/77":
+            return httpx.Response(
+                200, json={"id": 77, "organization": {"id": 123}, "slug": "flat", "name": "Flat"}
+            )
+        assert request.url.path == "/orgs/UTMIST/teams/flat/teams"
+        return httpx.Response(200, content=json.dumps(children))
+
+    provider = GitHubTeamsProvider(
+        token="fake",
+        organization_id=123,
+        organization="UTMIST",
+        client=httpx.Client(
+            base_url="https://api.github.com", transport=httpx.MockTransport(handle)
+        ),
+    )
+    with pytest.raises(GitHubTeamError, match="invalid_provider_response"):
+        provider.inspect(77, organization_id=123)

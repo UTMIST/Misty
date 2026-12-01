@@ -100,6 +100,8 @@ class GitHubTeamsProvider:
             if e.code == "not_found":
                 raise GitHubTeamError("inspection_unavailable") from None
             raise
+        if not isinstance(children, list):
+            raise GitHubTeamError("invalid_provider_response")
         if children:
             raise GitHubTeamError("nested_team_unsupported")
         # Enterprise team-sync returns current IdP mappings. A 404 can also mean
