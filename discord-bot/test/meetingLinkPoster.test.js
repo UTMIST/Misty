@@ -2,7 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { MessageFlags, PermissionFlagsBits, PermissionsBitField } from 'discord.js';
 import { makeMeetingLinkPoster } from '../src/adapters/discord/meetingPosts.js';
-import { createMeetingDelivery } from '../src/meeting/meetingDelivery.js';
+import { createMeetingDelivery, traceMeetingDelivery } from '../src/meeting/meetingDelivery.js';
+import { createRecordingProjection } from '../src/meeting/recordingProjection.js';
 import { meetingRecordNotice } from '../src/messages/meeting.js';
 
 function setup(overrides = {}) {
@@ -145,8 +146,7 @@ test('lost receipt plus restart with denied history fails delivery, then recover
   assert.equal(f.record.delivery_status, 'posted');
   assert.equal(f.record.discord_message_id, '101');
   assert.equal(f.sends.length, 1);
-  assert.equal(f.edits.length, 1);
-  assert.deepEqual(f.edits[0].allowedMentions, { parse: [], users: [] });
+  assert.equal(f.edits.length, 0); // The original message still matches the saved record.
 });
 
 test('receipt recovery rechecks the catalog after the bot loses channel access', async () => {
@@ -239,24 +239,141 @@ test('known receipt edits the original message without pinging the requester aga
   const f = setup();
   const post = makeMeetingLinkPoster(f.client);
   const id = await post(f.record);
-  await post({ ...f.record, discord_message_id: id });
+  await post({ ...f.record, discord_message_id: id, title: 'Corrected title' });
   assert.equal(f.sends.length, 1);
   assert.equal(f.edits.length, 1);
   assert.deepEqual(f.edits[0].allowedMentions, { parse: [], users: [] });
 });
 
-test('restart after an ambiguous send recovers recent notification without a catalog receipt', async () => {
+test('an ambiguous Discord write stays eligible until history confirms its receipt', async () => {
   const f = setup();
+  const writes = [];
+  const records = {
+    get: async () => ({ ...f.record }),
+    list: async (status) => (status === f.record.delivery_status ? [f.record] : []),
+    update: async (_id, status, messageId) => {
+      writes.push(status);
+      return Object.assign(f.record, { delivery_status: status, discord_message_id: messageId });
+    },
+  };
+  const projection = createRecordingProjection();
+  let time = 0;
+  const trace = {
+    mark: (event_name) =>
+      projection.observe({
+        event_name,
+        span_id: '1234567890123456',
+        ts: new Date(time++).toISOString(),
+      }),
+  };
+  trace.mark('record.saved_requested');
+  trace.mark('capture.started');
+  const makeWorker = () =>
+    createMeetingDelivery({
+      records,
+      post: makeMeetingLinkPoster(f.client),
+      beginTrace: () => trace,
+    });
   const send = f.channel.send;
+  f.channel.send = async () => {
+    throw Object.assign(new Error('denied'), { status: 403 });
+  };
+  const worker = makeWorker();
+  const denied = await worker.deliver(f.record.meeting_id, trace);
+  traceMeetingDelivery(trace, denied);
+  assert.equal(f.messages.size, 0);
+  assert.equal(projection.report().outcome, 'observed_error');
+  assert.match(
+    meetingRecordNotice(f.record, f.record.meeting_id, denied),
+    /could not be delivered/,
+  );
+
   f.channel.send = async (payload) => {
     await send(payload);
     throw new Error('response lost after Discord accepted');
   };
-  await assert.rejects(() => makeMeetingLinkPoster(f.client)(f.record));
-  const id = await makeMeetingLinkPoster(f.client)(f.record);
-  assert.equal(id, '101');
-  assert.equal(f.sends.length, 1);
-  assert.equal(f.edits.length, 1);
+  const uncertain = await worker.deliver(f.record.meeting_id, trace);
+  traceMeetingDelivery(trace, uncertain);
+  assert.equal(f.messages.size, 1);
+  assert.deepEqual(writes, ['failed', 'pending']);
+  assert.equal(projection.report().link, 'link.uncertain');
+  assert.equal(projection.report().outcome, 'unconfirmed');
+  assert.match(meetingRecordNotice(f.record, f.record.meeting_id, uncertain), /unconfirmed/);
+  assert.equal(worker.hasPendingWork(), true);
+
+  const restarted = makeWorker();
+  await restarted.poll();
+  assert.equal(f.record.discord_message_id, '101');
+  assert.equal(f.messages.size, 1);
+  assert.equal(f.edits.length, 0);
+  assert.equal(f.record.delivery_status, 'posted');
+  assert.equal(projection.report().link, 'link.posted');
+  trace.mark('link.uncertain');
+  assert.equal(projection.report().link, 'link.posted');
+});
+
+test('a timeout or server error can leave a fresh send unconfirmed without a catalog write', async () => {
+  for (const status of [408, 503]) {
+    const f = setup();
+    const writes = [];
+    f.channel.send = async () => {
+      throw Object.assign(new Error('ambiguous'), { status });
+    };
+    const worker = createMeetingDelivery({
+      records: { get: async () => f.record, update: async (...args) => writes.push(args) },
+      post: makeMeetingLinkPoster(f.client),
+    });
+    assert.equal((await worker.deliver(f.record.meeting_id)).status, 'uncertain');
+    assert.equal(worker.hasPendingWork(), true);
+    assert.deepEqual(writes, []);
+    assert.equal(f.record.delivery_status, 'pending');
+  }
+});
+
+test('history confirms a canonical link even when its notice metadata still needs a retry', async () => {
+  const f = setup();
+  const post = makeMeetingLinkPoster(f.client);
+  const id = await post(f.record);
+  f.record.title = 'Updated title';
+  const original = f.messages.get(id);
+  original.edit = async () => {
+    throw Object.assign(new Error('denied'), { status: 403 });
+  };
+  const marks = [];
+  const trace = { mark: (name) => marks.push(name) };
+  const worker = createMeetingDelivery({
+    records: {
+      get: async () => ({ ...f.record }),
+      list: async () => [],
+      update: async (_id, status, messageId) =>
+        Object.assign(f.record, {
+          delivery_status: status,
+          discord_message_id: messageId,
+        }),
+    },
+    post,
+    beginTrace: () => trace,
+  });
+  const result = await worker.deliver(f.record.meeting_id, trace);
+  traceMeetingDelivery(trace, result);
+  assert.deepEqual(marks, ['link.acknowledged', 'save.confirmed']);
+  assert.equal(meetingRecordNotice(f.record, f.record.meeting_id, result), null);
+  assert.equal(worker.hasPendingWork(), true);
+  assert.equal(f.record.discord_message_id, id);
+  original.edit = async (payload) => {
+    original.content = payload.content;
+  };
+  await worker.poll();
+  assert.match(original.content, /Updated title/);
+  assert.equal(f.record.delivery_status, 'posted');
+  assert.equal(f.record.discord_message_id, id);
+  assert.equal(f.messages.size, 1);
+
+  original.content = original.content.replace(f.record.doc_url, 'https://example.invalid');
+  original.edit = async () => {
+    throw Object.assign(new Error('denied'), { status: 403 });
+  };
+  await assert.rejects(() => post(f.record), /denied/);
 });
 
 test('deleted notification can be replaced, but a forbidden fetch never becomes another send', async () => {

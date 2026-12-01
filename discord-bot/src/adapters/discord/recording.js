@@ -1,3 +1,4 @@
+import { PDF_DELIVERY_UNCONFIRMED } from '../../messages/meeting.js';
 import { MessageFlags } from 'discord.js';
 import { authMessages } from '../../messages/auth.js';
 import { renderRecordingAnnouncement } from '../../messages/helperActions.js';
@@ -303,6 +304,11 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
     } else if (result.status === 'error') {
       await reply(
         `Something went wrong stopping the recording in ${describeVoiceChannel(active?.voiceChannel)}. Please try again.`,
+      );
+    } else if (result.status === 'stopped' && result.pdfDelivery === 'uncertain') {
+      await reply(
+        PDF_DELIVERY_UNCONFIRMED,
+        active?.textChannelId === request.textChannel?.id ? PDF_DELIVERY_UNCONFIRMED : null,
       );
     } else if (result.status === 'stopped') {
       await reply(

@@ -33,12 +33,14 @@ const events = new Set([
   'link.acknowledged',
   'link.posted',
   'link.failed',
+  'link.uncertain',
   'link.pending',
   'link.not_attempted',
   'link.disabled',
   'pdf.posting',
   'pdf.posted',
   'pdf.error',
+  'pdf.uncertain',
   'notice.error',
 ]);
 

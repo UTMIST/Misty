@@ -136,7 +136,7 @@ def remove_record(
 
 class Delivery(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    status: Literal["posted", "failed"]
+    status: Literal["posted", "failed", "pending"]
     discord_message_id: str | None = None
 
 
@@ -155,12 +155,21 @@ def delivery(
         raise HTTPException(409, "record is not available for delivery")
     if body.status == "posted" and not body.discord_message_id:
         raise HTTPException(422, "posted delivery requires discord_message_id")
+    changes = {"delivery_status": body.status}
+    if body.status == "pending":
+        # A retry lost its Discord reply. Keep the last known message ID for
+        # recovery and fence any worker that has already committed a receipt.
+        if record.delivery_status not in {"failed", "pending"}:
+            raise HTTPException(409, "delivery is no longer awaiting recovery")
+        if body.discord_message_id and not record.discord_message_id:
+            changes["discord_message_id"] = body.discord_message_id
+        elif record.delivery_status == "pending":
+            return record.public()
+    else:
+        changes["discord_message_id"] = body.discord_message_id
     updated = records.storage.change_meeting(
         record,
-        {
-            "delivery_status": body.status,
-            "discord_message_id": body.discord_message_id,
-        },
+        changes,
         actor=actor,
     )
     if updated is None:

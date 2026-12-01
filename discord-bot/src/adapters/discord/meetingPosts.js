@@ -4,6 +4,12 @@ import { sendDiscordMessage } from './messages.js';
 import { meetingFilename } from '../../meeting/meetingFilename.js';
 import { meetingLinkMessage } from '../../messages/meeting.js';
 
+// The SDK exposes HTTP status on explicit Discord rejections. A timeout,
+// server error or transport exception can follow a committed message.
+function discordRejectedWrite(error) {
+  return error?.status >= 400 && error.status < 500 && error.status !== 408;
+}
+
 /** Post to the recorded destination, recovering a previous notification where possible. */
 export function makeMeetingLinkPoster(client) {
   return async (record) => {
@@ -68,23 +74,36 @@ export function makeMeetingLinkPoster(client) {
         (item) => item.author.id === client.user.id && item.content.endsWith(marker),
       );
     }
-    if (message) {
-      if (message.author.id !== client.user.id || !message.content.endsWith(marker)) {
-        throw new Error('meeting notification receipt mismatch');
-      }
-      await message.edit({
-        ...meetingLinkMessage(record, { editing: true }),
-        flags: MessageFlags.SuppressEmbeds,
-      });
-    } else {
-      message = await channel.send({
-        ...meetingLinkMessage(record),
-        flags: MessageFlags.SuppressEmbeds,
-        nonce: createHash('sha256').update(record.meeting_id).digest('hex').slice(0, 25),
-        enforceNonce: true,
-      });
+    if (message && (message.author.id !== client.user.id || !message.content.endsWith(marker))) {
+      throw new Error('meeting notification receipt mismatch');
     }
-    return message.id;
+    const payload = meetingLinkMessage(record, { editing: Boolean(message) });
+    if (message && message.content === payload.content) return message.id;
+    // Older notices may need their title or audience label refreshed even
+    // though members already received the canonical link for this recording.
+    const existingLink = message?.content
+      .split('\n')
+      .includes(`Saved Google Doc with minutes and the full transcript: <${record.doc_url}>`);
+    try {
+      if (message) {
+        await message.edit({
+          ...payload,
+          flags: MessageFlags.SuppressEmbeds,
+        });
+      } else {
+        message = await channel.send({
+          ...payload,
+          flags: MessageFlags.SuppressEmbeds,
+          nonce: createHash('sha256').update(record.meeting_id).digest('hex').slice(0, 25),
+          enforceNonce: true,
+        });
+      }
+      return message?.id ?? null;
+    } catch (error) {
+      if (existingLink) return { refreshPending: true, messageId: message.id };
+      if (discordRejectedWrite(error)) throw error;
+      return null;
+    }
   };
 }
 
@@ -112,12 +131,20 @@ export function makeAttachmentPoster() {
       // any path that couldn't resolve one) => post unaddressed rather than
       // dropping the minutes.
       const content = requesterId ? `<@${requesterId}> 📄 Meeting minutes` : '📄 Meeting minutes';
-      // Deliberately NOT swallowed. The service session is destroyed the moment
-      // it responds, so if this send fails the minutes are gone for good --
-      // reporting success would tell the user "minutes will post here shortly"
-      // for a meeting that no longer exists anywhere. Let it propagate so
-      // /record stop reports an error and they know to look.
-      await sendDiscordMessage((part) => channel.send(part), { content, files: [pdfFile] });
+      let receipt;
+      await sendDiscordMessage(
+        async (part) => {
+          if (!part.files) return channel.send(part); // Existing rejection fallback.
+          try {
+            receipt = await channel.send(part);
+          } catch (error) {
+            if (discordRejectedWrite(error)) throw error;
+            // The attachment could already be visible. Skip the failure fallback.
+          }
+        },
+        { content, files: [pdfFile] },
+      );
+      return receipt?.id ? { status: 'posted' } : { status: 'uncertain' };
     } catch (e) {
       console.error('meeting minutes post failed');
       throw e;

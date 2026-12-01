@@ -33,7 +33,10 @@ ticks make no catalog request, and slow polls never overlap.
 
 A saved recording joins voice only after Discord accepts its consent notice.
 A failed status notice during stop is recorded separately and PDF delivery
-still runs.
+still runs. If Discord loses the PDF send response, the bot records
+`pdf.uncertain`. An explicit stop tells the requester to check the original
+text channel. An automatic stop reports the uncertainty there. The bot sends
+the PDF once, and an explicit Discord rejection records `pdf.error`.
 
 The bot reads each record again before posting so removed, disabled and incomplete
 records are skipped. Google/catalog
@@ -54,12 +57,16 @@ reply to that update is lost, recovery reads the current state before another
 write. Discord has already acknowledged the link, so the bot skips the
 member-facing delivery failure notice. While the process still has Discord's
 receipt, recovery retries only the catalog update for a saved, enabled record.
-After a restart, an existing receipt from the catalog lets the bot edit that
-message without pinging the requester again. Only a confirmed
-Discord message deletion allows replacing a known receipt. If send succeeded
-but its acknowledgement was lost, the process remembers the receipt; after a
-restart it searches the latest 100 channel messages for the bot's meeting ID
-marker. A deterministic enforced nonce also deduplicates recent sends. If a
+After a restart, the bot accepts a matching message at the stored destination
+as a receipt. It refreshes outdated message text without pinging the requester.
+If an edit to a verified canonical link fails, the delivery remains acknowledged
+and the text refresh is retried. Only a confirmed
+Discord message deletion allows replacing a known receipt. If the Discord write
+times out, receives a server error or returns no message ID, the bot reports
+delivery as unconfirmed. The record stays eligible for recovery. An ambiguous retry of a failed record
+returns its catalog delivery state to pending.
+The next attempt searches the latest 100 channel messages for the bot's meeting ID
+marker, including after a restart. A deterministic enforced nonce also deduplicates recent sends. If a
 notification is older than that history window, has no saved receipt, and is
 outside Discord's nonce window, a replacement can still occur. Do not run
 multiple bot workers; this feature adds no distributed delivery queue or lock.
@@ -126,7 +133,10 @@ states the report uses the producer UTC timestamp and prefers explicit
 failure on a tie. Clock skew between workers limits that ordering. A failed
 or uncertain save can prevent a link attempt entirely.
 
-The `link.acknowledged` milestone records Discord acceptance as soon as the
+A missing Discord write acknowledgment produces `link.uncertain`. A newer
+uncertain send supersedes an earlier failed attempt. Existing evidence of
+successful delivery remains authoritative. The `link.acknowledged` milestone
+records Discord acceptance as soon as the
 send returns a message ID. If the catalog update loses its reply, the
 recording keeps this acknowledgment. Recovery re-reads the record on its
 next poll. A successful catalog receipt appears as `link.posted`.

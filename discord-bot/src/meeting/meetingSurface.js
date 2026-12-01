@@ -1,7 +1,7 @@
 import { traceMeetingDelivery } from './meetingDelivery.js';
 import { randomUUID } from 'node:crypto';
 import { meetingFilename } from './meetingFilename.js';
-import { meetingRecordNotice } from '../messages/meeting.js';
+import { meetingRecordNotice, PDF_DELIVERY_UNCONFIRMED } from '../messages/meeting.js';
 
 // Per-guild live-meeting lifecycle. Pure orchestration: all collaborators
 // (transport client, recorder factory, poster) are injected. No discord.js
@@ -367,7 +367,16 @@ export function createMeetingSurface({
       }
       stageError = 'pdf.error';
       trace?.mark('pdf.posting');
-      await poster({ channel: textChannel, report, requesterId, name, startedAt });
+      const pdf = await poster({ channel: textChannel, report, requesterId, name, startedAt });
+      if (pdf?.status === 'uncertain') {
+        trace?.mark('pdf.uncertain');
+        if (reason !== 'capture.stop_requested') {
+          await notify({ channel: textChannel, content: PDF_DELIVERY_UNCONFIRMED }).catch(() =>
+            console.warn('Could not deliver PDF status notice'),
+          );
+        }
+        return { status: 'stopped', pdfDelivery: 'uncertain' };
+      }
       trace?.mark('pdf.posted');
       return { status: 'stopped' };
     } catch (err) {

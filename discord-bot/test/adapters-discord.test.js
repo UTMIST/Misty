@@ -894,6 +894,23 @@ test('/record stop identifies the recorded channel when stopped from that channe
   assert.match(edit.payload.content, /minutes will post/i);
 });
 
+test('/record stop tells the requester when Discord receipt of the minutes PDF is unknown', async () => {
+  const calls = [];
+  const voiceChannel = { id: 'vc1' };
+  const appContext = {
+    meetingSurface: {
+      activeSession: () => ({ sessionId: 's1', voiceChannel }),
+      stop: async () => ({ status: 'stopped', pdfDelivery: 'uncertain' }),
+    },
+  };
+  const client = fakeClient();
+  wireDiscordClient(client, { commands: recordCommands, appContext });
+  await client.emit(fakeRecordInteraction({ subcommand: 'stop', voiceChannel, calls }));
+  const reply = calls.find((call) => call.method === 'editReply');
+  assert.match(reply.payload.content, /PDF is unconfirmed/);
+  assert.doesNotMatch(reply.payload.content, /will post|try again/i);
+});
+
 // --- voice-state behavior ---
 
 // The head-count reads guild.voiceStates.cache (populated by GuildVoiceStates),

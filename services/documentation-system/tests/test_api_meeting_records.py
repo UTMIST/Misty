@@ -180,3 +180,29 @@ def test_delivery_listing_only_exposes_bounded_attested_origin(
     assert headers["traceparent"] not in str(delivery)
     records.now = lambda: records.storage.get_meeting(meeting_id).created_at + timedelta(days=30)
     assert client.get(query, headers=AUTH).json() == [plain]
+
+
+def test_ambiguous_retry_preserves_delivery_receipt_and_cannot_reopen_posted(flow):
+    client, records, _ = flow
+    record, _ = records.accept(uuid4(), payload(), actor="meeting")
+    records.advance(record.meeting_id)
+    path = f"/meeting-records/{record.meeting_id}/delivery"
+
+    def update(status, message=None):
+        return client.patch(
+            path, headers=AUTH, json={"status": status, "discord_message_id": message}
+        )
+
+    # A history lookup recovers the receipt, but the title refresh needs a retry.
+    assert update("pending", "original").json()["discord_message_id"] == "original"
+    assert update("pending", "stale").json()["discord_message_id"] == "original"
+    assert update("failed", "original").status_code == 200
+    retry = update("pending")
+    assert retry.status_code == 200
+    assert retry.json()["delivery_status"] == "pending"
+    assert retry.json()["discord_message_id"] == "original"
+    assert update("pending").json()["version"] == retry.json()["version"]
+    assert update("posted", "confirmed").status_code == 200
+    assert update("pending", "stale").status_code == 409
+    final = records.storage.get_meeting(record.meeting_id)
+    assert (final.delivery_status, final.discord_message_id) == ("posted", "confirmed")

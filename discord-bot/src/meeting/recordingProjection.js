@@ -72,7 +72,7 @@ export function createRecordingProjection() {
       finalized === 'stop.response' && drainEvents.length === 1 ? drainEvents[0] : 'unknown';
     // Wall-clock receipt order is unavailable during offline replay. Use the most
     // recent terminal observation for each delivery dimension. A delayed pending
-    // snapshot cannot reopen a terminal outcome. Equal timestamps prefer failure.
+    // snapshot cannot reopen a terminal outcome. Equal timestamps use the caller’s evidence priority.
     function latest(pending, ...choices) {
       let label = first(pending);
       let newest = -Infinity;
@@ -115,8 +115,14 @@ export function createRecordingProjection() {
     const link =
       acknowledged !== 'unknown'
         ? acknowledged
-        : latest('link.pending', 'link.disabled', 'link.failed', 'link.not_attempted');
-    const pdf = first('pdf.error', 'pdf.posted', 'pdf.posting');
+        : latest(
+            'link.pending',
+            'link.disabled',
+            'link.uncertain',
+            'link.failed',
+            'link.not_attempted',
+          );
+    const pdf = first('pdf.error', 'pdf.posted', 'pdf.uncertain', 'pdf.posting');
     const outputs =
       mode === 'record.pdf_requested' ||
       (mode === 'record.saved_requested' &&

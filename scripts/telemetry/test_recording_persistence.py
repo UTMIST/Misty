@@ -194,6 +194,40 @@ class RecordingPersistenceTest(unittest.TestCase):
         row, signal = self.state()
         self.assertEqual((row[1], signal), ("save.confirmed", "unknown"))
 
+    def test_lost_discord_reply_withdraws_a_prior_delivery_breach(self):
+        # A definite rejection is followed by a retry with a lost reply. A
+        # restarted worker later finds the Discord message and records its receipt.
+        def mark(name, seconds_ago):
+            return dict(
+                self.bot[-1],
+                event_name=name,
+                ts=iso(self.now - timedelta(seconds=seconds_ago)),
+            )
+
+        self.write("discord-bot", [mark("save.confirmed", 5), mark("link.failed", 4)])
+        row, alert = self.state()
+        self.assertEqual((row[3], alert), ("link.failed", "breach"))
+        self.write("discord-bot", [mark("link.uncertain", 3)])
+        with (
+            closing(readonly(self.raw, "local")) as raw,
+            closing(readonly(self.snapshot, "local")) as snap,
+        ):
+            self.assertEqual(
+                evaluate(raw, snap, "synthetic", self.now, 60, 1, 1, 300)["recording"][
+                    0
+                ],
+                "unknown",
+            )
+        row, alert = self.state()
+        self.assertEqual(
+            (row[0], row[3], alert), ("unconfirmed", "link.uncertain", "unknown")
+        )
+        self.write("discord-bot", [mark("link.posted", 1)])
+        row, alert = self.state()
+        self.assertEqual(
+            (row[0], row[3], alert), ("complete", "link.posted", "healthy")
+        )
+
     def test_exhausted_handoff_alerts_until_durability_is_observed(self):
         meeting, catalog = "meeting", "documentation-system"
         initial, signal = self.state()

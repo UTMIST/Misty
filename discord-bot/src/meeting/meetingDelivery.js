@@ -15,7 +15,7 @@ export function traceMeetingDelivery(trace, delivery, reportedStatus) {
     ['failed', 'inaccessible', 'removed', 'removing', 'create_uncertain'].includes(status)
   ) {
     trace.mark('link.not_attempted');
-  } else if (['posted', 'pending', 'failed', 'disabled'].includes(delivery?.status)) {
+  } else if (['posted', 'pending', 'failed', 'uncertain', 'disabled'].includes(delivery?.status)) {
     trace.mark(`link.${delivery.status}`);
   }
 }
@@ -55,8 +55,23 @@ export function createMeetingDelivery({ records, post, beginTrace }) {
       }
       if (!sentMessageId) {
         messageId = record.discord_message_id;
-        messageId = await post({ ...record, discord_message_id: messageId });
-        if (!messageId) throw new Error('missing Discord receipt');
+        const receipt = await post({ ...record, discord_message_id: messageId });
+        if (!receipt || receipt.refreshPending) {
+          // Keep an ambiguous retry eligible and retain any newly discovered
+          // message ID for history recovery after a worker restart.
+          if (record.delivery_status === 'failed' || (receipt?.messageId && !messageId)) {
+            await records
+              .update(meetingId, 'pending', messageId ?? receipt?.messageId, trace)
+              .catch(() => {});
+          }
+          if (receipt?.refreshPending) {
+            trace?.mark('link.acknowledged');
+            return { status: 'refresh_pending', persistenceStatus: 'saved' };
+          }
+          console.warn('Discord meeting link write unconfirmed');
+          return { status: 'uncertain', persistenceStatus: 'saved' };
+        }
+        messageId = receipt;
         trace?.mark('link.acknowledged');
         unacknowledged.set(meetingId, messageId);
       }
@@ -96,7 +111,9 @@ export function createMeetingDelivery({ records, post, beginTrace }) {
           ['pending', 'creating', 'doc_created', 'shared'].includes(result.persistenceStatus);
         if (
           unfinishedSave ||
-          ['failed', 'lookup_failed', 'receipt_pending'].includes(result.status)
+          ['failed', 'uncertain', 'lookup_failed', 'refresh_pending', 'receipt_pending'].includes(
+            result.status,
+          )
         ) {
           awaitingRecovery.set(meetingId, trace?.traffic);
         } else {

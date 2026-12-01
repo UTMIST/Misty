@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { makeChannelNotifier } from '../src/adapters/discord/meetingPosts.js';
+import { makeAttachmentPoster, makeChannelNotifier } from '../src/adapters/discord/meetingPosts.js';
 import { createMeetingSurface } from '../src/meeting/meetingSurface.js';
 
 // A dropped socket now runs the full salvage (recorder.stop -> POST /stop ->
@@ -630,6 +630,48 @@ test('an unexpected delivery rejection leaves link delivery unconfirmed and stil
   assert.match(fakes.notifies.at(-1).content, /Delivery of its link is unconfirmed/);
   assert.ok(marks.includes('save.confirmed'));
   assert.ok(!marks.some((mark) => mark.startsWith('link.')));
+});
+
+test('a lost PDF response leaves one attachment and an unconfirmed delivery on explicit or automatic stop', async () => {
+  for (const reason of ['capture.stop_requested', 'capture.empty_channel']) {
+    const fakes = makeFakes();
+    const marks = [];
+    const visible = [];
+    const channel = {
+      id: 'text',
+      send: async (message) => {
+        visible.push(message);
+        throw new Error('lost response after Discord stored the message');
+      },
+    };
+    const surface = createMeetingSurface({
+      ...fakes,
+      poster: makeAttachmentPoster(),
+      beginTrace: () => ({ mark: (mark) => marks.push(mark) }),
+    });
+    await surface.start({
+      guildId: 'g',
+      voiceChannel: { id: 'vc' },
+      textChannel: channel,
+      save: false,
+    });
+    assert.deepEqual(await surface.stop('g', reason), {
+      status: 'stopped',
+      pdfDelivery: 'uncertain',
+    });
+    assert.deepEqual(
+      marks.filter((mark) => mark.startsWith('pdf.')),
+      ['pdf.posting', 'pdf.uncertain'],
+    );
+    assert.equal(visible.length, 1);
+    assert.equal(visible[0].files.length, 1);
+    if (reason === 'capture.empty_channel') {
+      assert.equal(fakes.notifies.length, 1);
+      assert.match(fakes.notifies[0].content, /PDF is unconfirmed/);
+    } else {
+      assert.equal(fakes.notifies.length, 0);
+    }
+  }
 });
 
 test('a saved recording stops forwarding immediately on a channel move', async () => {

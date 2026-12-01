@@ -30,6 +30,7 @@ for (const scenario of [
   'voice lost',
   'stream lost',
   'pdf rejected',
+  'pdf response lost',
   'receipt write failed',
   'late link',
   'stop unavailable',
@@ -118,7 +119,9 @@ for (const scenario of [
     const textChannel = {
       id: 'private-channel',
       send: async () => {
-        if (scenario === 'pdf rejected') throw new Error('private-error');
+        if (scenario === 'pdf rejected')
+          throw Object.assign(new Error('private-error'), { status: 403 });
+        if (scenario === 'pdf response lost') throw new Error('reply lost');
         return { id: 'private-pdf-message' };
       },
     };
@@ -182,6 +185,7 @@ for (const scenario of [
       'voice lost': 'interrupted',
       'stream lost': 'interrupted',
       'pdf rejected': 'observed_error',
+      'pdf response lost': 'unconfirmed',
       'stop unavailable': 'observed_error',
       'server drain timed out': 'observed_error',
       'server stream disconnected': 'interrupted',

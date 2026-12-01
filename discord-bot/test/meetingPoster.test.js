@@ -93,7 +93,7 @@ test('a failed send surfaces instead of being swallowed', async () => {
   const poster = makeAttachmentPoster();
   const channel = {
     send: async () => {
-      throw new Error('missing permissions');
+      throw Object.assign(new Error('missing permissions'), { status: 403 });
     },
   };
   const originalError = console.error;
