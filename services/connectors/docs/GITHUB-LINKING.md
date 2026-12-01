@@ -132,7 +132,7 @@ generation-conditional directory DELETE succeeds. Status and reconnect retry thi
 under the vault lock before returning a terminal status or starting a new link.
 A cleanup outage returns an error, preserving the marker across restarts. Never issue a second OAuth exchange for a consumed callback. A remote
 revocation failure after unlink does not restore local credentials. The response
-is `{status: "unlinked", remote_revocation: "pending"}` (including GitHub 422);
+is `{status: "unlinked", remote_revocation: "pending"}` (including an ambiguous GitHub 404 or 422);
 confirmed revocation uses `"complete"`. Misty saves the pending outcome before
 calling GitHub, so status and repeated unlink requests still report uncertainty
 after a failure or restart. The bot explains this privately. Revoke the

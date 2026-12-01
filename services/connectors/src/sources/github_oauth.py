@@ -111,7 +111,7 @@ class GitHubOAuth:
                 auth=(self.client_id, self.client_secret),
                 json={"access_token": token},
             )
-            if r.status_code not in (204, 404):
+            if r.status_code != 204:
                 raise GitHubOAuthError("github_revocation_pending")
         except httpx.HTTPError:
             raise GitHubOAuthError("github_revocation_pending") from None

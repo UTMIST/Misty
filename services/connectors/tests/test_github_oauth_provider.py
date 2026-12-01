@@ -75,12 +75,13 @@ def test_profile_separates_revocation_from_dependency_failure(status, code):
         provider.profile("token")
 
 
-def test_revocation_422_is_uncertain():
+@pytest.mark.parametrize("status", [404, 422])
+def test_revocation_without_confirmation_is_uncertain(status):
     provider = GitHubOAuth(
         client_id="id",
         client_secret="secret",
         callback_url="https://callback.example",
-        client=httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(422))),
+        client=httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(status))),
     )
     with pytest.raises(GitHubOAuthError, match="github_revocation_pending"):
         provider.revoke("token")
