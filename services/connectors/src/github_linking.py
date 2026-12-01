@@ -340,9 +340,9 @@ class GitHubLinking:
             if row.get("status") in ("revoked", "reauthorization_required"):
                 self._retry_directory_cleanup(person_id)
                 continue
-            if row.get("status") == "linked" and row["expires_at"] <= self.clock() + 60:
-                # An expired access token alone cannot identify a revoked grant.
-                self.status(person_id, row["discord_id"])
+            if row["expires_at"] <= self.clock():
+                # Expiry cannot identify the grant from the event. Let status resolve
+                # the current grant instead of rotating its token from a stale event.
                 continue
             # GitHub sends an account ID, not a grant ID. Validate the CURRENT
             # token before applying a delayed/replayed event to a newer grant.

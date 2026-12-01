@@ -403,13 +403,15 @@ def test_delayed_delete_executing_after_reconnection_cannot_clear_new_link(syste
     assert service.status(person, "123")["status"] == "linked"
 
 
-def test_delayed_revocation_refreshes_expired_current_access_token(system, monkeypatch):
+def test_delayed_revocation_does_not_rotate_expired_current_access_token(system, monkeypatch):
     service, provider, directory, now, path, key = system
     person = str(uuid4())
     link(service, person)
-    now[0] = 1990
+    now[0] = 2001
+    refreshes = []
 
     def refresh(token):
+        refreshes.append(token)
         return dict(
             access_token="fresh",
             refresh_token="fresh-refresh",
@@ -425,7 +427,9 @@ def test_delayed_revocation_refreshes_expired_current_access_token(system, monke
     monkeypatch.setattr(provider, "refresh", refresh)
     monkeypatch.setattr(provider, "profile", profile)
     service.revoked(77, "old-event")
+    assert not refreshes
     assert service.status(person, "123")["login"] == "renewed"
+    assert len(refreshes) == 1
 
 
 def test_revocation_deduplication_survives_restart(system, monkeypatch):
@@ -460,6 +464,24 @@ def test_upgrade_discards_legacy_pending_confirmation_safely(system):
     with pytest.raises(GitHubOAuthError, match="confirmation_expired"):
         service.confirm(person, "123", result["confirmation_code"])
     assert service.status(person, "123")["status"] == "reauthorization_required"
+
+
+def test_delayed_revocation_checks_still_valid_token_without_attempting_refresh(
+    system, monkeypatch
+):
+    service, provider, directory, now, path, key = system
+    person = str(uuid4())
+    link(service, person)
+    now[0] = 1990
+
+    def unexpected_refresh(token):
+        pytest.fail("revocation should check the current token, which has not expired")
+
+    monkeypatch.setattr(provider, "refresh", unexpected_refresh)
+    service.revoked(77, "stale-delivery")
+    assert directory.records[person]["github_id"] == 77
+    with service.vault.transaction() as tx:
+        assert tx.get("person:" + person)["status"] == "linked"
 
 
 @pytest.mark.parametrize("failed_status_cleanup", [False, True])
