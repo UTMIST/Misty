@@ -386,7 +386,11 @@ test('stop signals end-of-audio after the recorder stops and before /stop', asyn
 
 test('a WS error stops the recorder, not just the stream', async () => {
   const fakes = makeFakes();
-  const surface = createMeetingSurface({ ...fakes, genId: () => 'sess-1' });
+  const surface = createMeetingSurface({
+    ...fakes,
+    deliverRecord: async () => ({ status: 'posted' }),
+    genId: () => 'sess-1',
+  });
   await surface.start({ guildId: 'g1', voiceChannel: { id: 'vc1' }, textChannel: { id: 'tc1' } });
   fakes.notifies.length = 0; // Consent notice is covered separately.
   fakes.callOrder.length = 0;
@@ -507,7 +511,11 @@ test('a normal stop does not announce that the recording died', async () => {
   // into posting "⚠️ the recording stopped unexpectedly" seconds after the
   // minutes landed. Pin the behaviour so that stays impossible.
   const fakes = makeFakes();
-  const surface = createMeetingSurface({ ...fakes, genId: () => 'sess-1' });
+  const surface = createMeetingSurface({
+    ...fakes,
+    deliverRecord: async () => ({ status: 'posted' }),
+    genId: () => 'sess-1',
+  });
   await surface.start({ guildId: 'g1', voiceChannel: { id: 'vc1' }, textChannel: { id: 'tc1' } });
   fakes.notifies.length = 0; // Consent notice is covered separately.
 
@@ -592,6 +600,37 @@ test('stop hands off identities and context; save:false keeps PDF only', async (
     } else {
       assert.equal(calls[0].record, undefined);
       assert.equal(fakes.notifies.length, 0);
+    }
+  }
+});
+
+test('stop uses the requested output when the record receipt is missing or unexpected', async () => {
+  for (const [save, receipt, catalog] of [
+    [true, undefined, { status: 'posted' }],
+    [true, undefined, { status: 'pending' }],
+    [true, { status: 'invalid' }, { status: 'lookup_failed' }],
+    [false, { status: 'saved' }, { status: 'posted' }],
+  ]) {
+    const f = makeFakes({ stopImpl: async () => ({ record: receipt, pdf_b64: 'cGRm' }) });
+    const lookups = [];
+    const surface = createMeetingSurface({
+      ...f,
+      genId: () => 'meeting-id',
+      deliverRecord: async (id) => {
+        lookups.push(id);
+        return catalog;
+      },
+    });
+    await surface.start({ guildId: 'g', voiceChannel: {}, textChannel: { id: '2' }, save });
+    f.notifies.length = 0;
+    await surface.stop('g');
+    assert.deepEqual(lookups, save ? ['meeting-id'] : []);
+    assert.equal(f.stopCalls.length, 1);
+    assert.equal(f.posterCalls.length, 1);
+    if (save && catalog.status !== 'posted') {
+      assert.match(f.notifies[0].content, /save is unconfirmed.*meeting-id/i);
+    } else {
+      assert.equal(f.notifies.length, 0);
     }
   }
 });
@@ -793,7 +832,7 @@ test('a saved recording stops forwarding immediately on a channel move', async (
     { discord_id: '4', display_name: 'Original speaker' },
   ]);
   assert.equal(fakes.posterCalls.length, 1);
-  assert.match(fakes.notifies.at(-1).content, /moved voice channels/);
+  assert.ok(fakes.notifies.some(({ content }) => /moved voice channels/.test(content)));
 });
 
 test('save:false recordings continue to follow channel moves', async () => {

@@ -37,7 +37,7 @@ export function meetingLinkMessage(record, { editing = false } = {}) {
 export function meetingRecordNotice(record, meetingId, delivery, hasPdf = true) {
   const reference = ` Meeting ID: ${meetingId}.`;
   const keepPdf = hasPdf ? ' If the PDF arrived, keep it.' : '';
-  const status = delivery?.persistenceStatus ?? record.status;
+  const status = delivery?.persistenceStatus ?? record?.status;
   if (['posted', 'receipt_pending', 'refresh_pending'].includes(delivery?.status)) return null;
   if (delivery?.status === 'disabled' || ['removing', 'removed', 'inaccessible'].includes(status)) {
     return `⚠️ The Google Doc record is unavailable.${keepPdf} Contact a Misty admin.` + reference;
@@ -59,6 +59,12 @@ export function meetingRecordNotice(record, meetingId, delivery, hasPdf = true) 
   if (status === 'handoff_pending') {
     return (
       `⚠️ The Google Doc save is delayed. Misty will retry the hand-off for up to 30 minutes.${keepPdf} Contact a Misty admin if it remains unavailable.` +
+      reference
+    );
+  }
+  if (!['pending', 'creating', 'doc_created', 'shared', 'create_uncertain'].includes(status)) {
+    return (
+      `The Google Doc save is unconfirmed.${keepPdf} Contact a Misty admin for recovery.` +
       reference
     );
   }

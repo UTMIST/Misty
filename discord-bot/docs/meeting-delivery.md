@@ -45,6 +45,8 @@ the PDF once. Confirmation requires a message ID and one attachment matching the
 can retry an explicit rate limit, but a lost response or server error stops
 that write for PDFs, saved links and recording notices. A fresh send or edit needs a receipt containing the expected link notice before the catalog records it as posted.
 
+For saved recordings, a stop report missing the save receipt still triggers a catalog lookup by meeting ID. If neither source confirms the save state, the bot reports it as unconfirmed. PDF-only recordings skip link delivery even if the report contains a record.
+
 The bot reads each record again before posting so removed, disabled and incomplete
 records are skipped. Google/catalog
 `persistence_status` and Discord `delivery_status` remain independent. A delayed

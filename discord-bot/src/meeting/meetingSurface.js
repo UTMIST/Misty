@@ -342,7 +342,7 @@ export function createMeetingSurface({
     }
     trace?.mark(reason);
     async function deliverSavedRecord(record, hasPdf) {
-      if (!record) return;
+      if (!session.save) return;
       let delivery;
       try {
         delivery = await deliverRecord?.(sessionId, trace);
@@ -350,7 +350,7 @@ export function createMeetingSurface({
         // Only a returned delivery outcome can establish a failed attempt.
         console.warn('Could not confirm meeting link delivery');
       }
-      traceMeetingDelivery(trace, delivery, record.status);
+      traceMeetingDelivery(trace, delivery, record?.status);
       const content = meetingRecordNotice(record, sessionId, delivery, hasPdf);
       if (content) {
         try {
