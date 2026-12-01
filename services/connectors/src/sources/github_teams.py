@@ -40,9 +40,9 @@ class GitHubTeamsProvider:
                     raise GitHubTeamError("not_found")
                 if r.status_code in (401, 403):
                     raise GitHubTeamError("provider_forbidden")
-                if r.status_code >= 400:
+                if not 200 <= r.status_code < 300:
                     raise GitHubTeamError(
-                        "provider_unavailable", uncertain=method != "GET" and r.status_code >= 500
+                        "provider_unavailable", uncertain=method != "GET" and r.status_code != 422
                     )
                 content = bytearray()
                 for chunk in r.iter_bytes():
@@ -59,7 +59,11 @@ class GitHubTeamsProvider:
         except ValueError:
             raise GitHubTeamError("invalid_provider_response", uncertain=method != "GET") from None
 
-    def _org(self):
+    def _org(self, organization_id):
+        if not self.token or not self.organization_id:
+            raise GitHubTeamError("not_configured")
+        if organization_id != self.organization_id:
+            raise GitHubTeamError("organization_mismatch")
         data = self._request("GET", f"/orgs/{self.organization}")
         if not isinstance(data, dict) or data.get("id") != self.organization_id:
             raise GitHubTeamError("organization_mismatch")
@@ -80,9 +84,9 @@ class GitHubTeamsProvider:
         except (KeyError, TypeError, ValueError):
             raise GitHubTeamError("invalid_provider_response") from None
 
-    def inspect(self, team_id: int) -> GitHubTeam:
+    def inspect(self, team_id: int, *, organization_id: int) -> GitHubTeam:
         try:
-            self._org()
+            self._org(organization_id)
         except GitHubTeamError as e:
             if e.code == "not_found":
                 raise GitHubTeamError("inspection_unavailable") from None
@@ -114,23 +118,31 @@ class GitHubTeamsProvider:
                 raise GitHubTeamError("idp_managed_team_unsupported")
         return model
 
-    def provision(self, team_id: UUID, *, reconcile_only: bool) -> GitHubTeam:
+    def provision(
+        self, team_id: UUID, *, organization_id: int, attempt_id: UUID, reconcile_only: bool
+    ) -> GitHubTeam:
         try:
-            self._org()
+            self._org(organization_id)
         except GitHubTeamError as e:
             raise GitHubTeamError(e.code, retryable=True) from None
-        # Stable generated slug + description bind recovery to the exact Misty UUID.
+        # The stable slug locates the team; the per-attempt marker proves provenance.
         slug = f"misty-{team_id.hex}"
-        marker = f"Misty managed team {team_id}"
+        marker = f"Misty managed team {team_id} attempt {attempt_id}"
         try:
             existing = self._request("GET", f"/orgs/{self.organization}/teams/{slug}")
         except GitHubTeamError as e:
             if e.code != "not_found":
                 raise GitHubTeamError(e.code, retryable=True) from None
         else:
-            if existing.get("description") != marker:
+            if not reconcile_only:
+                raise GitHubTeamError("name_conflict", retryable=True)
+            candidate = self._model(existing)
+            if candidate.managed_marker != marker:
                 raise GitHubTeamError("name_conflict")
-            return self.inspect(existing["id"])
+            model = self.inspect(candidate.team_id, organization_id=organization_id)
+            if model.team_id != candidate.team_id or model.managed_marker != marker:
+                raise GitHubTeamError("creation_unresolved", uncertain=True)
+            return model
         if reconcile_only:
             raise GitHubTeamError("creation_unresolved", uncertain=True)
         try:
@@ -144,6 +156,12 @@ class GitHubTeamsProvider:
                 e.code, uncertain=e.uncertain, retryable=not e.uncertain
             ) from None
         try:
-            return self.inspect(data["id"])
-        except (KeyError, GitHubTeamError):
+            created_id = data["id"]
+            if type(created_id) is not int or created_id <= 0:
+                raise GitHubTeamError("invalid_provider_response")
+            model = self.inspect(created_id, organization_id=organization_id)
+            if model.team_id != created_id:
+                raise GitHubTeamError("invalid_provider_response")
+            return model
+        except (KeyError, TypeError, GitHubTeamError):
             raise GitHubTeamError("creation_unresolved", uncertain=True) from None

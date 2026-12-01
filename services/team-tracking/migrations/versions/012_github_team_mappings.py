@@ -18,6 +18,7 @@ depends_on = None
 def upgrade():
     op.create_table(
         "team_github_mappings",
+        sa.Column("attempt_id", UUID(as_uuid=True), nullable=True),
         sa.Column("team_id", UUID(as_uuid=True), sa.ForeignKey("teams.id"), primary_key=True),
         sa.Column("organization_id", sa.Text, nullable=False),
         sa.Column("github_team_id", sa.Text),

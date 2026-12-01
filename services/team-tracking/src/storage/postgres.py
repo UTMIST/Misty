@@ -3,7 +3,7 @@ from src.storage.schema import team_github_mappings
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import and_, delete, func, insert, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -906,7 +906,6 @@ class PostgresStorageAdapter:
                         old["status"] != "retryable"
                         or int(old["organization_id"]) != organization_id
                         or old["github_team_id"] is not None
-                        or github_team_id is not None
                     ):
                         raise ValueError("mapping_exists")
                     row = (
@@ -915,6 +914,8 @@ class PostgresStorageAdapter:
                             .where(team_github_mappings.c.team_id == team_id)
                             .values(
                                 status="pending",
+                                github_team_id=str(github_team_id) if github_team_id else None,
+                                attempt_id=uuid4() if github_team_id is None else None,
                                 version=old["version"] + 1,
                                 updated_at=_now(),
                                 updated_by=actor,
@@ -932,6 +933,7 @@ class PostgresStorageAdapter:
                             team_id=team_id,
                             organization_id=str(organization_id),
                             github_team_id=str(github_team_id) if github_team_id else None,
+                            attempt_id=uuid4() if github_team_id is None else None,
                             created_by=actor,
                             updated_by=actor,
                         )
@@ -955,11 +957,17 @@ class PostgresStorageAdapter:
                     team_github_mappings.c.version == version,
                 )
                 .values(
-                    status="retryable", version=version + 1, updated_at=_now(), updated_by=actor
+                    status="retryable",
+                    attempt_id=None,
+                    version=version + 1,
+                    updated_at=_now(),
+                    updated_by=actor,
                 )
             )
 
-    def finish_github_mapping(self, team_id, organization_id, github_team_id, slug, name, *, actor):
+    def finish_github_mapping(
+        self, team_id, organization_id, github_team_id, slug, name, *, attempt_id=None, actor
+    ):
         try:
             with self._engine.begin() as conn:
                 team = conn.execute(
@@ -974,14 +982,18 @@ class PostgresStorageAdapter:
                     .mappings()
                     .first()
                 )
-                if (
-                    not team
-                    or not team.active
-                    or not row
-                    or row["status"] not in ("pending", "active")
-                    or int(row["organization_id"]) != organization_id
+                if not team or not row or int(row["organization_id"]) != organization_id:
+                    raise ValueError("inactive_or_unknown_mapping")
+                status = row["status"] if team.active else "inactive"
+                original_create = attempt_id is not None and attempt_id == row["attempt_id"]
+                if status not in ("pending", "active") and not (
+                    status == "inactive" and row["github_team_id"] is None and original_create
                 ):
                     raise ValueError("inactive_or_unknown_mapping")
+                if (
+                    attempt_id is not None or row["github_team_id"] is None
+                ) and not original_create:
+                    raise ValueError("reservation_attempt_mismatch")
                 if (
                     row["github_team_id"] is not None
                     and int(row["github_team_id"]) != github_team_id
@@ -995,7 +1007,7 @@ class PostgresStorageAdapter:
                             github_team_id=str(github_team_id),
                             slug=slug,
                             name=name,
-                            status="active",
+                            status="inactive" if status == "inactive" else "active",
                             version=team_github_mappings.c.version + 1,
                             updated_at=_now(),
                             updated_by=actor,

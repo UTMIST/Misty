@@ -210,22 +210,23 @@ class InMemoryStorageAdapter:
         return teams
 
     def update_team(self, team_id: UUID, payload: TeamUpdate, *, actor: str) -> Team | None:
-        existing = self._teams.get(team_id)
-        if existing is None:
-            return None
-        data = existing.model_dump()
-        patch = payload.model_dump(exclude_unset=True)
-        if "slug" in patch and patch["slug"] != existing.slug:
-            if any(t.slug == patch["slug"] and t.id != team_id for t in self._teams.values()):
-                raise ValueError(f"slug already exists: {patch['slug']}")
-        data.update(patch)
-        data["updated_at"] = _now()
-        data["updated_by"] = actor
-        updated = Team(**data)
-        self._teams[team_id] = updated
-        if not updated.active:
-            self.deactivate_github_mapping(team_id, actor=actor)
-        return updated
+        with self._github_lock:
+            existing = self._teams.get(team_id)
+            if existing is None:
+                return None
+            data = existing.model_dump()
+            patch = payload.model_dump(exclude_unset=True)
+            if "slug" in patch and patch["slug"] != existing.slug:
+                if any(t.slug == patch["slug"] and t.id != team_id for t in self._teams.values()):
+                    raise ValueError(f"slug already exists: {patch['slug']}")
+            data.update(patch)
+            data["updated_at"] = _now()
+            data["updated_by"] = actor
+            updated = Team(**data)
+            self._teams[team_id] = updated
+            if not updated.active:
+                self.deactivate_github_mapping(team_id, actor=actor)
+            return updated
 
     # --- Role kinds ---
 
@@ -662,18 +663,24 @@ class InMemoryStorageAdapter:
             team = self.get_team(team_id)
             if not team or not team.active:
                 raise ValueError("unknown_or_inactive_team")
+            if github_team_id is not None and any(
+                m.organization_id == organization_id and m.github_team_id == github_team_id
+                for m in self._github_mappings.values()
+            ):
+                raise ValueError("mapping_exists")
             old = self._github_mappings.get(team_id)
             if old is not None:
                 if (
                     old.status != "retryable"
                     or old.organization_id != organization_id
                     or old.github_team_id is not None
-                    or github_team_id is not None
                 ):
                     raise ValueError("mapping_exists")
                 item = old.model_copy(
                     update={
                         "status": "pending",
+                        "github_team_id": github_team_id,
+                        "attempt_id": uuid4() if github_team_id is None else None,
                         "version": old.version + 1,
                         "updated_at": _now(),
                         "updated_by": actor,
@@ -681,16 +688,12 @@ class InMemoryStorageAdapter:
                 )
                 self._github_mappings[team_id] = item
                 return item.model_copy()
-            if github_team_id is not None and any(
-                m.organization_id == organization_id and m.github_team_id == github_team_id
-                for m in self._github_mappings.values()
-            ):
-                raise ValueError("mapping_exists")
             now = _now()
             item = GitHubTeamMapping(
                 team_id=team_id,
                 organization_id=organization_id,
                 github_team_id=github_team_id,
+                attempt_id=uuid4() if github_team_id is None else None,
                 created_at=now,
                 updated_at=now,
                 created_by=actor,
@@ -711,21 +714,27 @@ class InMemoryStorageAdapter:
                 self._github_mappings[team_id] = item.model_copy(
                     update={
                         "status": "retryable",
+                        "attempt_id": None,
                         "version": item.version + 1,
                         "updated_at": _now(),
                         "updated_by": actor,
                     }
                 )
 
-    def finish_github_mapping(self, team_id, organization_id, github_team_id, slug, name, *, actor):
+    def finish_github_mapping(
+        self, team_id, organization_id, github_team_id, slug, name, *, attempt_id=None, actor
+    ):
         with self._github_lock:
             item = self.get_github_mapping(team_id)
-            if (
-                not item
-                or item.status not in ("pending", "active")
-                or item.organization_id != organization_id
+            if not item or item.organization_id != organization_id:
+                raise ValueError("inactive_or_unknown_mapping")
+            original_create = attempt_id is not None and attempt_id == item.attempt_id
+            if item.status not in ("pending", "active") and not (
+                item.status == "inactive" and item.github_team_id is None and original_create
             ):
                 raise ValueError("inactive_or_unknown_mapping")
+            if (attempt_id is not None or item.github_team_id is None) and not original_create:
+                raise ValueError("reservation_attempt_mismatch")
             if item.github_team_id not in (None, github_team_id):
                 raise ValueError("identity_change_forbidden")
             if any(
@@ -740,7 +749,7 @@ class InMemoryStorageAdapter:
                     "github_team_id": github_team_id,
                     "slug": slug,
                     "name": name,
-                    "status": "active",
+                    "status": "inactive" if item.status == "inactive" else "active",
                     "version": item.version + 1,
                     "updated_at": _now(),
                     "updated_by": actor,

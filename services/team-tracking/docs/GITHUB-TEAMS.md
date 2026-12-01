@@ -15,26 +15,26 @@ All bodies forbid unknown fields. Every operation requires `X-API-Key`.
 | Directory POST | same | `github-teams:manage` | Reserve then adopt/provision, 409 for conflicts |
 | Directory POST | same + `/reconcile` | `github-teams:manage` | Read provider state; refresh display names or recover pending creation |
 | Directory DELETE | same | `github-teams:manage` | Soft-disable, increment version; never delete the GitHub team |
-| Connectors GET | `/github/teams/{github_id}` | `github-teams:read` | Stable organization/team ID and current name/slug |
+| Connectors GET | `/github/teams/{github_id}?organization_id=<id>` | `github-teams:read` | Stable organization/team ID and current name/slug |
 | Connectors POST | `/github/teams` | `github-teams:manage` | Provision/reconcile the exact Misty UUID |
 
 Adopt: `{"mode":"adopt","github_team_id":123,"adoption_reviewed":true}`.
-Provision: `{"mode":"provision"}`. The connector request is
-`{"misty_team_id":"<uuid>","reconcile_only":false}` for the initial operation;
-recovery always sets `reconcile_only:true`.
+Provision: `{"mode":"provision"}`. The directory sends `misty_team_id`,
+`organization_id`, `attempt_id` and `reconcile_only` to the connector. Inspection
+also sends the mapping's stored organization ID. The connector checks this ID
+against its configuration before making any GitHub request.
 
-Stable IDs, not names, determine uniqueness. Both a Misty team and a GitHub team
-can have only one mapping, including retained inactive mappings. Deactivation
-is permanent for this foundation: a new identity cannot silently replace it.
-Changes of identity require a separately reviewed migration, not direct SQL
-against an uncertain creation. The snapshot includes `status`, `version`, and
-actor/timestamps. An active read refreshes names and disables a known deleted team. `active` is
-adoption state, not proof of current
-repository permissions; downstream authorization must freshly reconcile and
-check source grants before disclosure. Retirement disables the mapping in the
-same directory write and reactivating a directory team does not reactivate it.
-Reconciliation of a deleted GitHub team disables its known mapping. An unknown
-404 after creation is uncertain, not proof that nothing was created.
+Stable IDs determine uniqueness, including for retained inactive mappings.
+Active reads verify the numeric ID and refresh its display metadata. A GitHub
+404 can mean lost visibility, so it blocks the read or reconciliation without
+changing the mapping. A later successful check can verify the same ID again.
+Downstream authorization must freshly check the mapping and repository grants
+before disclosure.
+
+Retiring the directory team or explicitly disabling its mapping is permanent.
+If the original creation attempt returns after retirement, its GitHub ID is
+recorded on the inactive mapping and stays reserved. Read-only recovery can
+record that ID if the original response was lost.
 
 ## Explicit adoption policy
 
@@ -54,28 +54,30 @@ explicitly approve its reconciliation policy before it is enabled.
 
 The directory reserves a `pending` row before the first provider operation. A
 second POST cannot create again while an operation remains pending. Provision
-uses a deterministic `misty-<uuid hex>` name and description marker. A lost response is recovered by read-only lookup
-of that exact identity and marker. Reconciliation never sends a second create.
-A mismatched marker is a conflict, not permission to adopt the existing team.
-Renames of known IDs refresh metadata without changing identity. If creation
-may still be running and no team can be found, leave it pending and inspect
-GitHub/API activity; do not delete the reservation to retry. A rejected adoption
-retains its reserved ID and can be reconciled after the external problem is
-resolved, or deactivated.
+uses the stable `misty-<uuid hex>` name and writes a new reservation-specific
+UUID into the GitHub team's description. Initial provision rejects every
+existing team at that name. Use reviewed adoption for pre-existing teams.
+After a lost response, read-only reconciliation verifies the exact marker on
+the numeric team before binding it. Recovery never sends a second create.
+If no matching team can be found, keep the reservation pending and inspect
+GitHub activity. Reservations from older previews without an attempt ID cannot
+be reconciled automatically. A rejected adoption retains its reserved ID for
+reconciliation or deactivation.
 
-A definitive preflight failure or rejected create changes an unbound reservation
-to `retryable`; POST can atomically claim it again, preserving creation audit
-fields and advancing the version. Late failures cannot release a newer attempt.
-Only an explicit connector error with `retryable:true` and `uncertain:false`
-permits this transition. Transport failures, malformed responses, and ambiguous
-writes keep the reservation pending. Reconciliation remains read-only and does
-not claim retryable rows. Only a 404 from the numeric team lookup reports a
-missing team; organization/child-list failures leave the mapping unchanged.
+A definitive no-write failure releases the unbound reservation to `retryable`.
+This includes a name collision caught before creation and the connector's
+explicit missing-key or missing-scope response. A later provision claims the row
+with a fresh attempt UUID and preserves creation audit fields. An administrator
+can also claim a retryable row through explicit adoption. A late response
+cannot release or bind a newer attempt. Transport failures, malformed responses,
+and ambiguous writes keep the reservation pending.
+
 Provider errors are static codes without vendor bodies.
 Provider requests have timeouts and a 64 KiB response cap; there are no automatic
 write retries. Keep the admin token outside logs and content-fetch tools.
 
-Apply directory migration 012 before enabling the routes. Upgrade, downgrade one
+Apply the revised directory migration 012 before enabling the routes. Disposable
+preview databases that ran the earlier 012 need a fresh migration before testing. Upgrade, downgrade one
 revision, and upgrade again on a disposable database with existing directory rows.
 Use Members write for provisioning and read for inspection in GitHub; a GitHub
 App installation token must be rotated by the deployment's credential owner.

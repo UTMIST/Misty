@@ -28,7 +28,7 @@ def test_only_explicit_definitive_errors_allow_retry(detail, retryable):
         ),
     )
     with pytest.raises(GitHubProviderError) as error:
-        client.provision(uuid4(), reconcile_only=False)
+        client.provision(uuid4(), organization_id=123, attempt_id=uuid4(), reconcile_only=False)
     assert error.value.retryable is retryable
 
 
@@ -43,5 +43,5 @@ def test_lost_connector_response_cannot_allow_retry():
         client=httpx.Client(transport=httpx.MockTransport(handle)),
     )
     with pytest.raises(GitHubProviderError) as error:
-        client.provision(uuid4(), reconcile_only=False)
+        client.provision(uuid4(), organization_id=123, attempt_id=uuid4(), reconcile_only=False)
     assert not error.value.retryable

@@ -15,13 +15,15 @@ class Provider:
     unavailable = False
     name = "renamed"
 
-    def inspect(self, team_id):
+    def inspect(self, team_id, *, organization_id):
+        assert organization_id == 123
         self.calls += 1
         if self.unavailable:
             raise GitHubProviderError("not_found")
         return dict(organization_id=123, team_id=team_id, slug=self.name, name=self.name)
 
-    def provision(self, team_id, *, reconcile_only):
+    def provision(self, team_id, *, organization_id, attempt_id, reconcile_only):
+        assert organization_id == 123 and attempt_id is not None
         self.calls += 1
         if not reconcile_only:
             raise GitHubProviderError("provider_unavailable")
@@ -87,7 +89,11 @@ def test_uncertain_create_cannot_be_retried_but_can_reconcile(setup):
     assert client.post(path + "/reconcile", headers=headers).json()["github_team_id"] == 77
     provider.unavailable = True
     assert client.post(path + "/reconcile", headers=headers).status_code == 502
-    assert client.get(path, headers=headers).json()["status"] == "inactive"
+    saved = store.get_github_mapping(team.id)
+    assert client.get(path, headers=headers).status_code == 502
+    assert store.get_github_mapping(team.id) == saved
+    provider.unavailable = False
+    assert client.get(path, headers=headers).json()["github_team_id"] == 77
 
 
 def test_mapping_contract():
@@ -135,7 +141,7 @@ def test_auxiliary_lookup_failure_keeps_mapping_active(setup, operation):
     store.reserve_github_mapping(team.id, 123, actor="admin", github_team_id=77)
     store.finish_github_mapping(team.id, 123, 77, "old", "Old", actor="admin")
 
-    def unavailable(*args):
+    def unavailable(*args, **kwargs):
         raise GitHubProviderError("inspection_unavailable")
 
     provider.inspect = unavailable
@@ -148,3 +154,76 @@ def test_auxiliary_lookup_failure_keeps_mapping_active(setup, operation):
     )
     assert response.status_code == 502
     assert store.get_github_mapping(team.id).status == "active"
+
+
+def test_connector_rejection_leaves_existing_mapping_unchanged(setup):
+    import httpx
+    from src.providers.github_teams import HttpGitHubTeamsClient
+
+    client, store, _, team = setup
+    store.reserve_github_mapping(team.id, 123, actor="admin", github_team_id=77)
+    store.finish_github_mapping(team.id, 123, 77, "existing", "Existing", actor="admin")
+    before = store.get_github_mapping(team.id)
+
+    def handle(request):
+        assert request.url.params["organization_id"] == "123"
+        return httpx.Response(409, json={"detail": {"code": "organization_mismatch"}})
+
+    provider = HttpGitHubTeamsClient(
+        url="https://connector.example",
+        key="fake",
+        organization_id=456,
+        client=httpx.Client(transport=httpx.MockTransport(handle)),
+    )
+    client.app.dependency_overrides[get_github_teams] = lambda: provider
+    assert (
+        client.get(f"/teams/{team.id}/github-team", headers={"X-API-Key": "test-key"}).status_code
+        == 502
+    )
+    assert store.get_github_mapping(team.id) == before
+
+
+@pytest.mark.parametrize(
+    "status,detail",
+    [
+        (401, "Invalid or missing X-API-Key"),
+        (403, "missing scope: github-teams:manage"),
+        (409, {"code": "name_conflict", "uncertain": False, "retryable": True}),
+    ],
+)
+def test_correcting_prewrite_rejection_allows_one_create(setup, status, detail):
+    import json
+    import httpx
+    from src.providers.github_teams import HttpGitHubTeamsClient
+
+    client, store, _, team = setup
+    allowed = False
+    attempts = []
+    creates = []
+
+    def handle(request):
+        body = json.loads(request.content)
+        assert body["organization_id"] == 123
+        attempts.append(body["attempt_id"])
+        if not allowed:
+            return httpx.Response(status, json={"detail": detail})
+        creates.append(body)
+        return httpx.Response(
+            200, json={"organization_id": 123, "team_id": 77, "slug": "created", "name": "Created"}
+        )
+
+    provider = HttpGitHubTeamsClient(
+        url="https://connector.example",
+        key="fake",
+        organization_id=123,
+        client=httpx.Client(transport=httpx.MockTransport(handle)),
+    )
+    client.app.dependency_overrides[get_github_teams] = lambda: provider
+    path = f"/teams/{team.id}/github-team"
+    headers = {"X-API-Key": "test-key"}
+    assert client.post(path, headers=headers, json={"mode": "provision"}).status_code in (409, 502)
+    assert store.get_github_mapping(team.id).status == "retryable"
+    allowed = True
+    assert client.post(path, headers=headers, json={"mode": "provision"}).status_code == 200
+    assert client.post(path, headers=headers, json={"mode": "provision"}).status_code == 409
+    assert len(creates) == 1 and len(set(attempts)) == 2
