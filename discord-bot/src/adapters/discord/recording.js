@@ -226,6 +226,12 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
       if (activeAfterRace)
         await reply(busyRecordingMessage(request, activeAfterRace, resolvedBotId));
       else await reply('Misty is already recording, so no new recording was started.');
+    } else if (result.status === 'start-interrupted') {
+      await reply('The recording session ended before Misty finished starting it.');
+    } else if (result.status === 'notice-unconfirmed') {
+      await reply(
+        "Recording did not start because Misty couldn't confirm the consent notice in this text channel. Check that Misty can send messages here before trying again.",
+      );
     } else if (result.status === 'error') {
       // The join failed (missing Connect permission, full channel, timeout).
       // Without this branch the failure fell through to "🔴 Recording…" --

@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { makeAttachmentPoster, makeChannelNotifier } from '../src/adapters/discord/meetingPosts.js';
+import { runRecordAction } from '../src/adapters/discord/recording.js';
 import { createMeetingSurface } from '../src/meeting/meetingSurface.js';
 
 // A dropped socket now runs the full salvage (recorder.stop -> POST /stop ->
@@ -751,7 +752,12 @@ test('Discord notice refusal prevents a saved capture but PDF-only can still sta
       },
     },
   };
-  assert.equal((await surface.start(request)).status, 'error');
+  const reply = await runRecordAction(
+    { ...request, subcommand: 'start' },
+    { meetingSurface: surface },
+    { auth: 'public' },
+  );
+  assert.match(reply.content, /Recording did not start.*consent notice in this text channel/);
   assert.equal(f.recorderStartCalls.length, 0);
   assert.equal(surface.activeSession('g'), null);
   assert.deepEqual(marks, ['record.saved_requested', 'capture.start_failed']);
@@ -766,14 +772,19 @@ test('a stopped session cannot join voice after its consent notice finishes', as
     acceptNotice = resolve;
   });
   const surface = createMeetingSurface({ ...f, notify: makeChannelNotifier() });
-  const starting = surface.start({
-    guildId: 'g',
-    voiceChannel: { id: 'v' },
-    textChannel: { id: 't', send: () => gate },
-  });
+  const starting = runRecordAction(
+    {
+      guildId: 'g',
+      subcommand: 'start',
+      voiceChannel: { id: 'v' },
+      textChannel: { id: 't', send: () => gate },
+    },
+    { meetingSurface: surface },
+    { auth: 'public' },
+  );
   await surface.stop('g');
   acceptNotice({ id: 'notice' });
-  assert.equal((await starting).status, 'error');
+  assert.match((await starting).content, /session ended before Misty finished starting/);
   assert.equal(f.recorderStartCalls.length, 0);
 });
 

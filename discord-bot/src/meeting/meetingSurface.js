@@ -228,6 +228,7 @@ export function createMeetingSurface({
     // AWAIT the join. Returning "recording" before the voice connection is up
     // means a missing Connect permission, a full channel, or a 20s timeout is
     // reported to the user as success, and they only find out at /record stop.
+    let noticeConfirmed = !save;
     try {
       if (save) {
         await notify({
@@ -235,19 +236,20 @@ export function createMeetingSurface({
           content:
             '🔴 Recording is starting. The full transcript and minutes will be saved as a Google Doc for the configured voice channel teams, or admins only if team access is unavailable. Everyone present should consent; ask the requester to stop or contact a Misty admin to remove a record.',
         });
+        noticeConfirmed = true;
         // A stop or disconnect can retire this session during the Discord send.
-        if (sessions.get(guildId)?.sessionId !== sessionId) return { status: 'error' };
+        if (sessions.get(guildId)?.sessionId !== sessionId) return { status: 'start-interrupted' };
       }
       await recorder.start(voiceChannel);
     } catch (err) {
-      console.error(`meetingSurface: recorder failed to start for guild ${guildId}:`, err);
+      console.error(`meetingSurface: capture failed to start for guild ${guildId}:`, err);
       if (sessions.get(guildId)?.sessionId === sessionId) sessions.delete(guildId);
       await Promise.resolve(stream.close()).catch(() => {});
-      return { status: 'error' };
+      return { status: noticeConfirmed ? 'error' : 'notice-unconfirmed' };
     }
 
     // A teardown may have removed us while we were joining.
-    if (sessions.get(guildId)?.sessionId !== sessionId) return { status: 'error' };
+    if (sessions.get(guildId)?.sessionId !== sessionId) return { status: 'start-interrupted' };
 
     return { status: 'recording', sessionId };
   }

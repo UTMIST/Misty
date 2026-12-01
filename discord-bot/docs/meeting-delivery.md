@@ -31,7 +31,8 @@ resume recovery on the next ten-minute local timer tick, even during backoff;
 terminal persistence outcomes do not keep that fast retry active. Skipped timer
 ticks make no catalog request, and slow polls never overlap.
 
-A saved recording joins voice only after Discord accepts its consent notice.
+A saved recording joins voice only after Discord acknowledges its consent notice.
+If confirmation fails, the requester sees which text-channel permission to check.
 A failed status notice during stop is recorded separately and PDF delivery
 still runs. If Discord loses the PDF send response, the bot records
 `pdf.uncertain`. An explicit stop tells the requester to check the original
