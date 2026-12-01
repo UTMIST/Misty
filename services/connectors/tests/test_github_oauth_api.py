@@ -62,6 +62,21 @@ def test_auth_callback_and_signed_revocation(monkeypatch):
         callback = client.get("/github/oauth/callback?state=state&code=code")
         assert callback.status_code == 200 and "browser-only-completion" in callback.text
         assert callback.headers["Referrer-Policy"] == "no-referrer"
+        before = list(service.calls)
+        secret = "private-code-" * 50
+        malformed = (
+            client.get("/github/oauth/callback", params={"state": secret, "code": secret}),
+            client.post(
+                "/github/oauth/confirm",
+                json={**body, "confirmation_code": secret},
+                headers={"X-API-Key": "test-key"},
+            ),
+        )
+        for response in malformed:
+            assert response.status_code == 422
+            assert response.json() == {"detail": "Invalid GitHub linking request"}
+            assert response.headers["Cache-Control"] == "no-store"
+        assert service.calls == before
         data = json.dumps({"action": "revoked", "sender": {"id": 77}}).encode()
         headers = {"X-GitHub-Event": "github_app_authorization", "X-Hub-Signature-256": "invalid"}
         assert (

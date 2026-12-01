@@ -5,13 +5,35 @@ import json
 from starlette.concurrency import run_in_threadpool
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 
 from contracts.github_oauth import GitHubLinkConfirm, GitHubLinkSubject, GitHubOAuthError
 from src.api.auth import require_scope
 from src.api.deps import get_github_linking
 from src.config import get_settings
 
-router = APIRouter(prefix="/github/oauth", tags=["github-linking"])
+
+class GitHubOAuthRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def handle(request: Request):
+            try:
+                return await handler(request)
+            except RequestValidationError:
+                # FastAPI's default validation response can echo submitted OAuth secrets.
+                return JSONResponse(
+                    {"detail": "Invalid GitHub linking request"},
+                    status_code=422,
+                    headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+                )
+
+        return handle
+
+
+router = APIRouter(prefix="/github/oauth", tags=["github-linking"], route_class=GitHubOAuthRoute)
 
 
 def _call(fn):
@@ -105,7 +127,8 @@ async def verified_revocation(request: Request):
         if len(body) > 65536:
             raise HTTPException(413, "payload too large")
     signature = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(signature, request.headers.get("X-Hub-Signature-256", "")):
+    supplied = request.headers.get("X-Hub-Signature-256", "")
+    if not supplied.isascii() or not hmac.compare_digest(signature, supplied):
         raise HTTPException(401, "invalid signature")
     try:
         payload = json.loads(body)
