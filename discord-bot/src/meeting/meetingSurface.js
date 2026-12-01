@@ -27,6 +27,19 @@ export function createMeetingSurface({
     trace?.mark(outcome);
   }
 
+  if (!meetingClient) {
+    return {
+      noteStartRejected,
+      start: ({ save } = {}) => {
+        noteStartRejected(save, 'capture.start_failed');
+        return { status: 'unconfigured' };
+      },
+      status: () => ({ status: 'not-recording' }),
+      stop: async () => ({ status: 'not-recording' }),
+      qna: async () => ({ status: 'unconfigured' }),
+    };
+  }
+
   // `requesterId` is the Discord user id of whoever started the recording. It's
   // stored on the session (not read off the stopping interaction) so the
   // minutes always @-mention the person who asked for them -- including when

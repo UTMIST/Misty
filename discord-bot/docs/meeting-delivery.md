@@ -144,6 +144,10 @@ send returns a message ID. If the catalog update loses its reply, the
 recording keeps this acknowledgment. Recovery re-reads the record on its
 next poll. A successful catalog receipt appears as `link.posted`.
 
+With recording tracing enabled on Discord, a denied start records
+`capture.start_denied` even when the meeting backend is unconfigured.
+An eligible start against that fallback records `capture.start_failed`.
+
 
 The reader accepts allowlisted v1 events. It skips malformed records and
 lines over 2,048 characters, and reads an unterminated last line. It retains a

@@ -335,3 +335,43 @@ test('denied recording start never enters capture and a failed transport start h
   );
   assert.equal(replay(lines, records[0].trace_id).outcome, 'observed_error');
 });
+
+test('unconfigured recording surface traces denied and eligible starts through the actual context', () => {
+  const output = execFileSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `
+    import assert from 'node:assert/strict';
+    import { createAppContext } from './src/context.js';
+    import { runRecordAction } from './src/adapters/discord/recording.js';
+    const ctx = createAppContext({ recordingTraceEnabled: true }, { poster: async () => {} });
+    const request = { subcommand: 'start', guildId: 'private-guild', requesterId: 'private-user',
+      voiceChannel: {id: 'voice'}, textChannel: {} };
+    const command = {auth:'linked', subcommands:[{name:'start'}]};
+    ctx.directory.getPersonByDiscordId = async () => null;
+    const denied = await runRecordAction(request, ctx, command);
+    assert.ok(denied.ephemeral);
+    ctx.directory.getPersonByDiscordId = async () => ({active:true});
+    const failed = await runRecordAction({...request,save:false}, ctx, command);
+    assert.match(failed.content, /isn't configured/);
+  `,
+    ],
+    { cwd: fileURLToPath(new URL('..', import.meta.url)), encoding: 'utf8' },
+  );
+  const events = output.trim().split('\n').filter(Boolean).map(JSON.parse);
+  assert.deepEqual(
+    events.map((e) => e.event_name),
+    [
+      'record.saved_requested',
+      'capture.start_denied',
+      'record.pdf_requested',
+      'capture.start_failed',
+    ],
+  );
+  assert.equal(events[0].trace_id, events[1].trace_id);
+  assert.equal(events[2].trace_id, events[3].trace_id);
+  assert.notEqual(events[0].trace_id, events[2].trace_id);
+  assert.doesNotMatch(output, /private-/);
+});
