@@ -368,6 +368,15 @@ def test_remote_revocation_uncertain_does_not_restore_local_link(system, monkeyp
         assert "access_token" not in tx.get("person:" + person)
 
 
+def test_expired_unconfirmed_claim_is_released_after_status(system):
+    service, provider, directory, now, path, key = system
+    original, other = str(uuid4()), str(uuid4())
+    service.callback(begin(service, original), "code")
+    now[0] += 301
+    assert service.status(original, "123")["status"] == "reauthorization_required"
+    assert link(service, other)["github_id"] == 77
+
+
 def test_delayed_delete_executing_after_reconnection_cannot_clear_new_link(system, monkeypatch):
     service, provider, directory, now, path, key = system
     person = str(uuid4())

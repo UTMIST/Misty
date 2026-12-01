@@ -103,7 +103,8 @@ Before refreshing, the vault commits a `refreshing` marker without credentials.
 Successful rotated tokens are committed before profile or directory calls. A
 failed/ambiguous refresh, or a restart finding `refreshing`, discards the grant
 and requires reauthorization; it never retries the potentially consumed token.
-Expired confirmations also become terminal and discard credentials. Reconnect
+Expired confirmations also become terminal and discard credentials. An expired
+claim that was never verified releases the GitHub account ID. Reconnect
 invalidates earlier pending completion codes.
 
 Revocation verifies HMAC-SHA256 on the bounded raw webhook body and requires

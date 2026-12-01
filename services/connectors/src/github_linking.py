@@ -55,6 +55,18 @@ class GitHubLinking:
     def _generations(self, row):
         return row.get("directory_generations", [LEGACY_GENERATION])
 
+    def _confirmation_expired(self, row):
+        return (
+            "link_generation" not in row
+            or row["confirmation_expires_at"] <= self.clock()
+            or row["confirmation_attempts"] >= 5
+        )
+
+    def _has_verified_claim(self, row):
+        return bool(row.get("github_id")) and (
+            row.get("status") != "awaiting_confirmation" or row.get("previously_verified", False)
+        )
+
     def _terminal(self, row, status):
         result = dict(
             generation=row.get("generation", 0) + 1,
@@ -62,7 +74,7 @@ class GitHubLinking:
             directory_generations=self._generations(row),
             directory_cleanup_pending=True,
         )
-        if status != "unlinked" and row.get("github_id"):
+        if status != "unlinked" and self._has_verified_claim(row):
             result["github_id"] = row["github_id"]
         return result
 
@@ -136,7 +148,8 @@ class GitHubLinking:
                     and other.get("github_id") == profile["github_id"]
                     and not (
                         other.get("status") == "awaiting_confirmation"
-                        and other["confirmation_expires_at"] <= self.clock()
+                        and self._confirmation_expired(other)
+                        and not self._has_verified_claim(other)
                     )
                 ):
                     raise GitHubOAuthError("github_account_already_linked")
@@ -155,6 +168,7 @@ class GitHubLinking:
                         dict.fromkeys([*self._generations(old), link_generation])
                     ),
                     status="awaiting_confirmation",
+                    previously_verified=self._has_verified_claim(old),
                     confirmation_digest=hashlib.sha256(confirmation.encode()).hexdigest(),
                     confirmation_expires_at=self.clock() + 300,
                     confirmation_attempts=0,
@@ -174,11 +188,7 @@ class GitHubLinking:
                 or row["discord_id"] != discord_id
             ):
                 raise GitHubOAuthError("confirmation_unavailable")
-            if (
-                "link_generation" not in row
-                or row["confirmation_expires_at"] <= self.clock()
-                or row["confirmation_attempts"] >= 5
-            ):
+            if self._confirmation_expired(row):
                 row = self._terminal(row, "reauthorization_required")
                 failure = "confirmation_expired"
             else:
@@ -223,10 +233,7 @@ class GitHubLinking:
             row = tx.get("person:" + person_id)
         if row and (
             row.get("status") == "refreshing"
-            or (
-                row.get("status") == "awaiting_confirmation"
-                and ("link_generation" not in row or row["confirmation_expires_at"] <= self.clock())
-            )
+            or (row.get("status") == "awaiting_confirmation" and self._confirmation_expired(row))
         ):
             return self._retire(person_id, row, "reauthorization_required")
         if not row or row.get("status") != "linked":
