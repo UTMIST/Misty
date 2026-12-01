@@ -82,7 +82,9 @@ write retries. Keep the admin token outside logs and content-fetch tools.
 Apply the revised directory migration 012 before enabling the routes. Disposable
 preview databases that ran the earlier 012 need a fresh migration before testing. Upgrade, downgrade one
 revision, and upgrade again on a disposable database with existing directory rows.
-Use Members write for provisioning and read for inspection in GitHub; a GitHub
-App installation token must be rotated by the deployment's credential owner.
+The GitHub App installation token needs organization **Members: write** for
+both provisioning and inspection. Inspection checks IdP group mappings, and
+GitHub requires write permission even for [that GET endpoint](https://docs.github.com/en/enterprise-cloud@latest/rest/teams/team-sync#fine-grained-access-tokens-for-list-idp-groups-for-a-team).
+The deployment credential owner must rotate the installation token.
 Disable by revoking the dedicated consumer/admin keys; existing GitHub teams
 and membership are preserved. No production changes are made by these tests.
