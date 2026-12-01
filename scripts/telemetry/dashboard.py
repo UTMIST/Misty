@@ -30,7 +30,7 @@ CLIENT = b"""const loading = document.querySelector('#loading');
 function pending() {if(loading) loading.hidden=false;}
 document.addEventListener('submit',pending);
 document.addEventListener('click',e=>{if(e.target.closest('a')?.origin===location.origin) pending();});
-if(document.currentScript.hasAttribute('data-auto-refresh')) setTimeout(()=>location.reload(),60000);
+if(!new URLSearchParams(location.search).get('end')) setTimeout(()=>location.reload(),60000);
 """
 NAV = (
     ("recording", "overview", "Recordings"),
@@ -164,8 +164,7 @@ def report_page(db, raw, env, view, params, role, now, stale):
         body += render_recording(db, raw, view, params, role, base, period, flags, aged)
     else:
         raise LookupError
-    refresh = "" if params.get("end") else " data-auto-refresh"
-    return body + f'<script defer{refresh} src="/{env}/ui.js"></script></main>'
+    return body + f'<script defer src="/{env}/ui.js"></script></main>'
 
 
 def page(body):

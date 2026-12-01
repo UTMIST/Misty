@@ -76,15 +76,21 @@ def _cohort(db, traffic, start, end, floor=""):
     buckets = True
     reversed_rows = ""
     if db.execute("pragma table_info(health_reversed_observations)").fetchone():
-        reversed_rows = """union all
-            select r.service,r.operation,r.route,max(case when o.name='admitted' then 1 else 0 end),
+        start_key, route_key = "r.started", "r.route"
+        if db.execute("pragma table_info(health_run_starts)").fetchone():
+            start_key = "coalesce((select min(ts) from health_run_starts where run=r.id and ts>=:floor),r.started)"
+            route_key = """coalesce((select case when min(route)=max(route) then min(route)
+                        when count(*)>0 then 'other' end from health_run_starts
+                        where run=r.id and ts>=:floor and ts<:end),r.route)"""
+        reversed_rows = f"""union all
+            select r.service,r.operation,{route_key},max(case when o.name='admitted' then 1 else 0 end),
                    case when count(distinct case when o.name='end' then o.result end)=1
                         then min(case when o.name='end' then o.result end) else 'unknown' end,
                    case when count(distinct case when o.name='end' then o.elapsed end)=1
                         then min(case when o.name='end' then o.elapsed end) else -1 end,1
             from health_runs r left join health_reversed_observations o
               on o.run=r.id and o.ts>=:floor and o.ts<:end
-            where r.traffic=:traffic and r.started>=:start and r.started<:end and r.sealed=-1
+            where r.traffic=:traffic and {start_key}>=:start and {start_key}<:end and r.sealed=-1
             group by r.id"""
     elif db.execute(
         """select 1 from health_runs where started>=:start and started<:end and
@@ -192,6 +198,20 @@ def _catalog(db, traffic, end, floor=""):
     )
     refresh_group = "refresh_group" if "refresh_group" in fields else "null"
     lineage = "lineage_conflict_at" if "lineage_conflict_at" in fields else "null"
+    opening = "started"
+    run_opening = "started"
+    opening_dispute = "0"
+    if db.execute("pragma table_info(health_run_starts)").fetchone():
+        # Date a sample from its earliest retained opening. A job must have
+        # completed after every opening visible at this reporting cutoff.
+        opening = """coalesce((select case health_jobs.operation when 'catalog.freshness'
+                          then min(ts) else max(ts) end from health_run_starts
+                          where run=health_jobs.id and ts>=:floor and ts<:end),started)"""
+        run_opening = """coalesce((select max(ts) from health_run_starts where run=health_runs.id
+                              and ts>=:floor and ts<:end),started)"""
+        opening_dispute = """exists(select 1 from health_run_starts where run=health_jobs.id
+                              and ts>=:floor and ts<:end
+                              and (owner is not health_jobs.refresh_group or ts>health_jobs.ts))"""
     has_terminals = bool(db.execute("pragma table_info(health_job_ends)").fetchone())
     last_dispute = (
         """(select max(e.ts) from health_job_ends e
@@ -200,7 +220,7 @@ def _catalog(db, traffic, end, floor=""):
         else conflict
     )
     jobs = f"""with observed as (
-      select traffic,operation,case when started>=:floor and started<=ts then started end as started,{refresh_group} as refresh_group,{lineage} as lineage_conflict_at,case when {conflict}<:end then coalesce({last_dispute},{conflict}) else ts end as ts,
+      select traffic,operation,case when {opening}>=:floor and {opening}<=ts then {opening} end as started,{refresh_group} as refresh_group,{lineage} as lineage_conflict_at,{opening_dispute} as opening_dispute,case when {conflict}<:end then coalesce({last_dispute},{conflict}) else ts end as ts,
         case when {conflict}<:end then 'unknown' else result end as result,
         case when {conflict}<:end or {measures_conflict}<:end then '{{}}' else measures end as measures
       from health_jobs where ts>=:floor and ts<:end
@@ -293,11 +313,11 @@ def _catalog(db, traffic, end, floor=""):
     # Its terminal is sufficient evidence even when its start was lost.
     catalog_changed = db.execute(
         jobs
-        + """select 1 where exists (select 1 from observed where
+        + f"""select 1 where exists (select 1 from observed where
                 (ts>=:sample or (:legacy and result='unknown')) and (operation='catalog.discovery' or
                     (operation='catalog.refresh' and (traffic!=:traffic or :owner is null or refresh_group is not :owner))))
              or exists (select 1 from health_runs where operation in ('catalog.refresh','catalog.discovery')
-                and started>=:floor and started<:end and (ended is null or ended>=:end or ended<started))
+                and {run_opening}>=:floor and {run_opening}<:end and (ended is null or ended>=:end or ended<{run_opening}))
              or (:owner is not null and (
                 not exists (select 1 from jobs where refresh_group=:owner)
                 or exists (select 1 from jobs where refresh_group=:owner
@@ -336,12 +356,13 @@ def _catalog(db, traffic, end, floor=""):
     # receipts carried a refresh link. Column presence alone cannot identify
     # the projection that checked both receipts.
     ownership_checked = db.execute(
-        "select 1 from meta where key='health_freshness_ownership' and value='1'"
+        "select 1 from meta where key='health_freshness_ownership' and value='2'"
     ).fetchone()
     if (
         not ownership_checked
         or not last["started"]
         or catalog_changed
+        or last["opening_dispute"]
         or (last["lineage_conflict_at"] and last["lineage_conflict_at"] < end)
         or age >= 65
         or last["result"] != "success"

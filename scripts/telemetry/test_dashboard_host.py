@@ -617,16 +617,15 @@ class DashboardHostTests(unittest.TestCase):
             const assert = require('node:assert/strict');
             const vm = require('node:vm');
             const client = require('node:fs').readFileSync(0, 'utf8');
-            for (const live of [false, true]) {
+            for (const [search, live] of [['?end=2026-11-20T12:00:00Z',false],['?end=',true],['?hours=6',true]]) {
                 const timers = [];
                 let reloads = 0;
                 vm.runInNewContext(client, {
                     document: {
-                        currentScript: {hasAttribute: name => live && name === 'data-auto-refresh'},
                         querySelector: () => null,
                         addEventListener: () => {},
                     },
-                    location: {search: '?end=', reload: () => reloads++},
+                    location: {search, reload: () => reloads++},
                     URLSearchParams,
                     setTimeout: (callback, delay) => timers.push([callback, delay]),
                 });
@@ -734,12 +733,10 @@ class DashboardHostTests(unittest.TestCase):
                 for query in ("", "?end="):
                     status, live = get(url, "/" + query)
                     self.assertEqual(status, 200)
-                    self.assertIn("data-auto-refresh", live)
                     self.assertIn('name="end" value="" placeholder="', live)
                 end = iso(datetime.now(timezone.utc))
                 status, historical = get(url, "/?end=" + end)
                 self.assertEqual(status, 200)
-                self.assertNotIn("data-auto-refresh", historical)
                 self.assertIn(f'name="end" value="{end}"', historical)
                 saved = snap.with_suffix(".saved")
                 snap.rename(saved)
@@ -754,6 +751,11 @@ class DashboardHostTests(unittest.TestCase):
                 self.assertEqual(get(url, absent_route)[0], 404)
                 self.assertEqual(get(url, "/production/health")[0], 403)
                 self.assertEqual(get(url, "/local/attempt/" + TRACE)[0], 403)
+                with closing(sqlite3.connect(snap)) as db, db:
+                    db.execute("delete from meta where key='generated'")
+                status, outage = get(url, "/")
+                self.assertEqual(status, 503)
+                self.assertIn("Measurements unavailable", outage)
             finally:
                 server.terminate()
                 try:

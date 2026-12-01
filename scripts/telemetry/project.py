@@ -90,14 +90,13 @@ def readonly(path, environment, *, kind=None):
                     "attempts",
                     "spans",
                 } <= tables
-            if (
-                not recognized
-                or not meta.get("generated")
-                or tables.intersection({"events", "sources", "summaries"})
+            if not recognized or tables.intersection(
+                {"events", "sources", "summaries"}
             ):
                 raise StoreMismatch(
                     "expected a dashboard snapshot without collector tables"
                 )
+            stored_time(meta.get("generated"), "snapshot generation time")
         return db
     except BaseException:
         db.close()
@@ -129,7 +128,7 @@ def build(source, output, env, now=None):
         rebuild(source, output, env, now, replace_existing=existing)
 
 
-def prune_job_ends(db, cutoff):
+def prune_job_ends(db, cutoff, has_openings):
     # Only jobs with multiple terminal observations need secondary rows. Rebase
     # their summary on the first surviving receipt, exactly as a raw rebuild does.
     jobs = db.execute(
@@ -154,6 +153,12 @@ def prune_job_ends(db, cutoff):
             and started
             and started >= cutoff
             and start_owner != owner
+            and not (
+                has_openings
+                and db.execute(
+                    "select 1 from health_run_starts where run=? limit 1", (job,)
+                ).fetchone()
+            )
         ):
             disagreement = max(started, ts)
             lineage = min(lineage or disagreement, disagreement)
@@ -199,7 +204,7 @@ def prune_snapshot(output, env, now=None):
                 (cutoff, cutoff, cutoff, cutoff),
             )
         if "health_job_ends" in tables:
-            prune_job_ends(db, cutoff)
+            prune_job_ends(db, cutoff, "health_run_starts" in tables)
         elif (
             "health_jobs" in tables
             and db.execute(
@@ -209,6 +214,14 @@ def prune_snapshot(output, env, now=None):
             # Earlier projectors did not keep subsequent receipts. After expiring
             # a job's first end we cannot certify the surviving catalog history.
             db.execute("delete from meta where key='health_freshness_ownership'")
+        if "health_run_starts" in tables:
+            db.execute("delete from health_run_starts where ts<?", (cutoff,))
+            for table in ("health_jobs", "health_runs"):
+                db.execute(
+                    f"""update {table} set started=(select min(ts) from health_run_starts where run={table}.id)
+                               where started<? and exists(select 1 from health_run_starts where run={table}.id)""",
+                    (cutoff,),
+                )
         # An older snapshot can contain data for a workflow no longer installed.
         # Expire its rows even when its projection and the raw store are absent.
         for table, stamp in (

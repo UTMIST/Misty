@@ -7,7 +7,6 @@ import json
 def materialize(raw, snap, cutoff, *, resource_cutoff=None):
     snap.executescript("""
         create table if not exists meta(key text primary key,value text);
-        insert into meta values ('health_freshness_ownership','1');
         create table health_minutes(traffic text, minute text, service text, operation text, route text, admitted integer,
           result text, latency integer, n integer,
           primary key(traffic,minute,service,operation,route,admitted,result,latency)) without rowid;
@@ -18,6 +17,8 @@ def materialize(raw, snap, cutoff, *, resource_cutoff=None):
         create index health_catalog_intervals on health_runs(started,ended)
           where operation in ('catalog.refresh','catalog.discovery');
         create table health_reversed_observations(run integer,ts text,name text,result text,elapsed integer);
+        create table health_run_starts(run integer, ts text, route text, owner integer);
+        create index run_openings on health_run_starts(run,ts);
         create index reversed_run_time on health_reversed_observations(run,ts);
         create table health_jobs(id integer primary key,traffic text,operation text,ts text,started text,result text,measures text,conflict_at text,measures_conflict_at text,refresh_group integer,lineage_conflict_at text);
         create index job_end on health_jobs(traffic,operation,ts);
@@ -30,6 +31,10 @@ def materialize(raw, snap, cutoff, *, resource_cutoff=None):
         create table health_resources(service text,observed_at text,cpu_cores real,memory_bytes integer,deployed_at text,
           primary key(service,observed_at)) without rowid;
     """)
+    if raw.execute(
+        "select 1 from sqlite_master where type='index' and name='span_opening'"
+    ).fetchone():
+        snap.execute("insert into meta values ('health_freshness_ownership','2')")
     # Certify only the reads in the same raw snapshot as the projected counts.
     if raw.execute("pragma table_info(source_windows)").fetchone():
         snap.executemany(
@@ -72,6 +77,12 @@ def materialize(raw, snap, cutoff, *, resource_cutoff=None):
     # back to it through the guard-release request. Keep only a snapshot-local
     # number in the aggregate database so the UI can compare their intervals.
     refresh_groups = {}
+
+    def owner_number(traffic, trace):
+        if trace is None:
+            return None
+        return refresh_groups.setdefault((traffic, trace), len(refresh_groups) + 1)
+
     grouped = groupby(events, key=lambda row: tuple(row[:5]))
     for run_id, (identity, group) in enumerate(grouped, 1):
         service, traffic, op, trace, _ = identity
@@ -83,14 +94,18 @@ def materialize(raw, snap, cutoff, *, resource_cutoff=None):
         job_measures = refresh_group = first_owner = lineage_conflict = None
         start_owner = None
         later_ends = []
+        openings = []
         for row in group:
             name, ts, value, elapsed, payload = row[5:]
             last = ts
-            if name == "start" and start is None:
-                start = ts
+            if name == "start":
                 opening = json.loads(payload)
-                route = opening.get("route", "")
-                start_owner = opening.get("link_trace_id")
+                owner = (
+                    opening.get("link_trace_id") if op == "catalog.freshness" else None
+                )
+                openings.append((ts, opening.get("route", ""), owner))
+                if start is None:
+                    start, route, start_owner = openings[0]
             elif name == "admitted" and admitted is None:
                 admitted = ts
             elif name == "end":
@@ -109,10 +124,7 @@ def materialize(raw, snap, cutoff, *, resource_cutoff=None):
                         if op == "catalog.freshness"
                         else trace
                     )
-                    if origin:
-                        owner_group = refresh_groups.setdefault(
-                            (traffic, origin), len(refresh_groups) + 1
-                        )
+                    owner_group = owner_number(traffic, origin)
                 if ended is None:
                     first_owner, refresh_group = origin, owner_group
                     ended, result, latency, job_measures = ts, value, elapsed, measures
@@ -140,10 +152,25 @@ def materialize(raw, snap, cutoff, *, resource_cutoff=None):
                   on conflict(traffic,ts,name) do update set n=n+1""",
                     (traffic, ts, name),
                 )
+        multiple_starts = len(openings) > 1
+        if multiple_starts:
+            snap.executemany(
+                "insert into health_run_starts values(?,?,?,?)",
+                (
+                    (
+                        run_id,
+                        stamp,
+                        template,
+                        owner_number(traffic, owner),
+                    )
+                    for stamp, template, owner in openings
+                ),
+            )
         if job_measures is not None:
             if (
                 op == "catalog.freshness"
                 and start is not None
+                and not multiple_starts
                 and start_owner != first_owner
             ):
                 disagreement = max(start, ended)
@@ -165,13 +192,7 @@ def materialize(raw, snap, cutoff, *, resource_cutoff=None):
                 ),
             )
             if later_ends:
-                opening_group = (
-                    refresh_groups.setdefault(
-                        (traffic, start_owner), len(refresh_groups) + 1
-                    )
-                    if start_owner
-                    else None
-                )
+                opening_group = owner_number(traffic, start_owner)
                 snap.executemany(
                     "insert into health_job_ends values(null,?,?,?,?,?,?)",
                     ((run_id, *end, opening_group) for end in later_ends),
@@ -180,7 +201,11 @@ def materialize(raw, snap, cutoff, *, resource_cutoff=None):
             continue
         minute = start[:16] + ":00.000Z"
         sealed = int(last[:16] == start[:16])
-        if (ended and ended < start) or (admitted and admitted < start):
+        if (
+            multiple_starts
+            or (ended and ended < start)
+            or (admitted and admitted < start)
+        ):
             # A clock correction can make observations expire before their cohort.
             # Keep their content-free values so even an offline view can reaggregate.
             sealed = -1

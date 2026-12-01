@@ -72,6 +72,64 @@ def ingest(db, folder, *events, service=None):
 
 
 class TerminalConflictsTest(unittest.TestCase):
+    def test_later_opening_cannot_certify_a_completed_freshness_read(self):
+        sample = span("catalog.freshness", "documentation-system")
+        counts = dict(
+            eligible=1,
+            content_current=1,
+            index_current=1,
+            access_current=1,
+            content_unknown=0,
+            index_unknown=0,
+            access_unknown=0,
+        )
+        receipts = [
+            event(sample, "start", "started", 1),
+            event(sample, "end", "success", 2, measures=counts),
+            event(sample, "start", "started", 3),
+        ]
+        with (
+            TemporaryDirectory() as d,
+            closing(connect(Path(d) / "raw", "local")) as db,
+            closing(sqlite3.connect(":memory:")) as view,
+        ):
+            self.assertEqual(ingest(db, d, *reversed(receipts))["added"], 3)
+            view.row_factory = sqlite3.Row
+            materialize(db, view, iso(START))
+            for cutoff, unknown in ((3, False), (4, True)):
+                page = _catalog(
+                    view, "synthetic", iso(START + timedelta(seconds=cutoff))
+                )
+                self.assertIn("<td>content</td><td>1</td><td>1</td>", page)
+                self.assertEqual("Current document state unknown" in page, unknown)
+
+    def test_disputed_http_templates_and_parent_edges_survive_ingest(self):
+        request = span("http.request", "team-tracking")
+        first = event(request, "start", "started", 1, route="/people/by-email")
+        second = event(request, "start", "started", 3, route="/people/{person_id}")
+        end = event(request, "end", "success", 2)
+        other_parent = dict(end, event_id=uuid4().hex, parent_span_id="b" * 16)
+        with (
+            TemporaryDirectory() as d,
+            closing(connect(Path(d) / "raw", "local")) as raw,
+            closing(sqlite3.connect(":memory:")) as snap,
+        ):
+            self.assertEqual(
+                ingest(raw, d, second, other_parent, end, first)["added"], 4
+            )
+            snap.row_factory = sqlite3.Row
+            materialize(raw, snap, iso(START))
+            for floor, stop, route in (
+                (0, 3, first["route"]),
+                (0, 4, "other"),
+                (3, 4, second["route"]),
+            ):
+                left = iso(START + timedelta(seconds=floor))
+                rows, _ = _cohort(
+                    snap, "synthetic", left, iso(START + timedelta(seconds=stop)), left
+                )
+                self.assertEqual([(r["route"], r["n"]) for r in rows], [(route, 1)])
+
     def test_replay_order_legacy_upgrade_and_hourly_totals(self):
         answer = span("answer", "discord-bot")
         start = event(answer, "start", "started", 0)
@@ -89,7 +147,7 @@ class TerminalConflictsTest(unittest.TestCase):
                     with closing(connect(path, "local")) as db:
                         if old:
                             db.executescript("""
-                                drop index span_start;
+                                drop index span_opening;
                                 drop index span_end_observation;
                                 create unique index terminal on events(trace_id,span_id,event_name)
                                  where event_name in ('start','end');
@@ -437,6 +495,9 @@ class TerminalConflictsTest(unittest.TestCase):
                 for cutoff in (5, 7, 8):
                     self.assertIn(warning, page(db, cutoff))
                 self.assertNotIn(warning, page(db, 10))
+                ingest(db, d, event(refresh, "start", "started", 10))
+                self.assertNotIn(warning, page(db, 10))
+                self.assertIn(warning, page(db, 11))
 
     def test_freshness_waits_for_its_own_completed_refresh(self):
         service = "documentation-system"
@@ -468,6 +529,7 @@ class TerminalConflictsTest(unittest.TestCase):
                         db,
                         d,
                         event(run, "start", "started", begin),
+                        *([event(run, "start", "started", 0)] if begin else []),
                         *([event(run, "end", result, finish)] if result else []),
                         event(sample, "start", "started", 2),
                         event(sample, "end", "success", 3, measures=measures),
@@ -699,6 +761,15 @@ class TerminalConflictsTest(unittest.TestCase):
             with closing(sqlite3.connect(":memory:")) as rebuilt:
                 materialize(raw, rebuilt, iso(START))
                 self.assertFalse(shows_unknown(rebuilt))
+                # Rebuilding from a collector that still discards disputed
+                # starts cannot certify the sample either.
+                raw.execute("drop index span_opening")
+                raw.execute(
+                    "create unique index span_start on events(trace_id,span_id) where event_name='start'"
+                )
+                with closing(sqlite3.connect(":memory:")) as old_collector_view:
+                    materialize(raw, old_collector_view, iso(START))
+                    self.assertTrue(shows_unknown(old_collector_view))
                 # Intermediate projectors retained a group and conflict time but
                 # could silently discard a missing link on one of the receipts.
                 rebuilt.execute(

@@ -180,7 +180,9 @@ and contribute no latency sample. When a producer clock moves backward, an
 admission or terminal can expire before its start. The view counts the retained
 start and uses only the remaining receipts for admission, outcome and latency.
 Older snapshots can lack those individual receipts and show an unknown outcome
-until rebuilt. Disputed catalog counts display as unknown.
+until rebuilt. Disputed catalog counts display as unknown. If opening receipts
+for one HTTP request disagree on its route template, the request counts once
+under `other` for periods that include both observations.
 
 Admission is a separate positive observation. Full answers require Discord to
 accept all intended parts. An unrecognized answer or HTTP outcome counts as
@@ -211,7 +213,7 @@ every traffic class because they affect the same environment catalog.
 The job tables and last sampled counts still use the selected traffic class. A sample linked to a refresh can establish current state once its own
 run reports `drained` or `gaps`. An observed owner start later than the sample
 start makes that sequence uncertain. Its terminal can arrive before or after the read. If the start and end identify different refreshes, only one carries a refresh link, or
-terminal receipts disagree about ownership, the counts remain visible and current
+opening or terminal receipts disagree about ownership, the counts remain visible and current
 state is unknown. A missing start, a start dated after its end, tied sample times, a failed
 sample or a sample at least 65 minutes old also leaves current state unknown.
 Older snapshots still show sampled counts and job outcomes. The reader marks
@@ -294,7 +296,7 @@ stored observations within the 30-day limit while jobs are running. When
 resuming an offline pilot, prune expired rows before opening the dashboard.
 After updating the collector, reopen the raw database with the collector and
 rebuild the snapshot before restarting the dashboard. Older collectors discarded
-conflicting end events. Recover them by reimporting the original logs while the
+conflicting start and end events. Recover them by reimporting the original logs while the
 events are within retention.
 
 ### Importing local Railway resource samples

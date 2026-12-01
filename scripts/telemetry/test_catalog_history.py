@@ -38,6 +38,74 @@ def expected(history, end):
 
 
 class CatalogHistoryTest(unittest.TestCase):
+    def test_disputed_openings_survive_replay_and_expire_independently(self):
+        from health import _catalog, _cohort
+
+        sample = span("catalog.freshness", "documentation-system")
+        counts = dict(
+            eligible=1,
+            content_current=1,
+            index_current=1,
+            access_current=1,
+            content_unknown=0,
+            index_unknown=0,
+            access_unknown=0,
+        )
+        for timestamp, reverse in product((1, 3), (False, True)):
+            with (
+                self.subTest(timestamp=timestamp, reverse=reverse),
+                TemporaryDirectory() as d,
+            ):
+                raw, offline, rebuilt = (
+                    Path(d) / n for n in ("raw", "offline", "rebuilt")
+                )
+                linked = event(
+                    sample,
+                    "start",
+                    "started",
+                    1,
+                    link_trace_id="c" * 32,
+                    link_span_id="d" * 16,
+                )
+                plain = event(sample, "start", "started", timestamp)
+                finish = event(sample, "end", "success", 4, measures=counts)
+                receipts = [linked, plain, finish]
+                with closing(connect(raw, "local")) as db:
+                    # Upgrade a collector with the old single-opening index.
+                    db.execute("drop index if exists span_opening")
+                    db.execute(
+                        "create unique index if not exists span_start on events(trace_id,span_id) where event_name='start'"
+                    )
+                    self.assertEqual(ingest(db, d, receipts[-1])["added"], 1)
+                with closing(connect(raw, "local")) as db:
+                    result = ingest(
+                        db, d, *(reversed(receipts) if reverse else receipts)
+                    )
+                    self.assertEqual(
+                        (result.get("added"), result.get("duplicate")), (2, 1)
+                    )
+                    self.assertEqual(ingest(db, d, *receipts)["duplicate"], 3)
+                build(raw, offline, "local", NOW)
+                for floor in (0, 2, 4):
+                    boundary = START + timedelta(seconds=floor)
+                    prune_snapshot(offline, "local", boundary + RETENTION)
+                    build(raw, rebuilt, "local", boundary + RETENTION)
+                    for path in (offline, rebuilt):
+                        with closing(readonly(path, "local")) as snap:
+                            end = iso(START + timedelta(seconds=5))
+                            page = _catalog(snap, "synthetic", end)
+                            self.assertIn("<td>content</td><td>1</td><td>1</td>", page)
+                            self.assertEqual(
+                                "Current document state unknown" in page,
+                                not (floor == 2 and timestamp == 3),
+                            )
+                            rows, _ = _cohort(
+                                snap, "synthetic", iso(boundary), end, iso(boundary)
+                            )
+                            self.assertEqual(
+                                sum(r["n"] for r in rows), int(floor <= timestamp)
+                            )
+
     def test_snapshot_prune_expires_read_start_before_its_terminal(self):
         from health import _catalog
 
