@@ -557,7 +557,7 @@ class MeetingSession:
         finally:
             self._cleanup()
 
-    def discard(self) -> None:
+    def discard(self) -> bool:
         """Lightweight teardown for abrupt disconnects (e.g. WS drop without a
         preceding ``POST /stop``): deregister the session and abort each
         speaker's Transcribe stream. Deliberately does NOT transcribe/summarize/build a PDF -- those
@@ -567,7 +567,10 @@ class MeetingSession:
         Idempotent: safe to call more than once, and safe to call after
         ``stop()`` has already run (both funnel through the same cleanup).
         """
+        if self._stop_requested or self._finalized:
+            return False
         self._cleanup()
+        return True
 
     def _cleanup(self) -> None:
         if self._finalized:

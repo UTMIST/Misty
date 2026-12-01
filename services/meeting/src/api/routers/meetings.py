@@ -140,11 +140,10 @@ def _valid_session_id(session_id: str) -> bool:
 def _discard(session, session_id: str, why: str) -> None:
     """Lightweight teardown, never allowed to raise out of a teardown path."""
     try:
-        session.discard()
+        if session.discard():
+            _logger.warning("session %s discarded (%s)", session_id, why)
     except Exception as e:  # noqa: BLE001 - log, don't crash teardown
         _logger.warning("ws disconnect teardown failed for %s: %s", session_id, e)
-    else:
-        _logger.info("session %s discarded (%s)", session_id, why)
 
 
 async def _discard_after_grace(registry, session, session_id: str, grace_s: float) -> None:
@@ -157,14 +156,8 @@ async def _discard_after_grace(registry, session, session_id: str, grace_s: floa
     session and this wakes up to find nothing to do.
     """
     await asyncio.sleep(grace_s)
-    if registry.get(session_id) is None:
-        return  # POST /stop claimed it inside the window -- nothing to discard
-    _logger.warning(
-        "session %s: no POST /stop within the %ss disconnect grace period; "
-        "discarding the transcript",
-        session_id,
-        grace_s,
-    )
+    if registry.get(session_id) is not session:
+        return
     _discard(session, session_id, "grace period expired")
 
 

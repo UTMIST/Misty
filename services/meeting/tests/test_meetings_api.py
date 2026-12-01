@@ -55,6 +55,7 @@ class FakeSession:
 
     def discard(self):
         self.discard_called = True
+        return True
 
 
 class FakeRegistry:

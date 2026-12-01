@@ -85,7 +85,7 @@ the service uses this value directly to anchor speech on the meeting timeline.
 
 Disconnecting (or erroring) **without** a preceding `POST /stop` **holds** the session for `DISCONNECT_GRACE_S` (default 60 s). Call `/stop` promptly to attempt recovery into minutes and a PDF. Disconnect releases the audio barrier immediately. Without an earlier explicit end marker the stop response reports `disconnected`.
 
-**Starting `/stop` does not cancel the grace timer.** At expiry, the timer checks only whether the session is still registered. If so, `discard()` aborts each speaker's Transcribe stream and deregisters the session, even when finalization is in progress. An unfinished transcript flush can therefore be interrupted; merely starting stop before expiry does not guarantee complete recovery. If the transcript is already assembled, teardown can still deregister the session while report generation or hand-off continues.
+Once the service accepts a stop, its finalizer owns cleanup. A socket disconnect or an expiring disconnect grace period lets the active speech flush and minutes handoff finish.
 
 `discard()` itself skips the finalize pipeline and produces no minutes or PDF. Without a `/stop` request, no artifacts are generated. Set `DISCONNECT_GRACE_S=0` to discard immediately instead.
 
