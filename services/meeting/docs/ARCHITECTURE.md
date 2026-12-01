@@ -214,7 +214,8 @@ After that, Postgres and the catalog's hourly runner own recovery. See the
 
 When shared telemetry is enabled, one stop request owns the finalize, audio
 drain, speech flush and report spans. Minute generation and PDF rendering
-have separate results. A successful PDF can contain fallback minutes. The
+have separate results. An empty model response yields placeholder minutes and
+a `partial` minutes result. A successful PDF can contain fallback minutes. The
 finalize span counts omitted speaker flushes separately from discarded frames.
 The handoff spans each authenticated catalog PUT, including retries. A
 confirmed PUT means the catalog accepted responsibility for the record.

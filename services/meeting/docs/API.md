@@ -239,7 +239,7 @@ content after the truncation point; this logs `salvaged truncated minutes JSON`
 but adds no response warning flag. Review the full transcript when completeness
 matters.
 
-**If `llm` is unreachable, `/stop` still returns 200** — `minutes` comes back as `{"summary": "(minutes unavailable: LLM service error)", "decisions": [], "action_items": []}` with a PDF built around it. There is no error status for a failed summarization; check the `summary` string.
+**If `llm` is unreachable, `/stop` still returns 200** — `minutes` comes back as `{"summary": "(minutes unavailable: LLM service error)", "decisions": [], "action_items": []}` with a PDF built around it. There is no error status for a failed summarization; check the `summary` string. A blank model reply also yields a placeholder summary and a PDF. A structured reply with a blank summary keeps its usable decisions and action items.
 
 **No meeting audio is returned, ever.** Audio exists only as transcription input — never mixed, never persisted, never written to disk.
 

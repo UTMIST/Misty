@@ -178,6 +178,20 @@ def test_minutes_span_distinguishes_salvaged_and_complete_output(monkeypatch):
     ]
 
 
+def test_empty_model_minutes_report_partial_and_preserve_usable_fields(monkeypatch):
+    from platform_auth import telemetry
+
+    events = []
+    monkeypatch.setenv("TELEMETRY_ENV", "local")
+    monkeypatch.setenv("TELEMETRY_ENABLED", "true")
+    monkeypatch.setattr(telemetry._emitter, "offer", events.append)
+    for content, decisions in [("   ", []), ('{"summary":"  ","decisions":["Ship"]}', ["Ship"])]:
+        minutes = summarize_minutes("The team agreed to ship.", FakeLlm(content))
+        assert "unavailable" in minutes.summary
+        assert minutes.decisions == decisions
+    assert [e["result"] for e in events if e["event_name"] == "end"] == ["partial", "partial"]
+
+
 def test_lossy_salvage_is_logged(caplog):
     """A salvaged response silently drops whatever came after the truncation.
     The PDF then looks authoritative while a decision the model actually made is

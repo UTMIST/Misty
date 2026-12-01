@@ -248,7 +248,10 @@ def _summarize(transcript, llm_client, model, call):
         # Check the UNWRAPPED candidate plus a JSON shape signal: a truncated
         # response never closes its fence, so a bare startswith("{") misses
         # ```json blocks and "Here are the minutes:" lead-ins.
-        if _looks_like_json_response(fallback):
+        if not fallback:
+            call.outcome("partial")
+            fallback = "(minutes unavailable: the model returned an empty response)"
+        elif _looks_like_json_response(fallback):
             call.outcome("partial")
             _logger.warning(
                 "could not parse or salvage minutes JSON (%s chars); "
@@ -259,13 +262,11 @@ def _summarize(transcript, llm_client, model, call):
         return Minutes(summary=fallback, decisions=[], action_items=[])
 
     summary = parsed.get("summary")
-    if not isinstance(summary, str):
+    if not isinstance(summary, str) or not summary.strip():
         call.outcome("partial")
-        # Salvage recovered SOMETHING but not the summary -- truncation landed
-        # before that value closed. Keep whatever else survived rather than
-        # throwing away a title and decisions the model really did produce.
+        # A missing or blank summary can accompany usable decisions and actions.
         _logger.warning("minutes response had no usable summary; keeping the other fields")
-        summary = "(summary unavailable: the model's response was cut off)"
+        summary = "(summary unavailable: the model supplied no usable summary)"
 
     raw_decisions = parsed.get("decisions", [])
     raw_action_items = parsed.get("action_items", [])
