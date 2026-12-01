@@ -1,4 +1,5 @@
 from functools import lru_cache
+from threading import Lock
 
 from platform_auth import InMemoryKeyStore, key_store_from_config
 
@@ -69,8 +70,17 @@ def get_github_teams():
     )
 
 
-@lru_cache(maxsize=1)
+_github_linking_init_lock = Lock()
+
+
 def get_github_linking():
+    # Serialize cache misses so every request in this worker shares one lifecycle lock.
+    with _github_linking_init_lock:
+        return _github_linking()
+
+
+@lru_cache(maxsize=1)
+def _github_linking():
     from fastapi import HTTPException
 
     from src.github_linking import GitHubLinking
