@@ -155,12 +155,18 @@ def delivery(
         raise HTTPException(409, "record is not available for delivery")
     if body.status == "posted" and not body.discord_message_id:
         raise HTTPException(422, "posted delivery requires discord_message_id")
+    if record.delivery_status == "disabled":
+        raise HTTPException(409, "delivery disabled")
+    if record.delivery_status == "posted":
+        if body.status == "failed" or (
+            body.status == "posted" and record.discord_message_id == body.discord_message_id
+        ):
+            return record.public()
+        raise HTTPException(409, "delivery receipt already committed")
     changes = {"delivery_status": body.status}
     if body.status == "pending":
         # A retry lost its Discord reply. Keep the last known message ID for
         # recovery and fence any worker that has already committed a receipt.
-        if record.delivery_status not in {"failed", "pending"}:
-            raise HTTPException(409, "delivery is no longer awaiting recovery")
         if body.discord_message_id and not record.discord_message_id:
             changes["discord_message_id"] = body.discord_message_id
         elif record.delivery_status == "pending":
@@ -173,5 +179,9 @@ def delivery(
         actor=actor,
     )
     if updated is None:
+        if body.status == "failed":
+            current = records.storage.get_meeting(meeting_id)
+            if current and not current.removed_at and current.delivery_status == "posted":
+                return current.public()
         raise HTTPException(409, "record changed; retry")
     return updated.public()

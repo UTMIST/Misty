@@ -52,6 +52,27 @@ test('catalog lookup failure retries without reporting a Discord failure', async
   assert.equal(f.posts.length, 1);
 });
 
+test('a delayed failed send honors a receipt already committed by a peer', async () => {
+  const f = setup();
+  const worker = createMeetingDelivery({
+    records: {
+      ...f.records,
+      update: async (_id, status) => {
+        assert.equal(status, 'failed');
+        return { ...f.record, delivery_status: 'posted', discord_message_id: 'peer' };
+      },
+    },
+    post: async () => {
+      throw new Error('Discord rejected this worker');
+    },
+  });
+  const result = await worker.deliver('meeting-1');
+  const marks = [];
+  traceMeetingDelivery({ mark: (mark) => marks.push(mark) }, result);
+  assert.deepEqual(marks, ['save.confirmed', 'link.posted']);
+  assert.equal(worker.hasPendingWork(), false);
+});
+
 test('concurrent immediate/recovery deliveries post once and retain a durable receipt', async () => {
   const f = setup();
   const delivery = createMeetingDelivery(f);

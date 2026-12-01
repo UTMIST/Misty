@@ -204,5 +204,33 @@ def test_ambiguous_retry_preserves_delivery_receipt_and_cannot_reopen_posted(flo
     assert update("pending").json()["version"] == retry.json()["version"]
     assert update("posted", "confirmed").status_code == 200
     assert update("pending", "stale").status_code == 409
+    # A worker read pending before its peer posted. Its delayed failure sees
+    # the committed receipt, and repeated acknowledgments are idempotent.
+    version = records.storage.get_meeting(record.meeting_id).version
+    for response in (update("failed"), update("posted", "confirmed")):
+        assert response.status_code == 200
+        assert response.json()["delivery_status"] == "posted"
+        assert response.json()["version"] == version
+    assert update("posted", "different").status_code == 409
     final = records.storage.get_meeting(record.meeting_id)
     assert (final.delivery_status, final.discord_message_id) == ("posted", "confirmed")
+
+
+def test_peer_posts_between_delivery_read_and_versioned_write(flow, monkeypatch):
+    client, records, _ = flow
+    record, _ = records.accept(uuid4(), payload(), actor="meeting")
+    records.advance(record.meeting_id)
+    storage = records.storage
+    change = storage.change_meeting
+
+    def raced(snapshot, changes, **kwargs):
+        change(snapshot, {"delivery_status": "posted", "discord_message_id": "peer"}, actor="peer")
+        return change(snapshot, changes, **kwargs)
+
+    monkeypatch.setattr(storage, "change_meeting", raced)
+    reply = client.patch(
+        f"/meeting-records/{record.meeting_id}/delivery", headers=AUTH, json={"status": "failed"}
+    )
+    assert reply.status_code == 200
+    assert reply.json()["delivery_status"] == "posted"
+    assert storage.get_meeting(record.meeting_id).discord_message_id == "peer"

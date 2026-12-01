@@ -96,7 +96,8 @@ export function createMeetingDelivery({ records, post, beginTrace }) {
       // A delivery failure never changes persistence state. Preserve any
       // message receipt so retry edits it rather than sending another copy.
       if (record.persistence_status === 'saved') {
-        await records.update(meetingId, 'failed', messageId, trace).catch(() => {});
+        const current = await records.update(meetingId, 'failed', messageId, trace).catch(() => {});
+        if (current?.delivery_status === 'posted') return { status: 'posted' };
       }
       return { status: 'failed', persistenceStatus: record?.persistence_status };
     }
