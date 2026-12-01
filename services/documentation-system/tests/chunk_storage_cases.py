@@ -9,7 +9,7 @@ import pytest
 from contracts.types import MAX_CHUNK_CHARS, DocChunk, SourceGrant
 from contracts.visibility import Actor, DENY, SEE_ALL
 from src.content import content_hash
-from contracts.vocabulary import VocabularyRunBusy
+from contracts.vocabulary import VocabularyRunBusy, VocabularySnapshotIncomplete
 from src.vocabulary import rank_snapshot
 from tests.fake_embedder import FAKE_MODEL
 
@@ -99,6 +99,34 @@ class ChunkStorageCases:
         adapter.replace_doc_chunks(doc.id, [make_chunk(text="EigenAI")])
         third = adapter.record_vocabulary_week(week + timedelta(days=14), model, rank)
         assert third.additions == ["eigenai"] and third.removals == ["utmist"]
+
+    def test_weekly_vocabulary_retries_incomplete_model_cutovers(self, adapter):
+        week = date(2026, 11, 23)
+        model = "text-embedding-3-small"
+        rank = partial(rank_snapshot, excluded=set(), rule_versions={})
+        assert not adapter.record_vocabulary_week(week - timedelta(days=7), model, rank).candidates
+
+        first, second = make_doc(adapter), make_doc(adapter)
+        adapter.replace_doc_chunks(first.id, [make_chunk(text="Scene3")])
+        adapter.replace_doc_chunks(second.id, [make_chunk(text="EigenAI EigenAI")])
+        original = adapter.record_vocabulary_week(week, model, rank)
+        assert original.additions == ["eigenai"]
+
+        week += timedelta(days=7)
+        adapter.replace_doc_chunks(
+            first.id, [make_chunk(text="Scene3", embedding_model=LARGE_MODEL)]
+        )
+        with pytest.raises(VocabularySnapshotIncomplete):
+            adapter.record_vocabulary_week(week, LARGE_MODEL, rank)
+
+        adapter.replace_doc_chunks(
+            second.id, [make_chunk(text="EigenAI EigenAI", embedding_model=LARGE_MODEL)]
+        )
+        with pytest.raises(VocabularySnapshotIncomplete):
+            adapter.record_vocabulary_week(week, model, rank)
+        retry = adapter.record_vocabulary_week(week, LARGE_MODEL, rank)
+        assert retry.additions == retry.removals == []
+        assert [candidate.key for candidate in retry.candidates] == ["eigenai"]
 
     def test_chunk_round_trip_with_unicode_offsets_and_order(self, adapter):
         doc = make_doc(adapter)

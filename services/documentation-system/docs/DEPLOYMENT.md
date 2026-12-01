@@ -947,6 +947,8 @@ and [provided variables](https://docs.railway.com/variables/reference).
 Monitor the command's exit status and aggregate completion counts, and check for a
 successful row each week. A duplicate trigger in the same UTC week exits
 successfully without replacing its result. An overlap or failure returns nonzero.
+For `reason=incomplete_model_coverage`, check that the worker uses the catalog's
+served model and that every document with stored chunks has that model's set.
 Retry an interrupted staging run during the same week with
 [`railway cron run --service doc-vocabulary --environment staging`](https://docs.railway.com/cli/cron#railway-cron-run)
 or the dashboard's Cron Runs tab. If the week has passed, the next successful run

@@ -23,6 +23,7 @@ from contracts.vocabulary import (
     VocabularyChunk,
     VocabularyRunBusy,
     VocabularySnapshot,
+    VocabularySnapshotIncomplete,
 )
 from contracts.visibility import ActorContext, SEE_ALL, doc_visible
 from src.content import content_hash
@@ -79,6 +80,9 @@ class InMemoryStorageAdapter:
                 else set()
             )
             # Writers replace each document's mapping; a shallow copy fixes the snapshot.
+            stored = self._chunks.copy()
+            if any(model not in models for models in stored.values()):
+                raise VocabularySnapshotIncomplete
             chunks = sorted(
                 (
                     VocabularyChunk(
@@ -88,7 +92,7 @@ class InMemoryStorageAdapter:
                         chunk.end_offset,
                         chunk.chunk_text,
                     )
-                    for doc_id, models in self._chunks.copy().items()
+                    for doc_id, models in stored.items()
                     for chunk in models.get(model, ())
                 ),
                 key=lambda row: (row.doc_id, row.start, row.ordinal),

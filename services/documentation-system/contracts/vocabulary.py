@@ -35,3 +35,7 @@ BuildVocabularySnapshot = Callable[[Iterable[VocabularyChunk], set[str]], Vocabu
 
 class VocabularyRunBusy(Exception):
     """A vocabulary run already holds the job lock."""
+
+
+class VocabularySnapshotIncomplete(Exception):
+    """An indexed document lacks a chunk set for the chosen model."""

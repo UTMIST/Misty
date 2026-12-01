@@ -956,7 +956,8 @@ this persistence boundary. No durable PDF copy is retained by the platform.
 
 The private [vocabulary job](DEPLOYMENT.md#weekly-transcription-vocabulary-candidates)
 scans all stored chunk text for the served embedding model in one database
-snapshot. If reindexing has yet to replace a set, the job ranks the stored set.
+snapshot. If any document with stored chunks lacks that model, the job
+leaves the checkpoint open for a retry. If reindexing has yet to replace a set, the job ranks the stored set.
 Source offsets join adjacent chunks and remove overlap before tokenization.
 The job matches whole tokens case-insensitively against the pinned dictionaries,
 drops numbers, ordinals and tokens longer than 256 characters, then selects the top

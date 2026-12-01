@@ -20,6 +20,7 @@ from contracts.vocabulary import (
     VocabularyChunk,
     VocabularyRunBusy,
     VocabularySnapshot,
+    VocabularySnapshotIncomplete,
 )
 from src.api.deps import get_storage
 from src.config import get_settings
@@ -40,7 +41,7 @@ _TOKEN = regex.compile(
 _NUMBER = regex.compile(r"(?:\p{N}\p{M}*)+(?:[.,'’-](?:\p{N}\p{M}*)+)*(?:st|nd|rd|th)?")
 # Prevent an unbroken ID or encoded blob spanning chunks from becoming a term.
 _MAX_TERM_CHARS = 256
-_RULE_VERSION = "1"
+_RULE_VERSION = "2"
 
 
 def _key(word: str) -> str:
@@ -103,6 +104,7 @@ def rank_snapshot(
                 # NFKC can turn numeric characters such as Ⅷ into letters.
                 if (
                     len(key) > _MAX_TERM_CHARS
+                    or spelling.isnumeric()
                     or key in excluded
                     or _NUMBER.fullmatch(key)
                     or _NUMBER.fullmatch(spelling.casefold())
@@ -162,6 +164,9 @@ def main(argv: list[str] | None = None) -> int:
         snapshot = get_storage().record_vocabulary_week(
             week, RESOLVED_EMBED_MODELS[get_settings().search_embed_model], build
         )
+    except VocabularySnapshotIncomplete:
+        print(f"vocabulary week={week} status=failed reason=incomplete_model_coverage")
+        return 1
     except VocabularyRunBusy:
         print(f"vocabulary week={week} status=busy")
         return 1

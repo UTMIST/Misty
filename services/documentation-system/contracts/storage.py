@@ -68,7 +68,9 @@ class StorageAdapter(Protocol):
         The stream includes stored chunks for the model, ordered by document, offset
         and ordinal. The callback consumes it synchronously without external I/O.
         None means the week or a later one is already recorded. VocabularyRunBusy
-        signals overlap. A failure leaves the previous successful checkpoint intact.
+        signals overlap. VocabularySnapshotIncomplete signals that an indexed
+        document has no chunk set for the chosen model. A failure leaves the
+        previous successful checkpoint intact.
         """
         ...
 
