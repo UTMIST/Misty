@@ -17,6 +17,8 @@ Connect
   as the very first message. If that message is missing, malformed, or the
   key fails validation, the socket is closed immediately with WS close code
   ``1008`` (policy violation) before any audio is processed.
+- The first auth frame can include ``"request_ready": true`` to receive a
+  ``session_ready`` text frame after registration, before queued audio is consumed.
 - ``guild_id`` (query param, optional): passed straight through to
   ``SessionRegistry.create``. If omitted, ``session_id`` is used as the
   guild_id (explicit fallback -- this task does not implement sourcing
@@ -322,6 +324,7 @@ async def stream_meeting(
         await websocket.close(code=1008)
         return
 
+    request_ready = False
     if key is not None:
         # Auth-at-handshake path: reject before accept() so a bad key never
         # gets a full WS connection.
@@ -338,6 +341,7 @@ async def stream_meeting(
             payload = json.loads(first)
             if isinstance(payload, dict):
                 resolved_key = payload.get("key")
+                request_ready = payload.get("request_ready") is True
         except WebSocketDisconnect:
             return
         except Exception:  # noqa: BLE001 - any failure to get a valid text key
@@ -363,6 +367,8 @@ async def stream_meeting(
     close_code: int | None = None
 
     try:
+        if request_ready:
+            await websocket.send_text("session_ready")
         while True:
             message = await websocket.receive()
             if message["type"] == "websocket.disconnect":

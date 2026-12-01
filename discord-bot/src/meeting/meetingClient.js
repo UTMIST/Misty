@@ -78,10 +78,16 @@ export function createMeetingClient({
     let dead = false;
     let closing = false;
     const queue = [];
+    let finishRegistration;
+    const registration = new Promise((resolve) => (finishRegistration = resolve));
+    const onMessage = (event) => {
+      if ((event.data ?? event).toString() === 'session_ready') finishRegistration(true);
+    };
 
     const onErrorEvent = (e) => {
       if (dead) return;
       dead = true;
+      finishRegistration(false);
       queue.length = 0;
       console.error('meeting stream error:', e?.message ?? e);
       try {
@@ -107,6 +113,7 @@ export function createMeetingClient({
       // can stop the recorder rather than keep capturing into a dead socket.
       if (dead) return;
       dead = true;
+      finishRegistration(false);
       queue.length = 0;
       // ALWAYS log the close code. It is the only thing that says why a live
       // recording dropped, and discarding it here is what made two production
@@ -135,17 +142,19 @@ export function createMeetingClient({
       if (dead || closing) return;
       open = true;
       // Authenticate before releasing any queued control or audio frames.
-      if (!send(JSON.stringify({ key: apiKey }))) return;
+      if (!send(JSON.stringify({ key: apiKey, request_ready: true }))) return;
       for (const data of queue.splice(0)) {
         if (!send(data)) break;
       }
     };
 
     if (typeof ws.addEventListener === 'function') {
+      ws.addEventListener('message', onMessage);
       ws.addEventListener('open', onOpen);
       ws.addEventListener('error', onErrorEvent);
       ws.addEventListener('close', onCloseEvent);
     } else if (typeof ws.on === 'function') {
+      ws.on('message', onMessage);
       ws.on('open', onOpen);
       ws.on('error', onErrorEvent);
       ws.on('close', onCloseEvent);
@@ -173,9 +182,22 @@ export function createMeetingClient({
         if (!dispatch(JSON.stringify({ end_of_audio: true }))) {
           throw new MeetingUnavailable('end-of-audio signal could not be sent');
         }
+        // The HTTP stop and WS handshake use different connections. An older
+        // service accepts audio but never sends a registration receipt.
+        let timer;
+        const fallback = new Promise((resolve) => {
+          timer = setTimeout(() => resolve(open && !dead && !closing), 5000);
+          timer.unref?.();
+        });
+        return Promise.race([registration, fallback])
+          .then((ready) => {
+            if (!ready) throw new MeetingUnavailable('meeting stream registration interrupted');
+          })
+          .finally(() => clearTimeout(timer));
       },
       close() {
         closing = true;
+        finishRegistration(false);
         queue.length = 0;
         ws.close();
       },

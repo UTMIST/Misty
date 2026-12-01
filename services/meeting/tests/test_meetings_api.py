@@ -591,3 +591,25 @@ def test_scopeless_key_cannot_link_a_stop(client, store, registry, capsys):
         json.loads(line) for line in capsys.readouterr().out.splitlines() if '"duration_ms"' in line
     )
     assert not {"trace_id", "span_id", "parent_span_id", "audio_drain"}.intersection(audit)
+
+
+@pytest.mark.parametrize("option", [True, False, None, "true"])
+def test_stream_confirms_registration_only_when_requested(
+    client, registry, consumer_key, monkeypatch, option
+):
+    from fastapi import WebSocket
+
+    replies = []
+    send = WebSocket.send_text
+
+    async def observe(ws, text):
+        replies.append((text, registry.get("quick") is not None))
+        await send(ws, text)
+
+    monkeypatch.setattr(WebSocket, "send_text", observe)
+    with client.websocket_connect("/meetings/quick/stream") as ws:
+        ws.send_json(
+            {"key": consumer_key} | ({"request_ready": option} if option is not None else {})
+        )
+        ws.send_json({"end_of_audio": True})
+    assert replies == ([("session_ready", True)] if option is True else [])

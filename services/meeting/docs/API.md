@@ -65,6 +65,8 @@ If neither this signal nor a disconnect has been observed, `/stop` proceeds afte
 
 Invalid JSON and text matching neither control shape are ignored. **Current limitation:** control values are not fully validated. For example, `{"speaker_id": [], "display_name": "x"}` raises `TypeError`, exits the handler, and enters [disconnect recovery](#disconnect). Clients must not rely on malformed control values being nonfatal.
 
+The first-frame auth object may include `"request_ready": true`. After authentication and session registration the server then sends the text frame `session_ready`. A short recording can wait for this receipt before calling HTTP `/stop`; the end-of-audio marker still establishes the audio drain.
+
 **2. Audio — WebSocket binary frames**, one raw Opus packet each:
 
 ```text

@@ -34,6 +34,7 @@ ticks make no catalog request, and slow polls never overlap.
 A saved recording joins voice only after Discord acknowledges its consent notice.
 Stopping while that notice or the voice join is pending closes the meeting stream before capture begins and skips report generation and delivery.
 Status and Q&A wait for voice capture to start. The recorded start time excludes consent and join delays.
+When stop races the WebSocket handshake, the bot queues the final audio marker and waits up to five seconds for the meeting service to acknowledge session registration. A closed socket releases the wait immediately. Older services can finalize after the wait expires.
 During stop, the guild can start another recording as soon as its voice connection has drained. A channel move during that drain cuts off forwarding to the saved recording’s original audience.
 If confirmation fails, the requester sees which text-channel permission to check.
 PDF delivery starts as soon as the meeting service returns the report, even while

@@ -2,6 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createMeetingClient, MeetingUnavailable } from '../src/meeting/meetingClient.js';
 
+import { createMeetingSurface } from '../src/meeting/meetingSurface.js';
+
 const BASE = 'http://meeting';
 const WS_BASE = 'ws://meeting';
 const KEY = 'botkey';
@@ -171,7 +173,7 @@ test('on open, the first frame sent is the {"key": ...} auth text frame', () => 
   const ws = FakeWebSocket.instances.at(-1);
   ws._open();
   assert.equal(ws.sent.length, 1);
-  assert.equal(ws.sent[0], JSON.stringify({ key: KEY }));
+  assert.equal(ws.sent[0], JSON.stringify({ key: KEY, request_ready: true }));
 });
 
 test('sendControl sends a JSON text frame with speaker_id and display_name, after the auth frame', () => {
@@ -186,7 +188,7 @@ test('sendControl sends a JSON text frame with speaker_id and display_name, afte
   ws._open();
   stream.sendControl({ speakerId: 'u1', displayName: 'Alice' });
   assert.equal(ws.sent.length, 2);
-  assert.equal(ws.sent[0], JSON.stringify({ key: KEY }));
+  assert.equal(ws.sent[0], JSON.stringify({ key: KEY, request_ready: true }));
   assert.equal(ws.sent[1], JSON.stringify({ speaker_id: 'u1', display_name: 'Alice' }));
 });
 
@@ -203,7 +205,7 @@ test('sendFrame sends encodeFrame bytes as a binary frame, after the auth frame'
   const opus = Buffer.from([9, 9, 9]);
   stream.sendFrame('u1', 500, opus);
   assert.equal(ws.sent.length, 2);
-  assert.equal(ws.sent[0], JSON.stringify({ key: KEY }));
+  assert.equal(ws.sent[0], JSON.stringify({ key: KEY, request_ready: true }));
   const expected = client.encodeFrame('u1', 500, opus);
   assert.deepEqual(Buffer.from(ws.sent[1]), expected);
 });
@@ -223,7 +225,7 @@ test('sendFrame/sendControl before the socket is open are queued and flushed on 
   assert.equal(ws.sent.length, 0); // not open yet, queued
   ws._open();
   assert.equal(ws.sent.length, 3);
-  assert.equal(ws.sent[0], JSON.stringify({ key: KEY }));
+  assert.equal(ws.sent[0], JSON.stringify({ key: KEY, request_ready: true }));
   assert.equal(ws.sent[1], JSON.stringify({ speaker_id: 'u1', display_name: 'Alice' }));
   assert.deepEqual(Buffer.from(ws.sent[2]), client.encodeFrame('u1', 1, opus));
 });
@@ -394,4 +396,64 @@ test('closing before open discards queued audio even if the open callback runs l
   assert.deepEqual(ws.sent, []);
   ws._close();
   assert.deepEqual(closed, [{ code: 'unknown', reason: '(none)' }]);
+});
+
+test('a quick stop waits for session registration before finalizing queued audio', async () => {
+  let registered = false;
+  const stops = [];
+  const posts = [];
+  const client = createMeetingClient({
+    baseUrl: BASE,
+    wsUrl: WS_BASE,
+    apiKey: KEY,
+    WebSocketImpl: FakeWebSocket,
+    fetchImpl: async () => {
+      stops.push(registered);
+      return Response.json(registered ? { pdf_b64: 'cGRm' } : { detail: 'unknown session' }, {
+        status: registered ? 200 : 404,
+      });
+    },
+  });
+  const surface = createMeetingSurface({
+    meetingClient: client,
+    makeRecorder: ({ sink }) => ({
+      start: async () => sink.sendFrame('1', 0, Buffer.from('speech')),
+      stop: async () => {},
+    }),
+    poster: async (result) => posts.push(result),
+  });
+  await surface.start({
+    guildId: '1',
+    textChannel: { id: '2' },
+    voiceChannel: { id: '3' },
+    save: false,
+  });
+  const stopping = surface.stop('1');
+  await new Promise(setImmediate);
+  const ws = FakeWebSocket.instances.at(-1);
+  ws._open();
+  await new Promise(setImmediate);
+  assert.deepEqual(stops, []);
+  assert.equal(JSON.parse(ws.sent[0]).request_ready, true);
+  assert.ok(Buffer.isBuffer(ws.sent[1]));
+  assert.deepEqual(JSON.parse(ws.sent[2]), { end_of_audio: true });
+  registered = true;
+  for (const receive of ws.listeners.message) receive({ data: 'session_ready' });
+  assert.equal((await stopping).status, 'stopped');
+  assert.deepEqual(stops, [true]);
+  assert.equal(posts.length, 1);
+});
+
+test('stop proceeds on a legacy open stream and releases the wait on socket loss', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const client = createMeetingClient({ baseUrl: BASE, apiKey: KEY, WebSocketImpl: FakeWebSocket });
+  const legacy = client.openStream('legacy', { guildId: '1' });
+  FakeWebSocket.instances.at(-1)._open();
+  const waiting = legacy.endAudio();
+  t.mock.timers.tick(5000);
+  await waiting;
+  const lost = client.openStream('lost', { guildId: '1' });
+  const interrupted = lost.endAudio();
+  FakeWebSocket.instances.at(-1)._close();
+  await assert.rejects(interrupted, MeetingUnavailable);
 });

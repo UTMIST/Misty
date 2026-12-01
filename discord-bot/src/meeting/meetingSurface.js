@@ -426,7 +426,7 @@ export function createMeetingSurface({
       // transcript ends early. Best-effort: a failure here must not cost us
       // the minutes -- the service falls back to a timeout.
       try {
-        stream.endAudio();
+        await stream.endAudio();
       } catch (err) {
         trace?.mark('capture.end_signal_error');
         console.error(`meetingSurface: end-of-audio signal failed for guild ${guildId}:`, err);
