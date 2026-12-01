@@ -193,10 +193,12 @@ def test_ambiguous_retry_preserves_delivery_receipt_and_cannot_reopen_posted(flo
             path, headers=AUTH, json={"status": status, "discord_message_id": message}
         )
 
+    assert update("posted", " ").status_code == 422
     # A history lookup recovers the receipt, but the title refresh needs a retry.
     assert update("pending", "original").json()["discord_message_id"] == "original"
     assert update("pending", "stale").json()["discord_message_id"] == "original"
-    assert update("failed", "original").status_code == 200
+    for stale_id in ("stale", None):
+        assert update("failed", stale_id).json()["discord_message_id"] == "original"
     retry = update("pending")
     assert retry.status_code == 200
     assert retry.json()["delivery_status"] == "pending"

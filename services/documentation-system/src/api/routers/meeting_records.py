@@ -2,7 +2,7 @@ from uuid import UUID
 import logging
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from typing import Literal
 
 from contracts.directory import DirectoryClient, DirectoryUnavailable
@@ -137,7 +137,7 @@ def remove_record(
 class Delivery(BaseModel):
     model_config = ConfigDict(extra="forbid")
     status: Literal["posted", "failed", "pending"]
-    discord_message_id: str | None = None
+    discord_message_id: str | None = Field(default=None, pattern=r"\S")
 
 
 @router.patch("/{meeting_id}/delivery")
@@ -171,7 +171,7 @@ def delivery(
             changes["discord_message_id"] = body.discord_message_id
         elif record.delivery_status == "pending":
             return record.public()
-    else:
+    elif body.status == "posted" or not record.discord_message_id:
         changes["discord_message_id"] = body.discord_message_id
     updated = records.storage.change_meeting(
         record,
