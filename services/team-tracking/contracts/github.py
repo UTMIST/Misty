@@ -49,5 +49,11 @@ class GitHubTeamsClient(Protocol):
 
     def inspect(self, team_id: int, *, organization_id: int) -> dict: ...
     def provision(
-        self, team_id: UUID, *, organization_id: int, attempt_id: UUID, reconcile_only: bool
+        self,
+        team_id: UUID,
+        *,
+        organization_id: int,
+        attempt_id: UUID,
+        reconcile_only: bool,
+        recovery_team_id: int | None = None,
     ) -> dict: ...

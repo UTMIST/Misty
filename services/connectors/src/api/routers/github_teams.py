@@ -49,5 +49,6 @@ def provision(
             organization_id=body.organization_id,
             attempt_id=body.attempt_id,
             reconcile_only=body.reconcile_only,
+            recovery_team_id=body.recovery_team_id,
         )
     )

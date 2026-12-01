@@ -21,11 +21,14 @@ All bodies forbid unknown fields. Every operation requires `X-API-Key`.
 Adopt: `{"mode":"adopt","github_team_id":123,"adoption_reviewed":true}`.
 Provision: `{"mode":"provision"}`. The directory sends `misty_team_id`,
 `organization_id`, `attempt_id` and `reconcile_only` to the connector. Inspection
-also sends the mapping's stored organization ID. The connector checks this ID
+also sends the mapping's stored organization ID. An optional connector
+`recovery_team_id` is valid only with `reconcile_only:true`. The connector checks this ID
 against its configuration before making any GitHub request.
 
 Stable IDs determine uniqueness, including for retained inactive mappings.
-Active reads verify the numeric ID and refresh its display metadata. A GitHub
+Active reads check the team, child teams, and IdP mappings by stable IDs and
+refresh display metadata. They recheck directory retirement after inspection.
+A GitHub
 404 can mean lost visibility, so it blocks the read or reconciliation without
 changing the mapping. A later successful check can verify the same ID again.
 Downstream authorization must freshly check the mapping and repository grants
@@ -52,13 +55,17 @@ explicitly approve its reconciliation policy before it is enabled.
 
 ## Uncertain operations and recovery
 
-The directory reserves a `pending` row before the first provider operation. A
+For provisioning, the directory reserves a `pending` row before calling GitHub. A
 second POST cannot create again while an operation remains pending. Provision
 uses the stable `misty-<uuid hex>` name and writes a new reservation-specific
 UUID into the GitHub team's description. Initial provision rejects every
 existing team at that name. Use reviewed adoption for pre-existing teams.
 After a lost response, read-only reconciliation verifies the exact marker on
-the numeric team before binding it. Recovery never sends a second create.
+the numeric team before binding it. If the generated slug no longer finds the
+team, an operator can submit its numeric GitHub ID as the `github_team_id`
+query parameter to `POST /teams/{uuid}/github-team/reconcile`. This works only
+before a GitHub ID is recorded. The connector still requires an exact match
+for the original reservation marker. Recovery never sends a second create.
 If no matching team can be found, keep the reservation pending and inspect
 GitHub activity. Reservations from older previews without an attempt ID cannot
 be reconciled automatically. Adoption inspects the candidate’s organization,

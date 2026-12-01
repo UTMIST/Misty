@@ -22,7 +22,9 @@ class Provider:
             raise GitHubProviderError("not_found")
         return dict(organization_id=123, team_id=team_id, slug=self.name, name=self.name)
 
-    def provision(self, team_id, *, organization_id, attempt_id, reconcile_only):
+    def provision(
+        self, team_id, *, organization_id, attempt_id, reconcile_only, recovery_team_id=None
+    ):
         assert organization_id == 123 and attempt_id is not None
         self.calls += 1
         if not reconcile_only:
@@ -260,3 +262,49 @@ def test_correcting_prewrite_rejection_allows_one_create(setup, status, detail):
     assert client.post(path, headers=headers, json={"mode": "provision"}).status_code == 409
     assert store.get_github_mapping(team.id).organization_id == 123
     assert len(creates) == 1 and len(set(attempts)) == 2
+
+
+def test_retirement_during_inspection_cannot_return_active_with_matching_metadata(setup):
+    client, store, provider, team = setup
+    path = f"/teams/{team.id}/github-team"
+    headers = {"X-API-Key": "test-key"}
+    store.reserve_github_mapping(team.id, 123, actor="admin", github_team_id=77)
+    store.finish_github_mapping(team.id, 123, 77, provider.name, provider.name, actor="admin")
+    inspect = provider.inspect
+
+    def inspect_after_retirement(team_id, *, organization_id):
+        store.deactivate_github_mapping(team.id, actor="admin")
+        return inspect(team_id, organization_id=organization_id)
+
+    provider.inspect = inspect_after_retirement
+    result = client.get(path, headers=headers)
+    assert result.status_code == 200
+    assert result.json()["status"] == "inactive"
+
+
+def test_reconcile_passes_numeric_hint_only_for_an_unbound_attempt(setup):
+    client, store, provider, team = setup
+    path = f"/teams/{team.id}/github-team/reconcile"
+    headers = {"X-API-Key": "test-key"}
+    reservation = store.reserve_github_mapping(team.id, 123, actor="admin")
+
+    returned_id = 99
+
+    def recover(team_id, *, organization_id, attempt_id, reconcile_only, recovery_team_id):
+        assert (team_id, organization_id, attempt_id) == (team.id, 123, reservation.attempt_id)
+        assert reconcile_only and recovery_team_id == 77
+        return {
+            "organization_id": 123,
+            "team_id": returned_id,
+            "slug": "renamed",
+            "name": "Renamed",
+        }
+
+    provider.provision = recover
+    assert client.post(path, headers=headers, params={"github_team_id": 77}).status_code == 409
+    assert store.get_github_mapping(team.id) == reservation
+    returned_id = 77
+    response = client.post(path, headers=headers, params={"github_team_id": 77})
+    assert response.status_code == 200
+    assert response.json()["github_team_id"] == 77
+    assert client.post(path, headers=headers, params={"github_team_id": 88}).status_code == 409

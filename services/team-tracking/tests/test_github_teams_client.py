@@ -45,3 +45,30 @@ def test_lost_connector_response_cannot_allow_retry():
     with pytest.raises(GitHubProviderError) as error:
         client.provision(uuid4(), organization_id=123, attempt_id=uuid4(), reconcile_only=False)
     assert not error.value.retryable
+
+
+@pytest.mark.parametrize(
+    "status,body",
+    [
+        (200, {"organization_id": 123, "team_id": 77}),
+        (200, {"organization_id": 123, "team_id": True, "name": "Name", "slug": "name"}),
+        (307, {"organization_id": 123, "team_id": 77, "name": "Name", "slug": "name"}),
+    ],
+)
+def test_invalid_connector_success_is_not_a_retry_or_a_mapping(status, body):
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(status, json=body, headers={"Location": "https://elsewhere.example"})
+
+    client = HttpGitHubTeamsClient(
+        url="https://connector.example",
+        key="fake",
+        organization_id=123,
+        client=httpx.Client(transport=httpx.MockTransport(handle), follow_redirects=True),
+    )
+    with pytest.raises(GitHubProviderError, match="provider_unavailable") as error:
+        client.provision(uuid4(), organization_id=123, attempt_id=uuid4(), reconcile_only=False)
+    assert not error.value.retryable
+    assert len(requests) == 1

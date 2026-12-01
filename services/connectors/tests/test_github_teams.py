@@ -3,8 +3,9 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
-from contracts.github_teams import GitHubTeamError
+from contracts.github_teams import GitHubTeamError, ProvisionTeam
 from src.sources.github_teams import GitHubTeamsProvider
 
 
@@ -106,7 +107,7 @@ def test_unsupported_managed_team_is_rejected(unsupported):
         provider.inspect(77, organization_id=123)
 
 
-@pytest.mark.parametrize("failed_path", ["/orgs/UTMIST", "/orgs/UTMIST/teams/live/teams"])
+@pytest.mark.parametrize("failed_path", ["/orgs/UTMIST", "/organizations/123/team/77/teams"])
 def test_auxiliary_404_does_not_report_team_deleted(failed_path):
     def handle(request):
         if request.url.path == failed_path:
@@ -199,7 +200,7 @@ def test_existing_team_requires_explicit_adoption_unless_marker_matches_recovery
             return httpx.Response(201, json={"id": 77})
         if path.endswith("/teams"):
             return httpx.Response(200, json=[])
-        if path.startswith("/teams/") or found:
+        if path == "/organizations/123/team/77" or found:
             return httpx.Response(
                 200,
                 json={
@@ -207,7 +208,11 @@ def test_existing_team_requires_explicit_adoption_unless_marker_matches_recovery
                     "organization": {"id": 123},
                     "name": "Existing",
                     "slug": f"misty-{tid.hex}",
-                    "description": f"Misty managed team {tid} attempt {uuid4()}",
+                    "description": (
+                        json.loads(posts[-1].content)["description"]
+                        if posts
+                        else f"Misty managed team {tid} attempt {uuid4()}"
+                    ),
                 },
             )
         return httpx.Response(404)
@@ -242,11 +247,11 @@ def test_inspection_rejects_malformed_child_team_list(children):
     def handle(request):
         if request.url.path == "/orgs/UTMIST":
             return httpx.Response(200, json={"id": 123})
-        if request.url.path == "/teams/77":
+        if request.url.path == "/organizations/123/team/77":
             return httpx.Response(
                 200, json={"id": 77, "organization": {"id": 123}, "slug": "flat", "name": "Flat"}
             )
-        assert request.url.path == "/orgs/UTMIST/teams/flat/teams"
+        assert request.url.path == "/organizations/123/team/77/teams"
         return httpx.Response(200, content=json.dumps(children))
 
     provider = GitHubTeamsProvider(
@@ -259,3 +264,113 @@ def test_inspection_rejects_malformed_child_team_list(children):
     )
     with pytest.raises(GitHubTeamError, match="invalid_provider_response"):
         provider.inspect(77, organization_id=123)
+
+
+def test_inspection_uses_numeric_identity_for_every_team_lookup():
+    paths = []
+
+    def handle(request):
+        path = request.url.path
+        paths.append(path)
+        if path == "/orgs/UTMIST":
+            return httpx.Response(200, json={"id": 123})
+        if path.endswith("/team-sync/group-mappings"):
+            return httpx.Response(200, json={"groups": []})
+        if path.endswith("/teams"):
+            return httpx.Response(200, json=[])
+        return httpx.Response(
+            200, json={"id": 77, "organization": {"id": 123}, "slug": "renamed", "name": "Renamed"}
+        )
+
+    provider = GitHubTeamsProvider(
+        token="fake",
+        organization_id=123,
+        organization="UTMIST",
+        client=httpx.Client(
+            base_url="https://api.github.com", transport=httpx.MockTransport(handle)
+        ),
+    )
+    assert provider.inspect(77, organization_id=123).slug == "renamed"
+    assert paths == [
+        "/orgs/UTMIST",
+        "/organizations/123/team/77",
+        "/organizations/123/team/77/teams",
+        "/organizations/123/team/77/team-sync/group-mappings",
+    ]
+
+
+def test_recovery_can_find_renamed_team_by_id_without_adopting_wrong_attempt():
+    misty_id, attempt_id = uuid4(), uuid4()
+    posts = []
+
+    def handle(request):
+        path = request.url.path
+        if request.method == "POST":
+            posts.append(json.loads(request.content))
+            raise httpx.ReadTimeout("lost response", request=request)
+        if path == "/orgs/UTMIST":
+            return httpx.Response(200, json={"id": 123})
+        if path.startswith("/orgs/UTMIST/teams/"):
+            return httpx.Response(404)
+        if path.endswith("/team-sync/group-mappings"):
+            return httpx.Response(200, json={"groups": []})
+        if path.endswith("/teams"):
+            return httpx.Response(200, json=[])
+        team_id = int(path.rsplit("/", 1)[1])
+        return httpx.Response(
+            200,
+            json={
+                "id": team_id,
+                "organization": {"id": 123},
+                "slug": "renamed",
+                "name": "Renamed",
+                "description": posts[0]["description"] if team_id == 77 else "Unrelated team",
+            },
+        )
+
+    provider = GitHubTeamsProvider(
+        token="fake",
+        organization_id=123,
+        organization="UTMIST",
+        client=httpx.Client(
+            base_url="https://api.github.com", transport=httpx.MockTransport(handle)
+        ),
+    )
+    kwargs = {"organization_id": 123, "attempt_id": attempt_id}
+    with pytest.raises(GitHubTeamError) as failure:
+        provider.provision(misty_id, reconcile_only=False, **kwargs)
+    assert failure.value.uncertain
+    with pytest.raises(GitHubTeamError, match="creation_unresolved"):
+        provider.provision(misty_id, reconcile_only=True, **kwargs)
+    with pytest.raises(GitHubTeamError, match="creation_unresolved"):
+        provider.provision(misty_id, reconcile_only=True, recovery_team_id=88, **kwargs)
+    team = provider.provision(misty_id, reconcile_only=True, recovery_team_id=77, **kwargs)
+    assert team.team_id == 77 and team.slug == "renamed"
+    assert len(posts) == 1
+
+
+def test_reconciliation_failure_cannot_release_the_original_attempt():
+    provider = GitHubTeamsProvider(
+        token="fake",
+        organization_id=123,
+        organization="UTMIST",
+        client=httpx.Client(
+            base_url="https://api.github.com",
+            transport=httpx.MockTransport(lambda _: httpx.Response(503)),
+        ),
+    )
+    with pytest.raises(GitHubTeamError) as error:
+        provider.provision(uuid4(), organization_id=123, attempt_id=uuid4(), reconcile_only=True)
+    assert not error.value.retryable
+
+
+def test_explicit_recovery_id_requires_read_only_request():
+    fields = {
+        "misty_team_id": uuid4(),
+        "organization_id": 123,
+        "attempt_id": uuid4(),
+        "recovery_team_id": 77,
+    }
+    with pytest.raises(ValidationError, match="requires read-only reconciliation"):
+        ProvisionTeam(**fields)
+    assert ProvisionTeam(**fields, reconcile_only=True).recovery_team_id == 77

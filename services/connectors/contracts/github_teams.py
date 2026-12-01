@@ -1,7 +1,7 @@
 from typing import Protocol
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class GitHubTeam(BaseModel):
@@ -21,6 +21,13 @@ class ProvisionTeam(BaseModel):
     attempt_id: UUID
     # Reconciliation is read-only after any uncertain creation. Never blind retry.
     reconcile_only: bool = False
+    recovery_team_id: int | None = Field(default=None, gt=0, strict=True)
+
+    @model_validator(mode="after")
+    def check_recovery(self):
+        if self.recovery_team_id is not None and not self.reconcile_only:
+            raise ValueError("recovery_team_id requires read-only reconciliation")
+        return self
 
 
 class GitHubTeamError(Exception):
@@ -34,5 +41,11 @@ class GitHubTeamError(Exception):
 class GitHubTeams(Protocol):
     def inspect(self, team_id: int, *, organization_id: int) -> GitHubTeam: ...
     def provision(
-        self, team_id: UUID, *, organization_id: int, attempt_id: UUID, reconcile_only: bool
+        self,
+        team_id: UUID,
+        *,
+        organization_id: int,
+        attempt_id: UUID,
+        reconcile_only: bool,
+        recovery_team_id: int | None = None,
     ) -> GitHubTeam: ...

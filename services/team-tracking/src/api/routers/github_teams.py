@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from contracts.github import (
     GitHubMappingRequest,
@@ -81,9 +81,15 @@ def get_mapping(
             data = provider.inspect(item.github_team_id, organization_id=item.organization_id)
         except GitHubProviderError:
             raise HTTPException(502, "GitHub team status unavailable") from None
-        _check_identity(data, item.organization_id, item.github_team_id)
-        if data["slug"] != item.slug or data["name"] != item.name:
-            return _finish(storage, item, data, actor)
+        # Inspection is external I/O. Recheck whether the mapping was retired
+        # while GitHub's response was in flight, even if the metadata matches.
+        item = storage.get_github_mapping(team_id)
+        if item is None:
+            raise HTTPException(404, "mapping not found")
+        if item.status == "active":
+            _check_identity(data, item.organization_id, item.github_team_id)
+            if data["slug"] != item.slug or data["name"] != item.name:
+                return _finish(storage, item, data, actor)
     return item
 
 
@@ -133,6 +139,7 @@ def create_mapping(
 @router.post("/reconcile", response_model=GitHubTeamMapping)
 def reconcile(
     team_id: UUID,
+    github_team_id: int | None = Query(default=None, gt=0),
     storage: StorageAdapter = Depends(get_storage),
     provider: GitHubTeamsClient = Depends(get_github_teams),
     actor: str = Depends(get_actor),
@@ -150,6 +157,8 @@ def reconcile(
         raise HTTPException(409, "no reconcilable mapping")
     if item.github_team_id is None and item.attempt_id is None:
         raise HTTPException(409, "reservation has no creation evidence")
+    if github_team_id is not None and item.github_team_id is not None:
+        raise HTTPException(409, "mapping already has a GitHub team ID")
     attempt_id = item.attempt_id if item.github_team_id is None else None
     try:
         data = (
@@ -160,10 +169,13 @@ def reconcile(
                 organization_id=item.organization_id,
                 attempt_id=attempt_id,
                 reconcile_only=True,
+                recovery_team_id=github_team_id,
             )
         )
     except GitHubProviderError:
         raise HTTPException(502, "GitHub reconciliation failed; mapping not authorized") from None
+    if github_team_id is not None:
+        _check_identity(data, item.organization_id, github_team_id)
     return _finish(storage, item, data, actor, attempt_id=attempt_id)
 
 

@@ -1,8 +1,16 @@
 from uuid import UUID
 
 import httpx
+from pydantic import BaseModel, Field
 
 from contracts.github import GitHubProviderError
+
+
+class _ConnectorTeam(BaseModel):
+    organization_id: int = Field(gt=0, strict=True)
+    team_id: int = Field(gt=0, strict=True)
+    slug: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9-]+$")
+    name: str = Field(min_length=1, max_length=100)
 
 
 class HttpGitHubTeamsClient:
@@ -17,7 +25,11 @@ class HttpGitHubTeamsClient:
             raise GitHubProviderError("not_configured")
         try:
             r = self.client.request(
-                method, self.url + path, headers={"X-API-Key": self.key}, **kwargs
+                method,
+                self.url + path,
+                headers={"X-API-Key": self.key},
+                follow_redirects=False,
+                **kwargs,
             )
             if r.status_code >= 400:
                 error = r.json()
@@ -45,10 +57,12 @@ class HttpGitHubTeamsClient:
                     and detail.get("uncertain") is False
                 )
                 raise GitHubProviderError(code, retryable=retryable)
-            data = r.json()
-            if data["organization_id"] != organization_id or not isinstance(data["team_id"], int):
+            if r.status_code != 200:
+                raise GitHubProviderError("provider_unavailable")
+            team = _ConnectorTeam.model_validate(r.json())
+            if team.organization_id != organization_id:
                 raise GitHubProviderError("organization_mismatch")
-            return data
+            return team.model_dump()
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
             raise GitHubProviderError("provider_unavailable") from None
 
@@ -61,7 +75,13 @@ class HttpGitHubTeamsClient:
         )
 
     def provision(
-        self, team_id: UUID, *, organization_id: int, attempt_id: UUID, reconcile_only: bool
+        self,
+        team_id: UUID,
+        *,
+        organization_id: int,
+        attempt_id: UUID,
+        reconcile_only: bool,
+        recovery_team_id: int | None = None,
     ):
         return self._call(
             "POST",
@@ -72,5 +92,6 @@ class HttpGitHubTeamsClient:
                 "organization_id": organization_id,
                 "attempt_id": str(attempt_id),
                 "reconcile_only": reconcile_only,
+                **({"recovery_team_id": recovery_team_id} if recovery_team_id is not None else {}),
             },
         )
