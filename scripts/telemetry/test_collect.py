@@ -254,6 +254,42 @@ class CollectorTest(unittest.TestCase):
             transport.return_value = http_response(body)
             self.assertEqual(self.read(later)["checkpoint"], iso(later))
 
+    def test_partial_railway_log_row_does_not_advance_coverage(self):
+        self.args.command = "railway"
+        row = {
+            "timestamp": iso(NOW),
+            "message": "",
+            "attributes": [],
+            "tags": {"serviceId": SOURCE, "environmentId": ENV},
+        }
+        with (
+            patch.dict("os.environ", RAILWAY_VIEWER_TOKEN="test"),
+            patch.object(collect, "build_opener") as opener,
+        ):
+            def respond(logs):
+                opener.return_value.open.return_value = http_response(
+                    json.dumps({"data": {"environmentLogs": logs}}).encode()
+                )
+
+            respond([])
+            first = self.read()["checkpoint"]
+            later = NOW + timedelta(seconds=2)
+            self.args.until = iso(later)
+            for incomplete in (
+                {k: v for k, v in row.items() if k != "message"},
+                {k: v for k, v in row.items() if k != "attributes"},
+                dict(row, attributes=[{"value": "misty.span.v1"}]),
+            ):
+                respond([incomplete])
+                with self.assertRaisesRegex(collect.ReadFailure, "read_failed"):
+                    self.read(later)
+                self.assertEqual(
+                    self.db.execute("select checkpoint,last_error from sources").fetchone(),
+                    (first, "read_failed"),
+                )
+            respond([row])
+            self.assertEqual(self.read(later)["checkpoint"], iso(later))
+
     def test_failed_window_rolls_back_receipts_and_last_good_summary(self):
         self.write(outer(event()))
         self.read()

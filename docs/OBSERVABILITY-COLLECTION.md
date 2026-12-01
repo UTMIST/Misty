@@ -90,6 +90,7 @@ preserving a newer checkpoint and health result. If a concurrent success covers
 only the first part of a failed read, the checkpoint advances through that part
 and the failure stays visible until a successful retry. A row with a telemetry schema
 and malformed attributes counts as rejected and makes its read window partial.
+A Railway row missing its selected message or attribute fields fails the whole poll and retains the previous checkpoint.
 Duplicate JSON fields in a telemetry message also make the window partial. A
 truncated message with a recognizable Misty schema can be recovered from valid
 structured attributes on the same row.
