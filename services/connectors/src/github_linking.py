@@ -238,7 +238,10 @@ class GitHubLinking:
             return self._retire(person_id, row, "reauthorization_required")
         if not row or row.get("status") != "linked":
             self._retry_directory_cleanup(person_id)
-            return {"status": "unlinked" if not row else row.get("status", "unlinked")}
+            status = "unlinked" if not row else row.get("status", "unlinked")
+            if status == "unlinked" and row and row.get("remote_revocation") == "pending":
+                return {"status": status, "remote_revocation": "pending"}
+            return {"status": status}
         if row["discord_id"] != discord_id:
             raise GitHubOAuthError("directory_binding_rejected")
         if row["expires_at"] <= self.clock() + 60:
@@ -283,11 +286,15 @@ class GitHubLinking:
         self.directory.validate(person_id, discord_id)
         with self.vault.transaction() as tx:
             old = tx.get("person:" + person_id) or {"generation": 0}
-            tx.set("person:" + person_id, self._terminal(old, "unlinked"))
+            terminal = self._terminal(old, "unlinked")
+            remote = (
+                "pending" if old.get("access_token") else old.get("remote_revocation", "complete")
+            )
+            terminal["remote_revocation"] = remote
+            tx.set("person:" + person_id, terminal)
             for key in tx.keys("state:"):
                 if tx.get(key)["person_id"] == person_id:
                     tx.delete(key)
-        remote = "complete"
         try:
             self._retry_directory_cleanup(person_id)
         finally:
@@ -295,7 +302,13 @@ class GitHubLinking:
                 try:
                     self.provider.revoke(old["access_token"])
                 except GitHubOAuthError:
-                    remote = "pending"
+                    pass  # The persisted pending outcome tells the member to revoke manually.
+                else:
+                    remote = "complete"
+                    with self.vault.transaction() as tx:
+                        row = tx.get("person:" + person_id)
+                        row["remote_revocation"] = remote
+                        tx.set("person:" + person_id, row)
         return {"status": "unlinked", "remote_revocation": remote}
 
     @serialized

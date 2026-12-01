@@ -129,7 +129,9 @@ under the vault lock before returning a terminal status or starting a new link.
 A cleanup outage returns an error, preserving the marker across restarts. Never issue a second OAuth exchange for a consumed callback. A remote
 revocation failure after unlink does not restore local credentials. The response
 is `{status: "unlinked", remote_revocation: "pending"}` (including GitHub 422);
-confirmed revocation uses `"complete"`. The bot explains this privately. Revoke the
+confirmed revocation uses `"complete"`. Misty saves the pending outcome before
+calling GitHub, so status and repeated unlink requests still report uncertainty
+after a failure or restart. The bot explains this privately. Revoke the
 App authorization through GitHub settings if needed. Removed credentials are
 not retained in plaintext as a retry queue.
 

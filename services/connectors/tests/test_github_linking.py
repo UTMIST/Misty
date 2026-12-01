@@ -363,6 +363,9 @@ def test_remote_revocation_uncertain_does_not_restore_local_link(system, monkeyp
 
     monkeypatch.setattr(provider, "revoke", uncertain)
     assert service.unlink(person, "123") == {"status": "unlinked", "remote_revocation": "pending"}
+    reopened = GitHubLinking(GitHubVault(str(path), key), provider, directory, clock=lambda: now[0])
+    assert reopened.status(person, "123") == {"status": "unlinked", "remote_revocation": "pending"}
+    assert reopened.unlink(person, "123") == {"status": "unlinked", "remote_revocation": "pending"}
     assert person not in directory.records
     with service.vault.transaction() as tx:
         assert "access_token" not in tx.get("person:" + person)
