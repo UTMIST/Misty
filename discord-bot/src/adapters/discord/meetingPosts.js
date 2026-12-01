@@ -124,12 +124,15 @@ export function makeMeetingLinkPoster(client) {
       .includes(`Saved Google Doc with minutes and the full transcript: <${record.doc_url}>`);
     try {
       if (message) {
-        await meetingWrite.run({}, () =>
+        const edited = await meetingWrite.run({}, () =>
           message.edit({
             ...payload,
             flags: MessageFlags.SuppressEmbeds,
           }),
         );
+        if (edited?.id !== message.id || edited?.content !== payload.content) {
+          return existingLink ? { refreshPending: true, messageId: message.id } : null;
+        }
       } else {
         message = await meetingWrite.run({}, () =>
           channel.send({
@@ -139,7 +142,8 @@ export function makeMeetingLinkPoster(client) {
             enforceNonce: true,
           }),
         );
-        if (message?.id) onSendAcknowledged?.();
+        if (!message?.id || message.content !== payload.content) return null;
+        onSendAcknowledged?.();
       }
       return message?.id ?? null;
     } catch (error) {
@@ -154,7 +158,16 @@ export function makeMeetingLinkPoster(client) {
 export function makeChannelNotifier() {
   return async ({ channel, content }) => {
     try {
-      await sendDiscordMessage((part) => channel.send(part), { content });
+      await sendDiscordMessage(
+        async (part) => {
+          const receipt = await meetingWrite.run({}, () => channel.send(part));
+          if (!receipt?.id || receipt.content !== part.content) {
+            throw new Error('Meeting notice delivery is unconfirmed');
+          }
+        },
+        { content },
+        discordRejectedWrite,
+      );
     } catch {
       throw new Error('Could not deliver meeting notice');
     }
@@ -177,7 +190,7 @@ export function makeAttachmentPoster() {
       let receipt;
       await sendDiscordMessage(
         async (part) => {
-          if (!part.files) return channel.send(part); // Existing rejection fallback.
+          if (!part.files) return meetingWrite.run({}, () => channel.send(part)); // Existing rejection fallback.
           try {
             receipt = await meetingWrite.run({}, () => channel.send(part));
           } catch (error) {
@@ -187,7 +200,12 @@ export function makeAttachmentPoster() {
         },
         { content, files: [pdfFile] },
       );
-      return receipt?.id ? { status: 'posted' } : { status: 'uncertain' };
+      const attachments = receipt?.attachments;
+      const confirmed =
+        receipt?.id &&
+        attachments?.size === 1 &&
+        attachments.values().next().value?.size === bytes.length;
+      return { status: confirmed ? 'posted' : 'uncertain' };
     } catch (e) {
       console.error('meeting minutes post failed');
       throw e;

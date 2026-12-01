@@ -74,7 +74,11 @@ function setup(overrides = {}) {
         id: String(100 + sends.length),
         author: { id: 'bot' },
         content: payload.content,
-        edit: async (updated) => edits.push(updated),
+        edit: async (updated) => {
+          edits.push(updated);
+          message.content = updated.content;
+          return message;
+        },
       };
       messages.set(message.id, message);
       return message;
@@ -413,6 +417,7 @@ test('history confirms a canonical link even when its notice metadata still need
   assert.equal(f.record.discord_message_id, id);
   original.edit = async (payload) => {
     original.content = payload.content;
+    return original;
   };
   await worker.poll();
   assert.match(original.content, /Updated title/);
@@ -506,3 +511,37 @@ test('the SDK leaves an accepted link unconfirmed until history confirms the mes
     await sdk.destroy();
   }
 });
+
+for (const operation of ['send', 'edit']) {
+  test(`a partial Discord ${operation} receipt leaves the link eligible for history recovery`, async () => {
+    const f = setup();
+    const post = makeMeetingLinkPoster(f.client);
+    const send = f.channel.send;
+    if (operation === 'edit') {
+      const message = await send({ content: `Old notice\nMeeting ID: \`${f.record.meeting_id}\`` });
+      f.record.discord_message_id = message.id;
+      message.edit = async (payload) => {
+        message.content = payload.content;
+        return { id: message.id };
+      };
+    } else {
+      f.channel.send = async (payload) => ({ id: (await send(payload)).id });
+    }
+    const writes = [];
+    const worker = createMeetingDelivery({
+      records: {
+        get: async () => f.record,
+        update: async (_id, status, id) => {
+          writes.push([status, id]);
+          return f.record;
+        },
+      },
+      post,
+    });
+    assert.equal((await worker.deliver(f.record.meeting_id)).status, 'uncertain');
+    assert.deepEqual(writes, []);
+    assert.equal((await worker.deliver(f.record.meeting_id)).status, 'posted');
+    assert.deepEqual(writes, [['posted', '101']]);
+    assert.equal(f.sends.length, 1);
+  });
+}

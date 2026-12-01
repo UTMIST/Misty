@@ -128,7 +128,7 @@ for (const scenario of [
         if (scenario === 'pdf rejected')
           throw Object.assign(new Error('private-error'), { status: 403 });
         if (scenario === 'pdf response lost') throw new Error('reply lost');
-        return { id: 'private-pdf-message' };
+        return { id: 'private-pdf-message', attachments: new Map([['file', { size: 3 }]]) };
       },
     };
     const start = await surface.start({

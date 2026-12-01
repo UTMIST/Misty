@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { Client, TextChannel } from 'discord.js';
 import {
   makeAttachmentPoster,
+  makeChannelNotifier,
   meetingRequestTransport,
 } from '../src/adapters/discord/meetingPosts.js';
 
@@ -155,5 +156,69 @@ test('the SDK never repeats an ambiguous PDF upload or turns it into a permissio
     } finally {
       await client.destroy();
     }
+  }
+});
+
+test('a message receipt confirms the PDF only when it includes the uploaded attachment', async () => {
+  const pdf = Buffer.from('fixture PDF');
+  for (const size of [null, 0, pdf.length]) {
+    let writes = 0;
+    const result = await makeAttachmentPoster()({
+      channel: {
+        send: async () => {
+          writes++;
+          const attachments = new Map();
+          if (size !== null) attachments.set('99', { size });
+          return { id: '101', attachments };
+        },
+      },
+      report: { pdf_b64: pdf.toString('base64') },
+    });
+    assert.equal(result.status, size === pdf.length ? 'posted' : 'uncertain');
+    assert.equal(writes, 1);
+  }
+});
+
+test('an ambiguous Discord consent notice does not repeat the announcement', async () => {
+  const visible = [];
+  const client = new Client({
+    intents: [],
+    rest: {
+      makeRequest: async (_url, request) => {
+        visible.push(JSON.parse(request.body).content);
+        return new Response(null, { status: 503 });
+      },
+      retries: 1,
+    },
+  });
+  client.rest.options.makeRequest = meetingRequestTransport(client.rest.options.makeRequest);
+  client.rest.setToken('offline-test');
+  try {
+    const channel = new TextChannel(null, { id: '100', type: 0 }, client);
+    await assert.rejects(makeChannelNotifier()({ channel, content: 'Recording is starting' }));
+    assert.deepEqual(visible, ['Recording is starting']);
+  } finally {
+    await client.destroy();
+  }
+});
+
+test('a rejected PDF does not repeat its fallback notice when that response is lost', async () => {
+  let fallback = 0;
+  const makeRequest = async (_url, request) => {
+    if (typeof request.body !== 'string') return Response.json({ code: 50013 }, { status: 403 });
+    fallback++;
+    return new Response(null, { status: 503 });
+  };
+  const client = new Client({
+    intents: [],
+    rest: { makeRequest: meetingRequestTransport(makeRequest), retries: 1 },
+  });
+  client.rest.setToken('offline-test');
+  try {
+    const channel = new TextChannel(null, { id: '100', type: 0 }, client);
+    await assert.rejects(makeAttachmentPoster()({ channel, report: { pdf_b64: 'cGRm' } }));
+    assert.equal(fallback, 1);
+  } finally {
+    await client.destroy();
   }
 });

@@ -791,6 +791,7 @@ test('Discord notice refusal prevents a saved capture but PDF-only can still sta
 test('a stopped session cannot join voice after its consent notice finishes', async () => {
   const f = makeFakes();
   let acceptNotice;
+  let noticeText;
   const gate = new Promise((resolve) => {
     acceptNotice = resolve;
   });
@@ -800,7 +801,13 @@ test('a stopped session cannot join voice after its consent notice finishes', as
       guildId: 'g',
       subcommand: 'start',
       voiceChannel: { id: 'v' },
-      textChannel: { id: 't', send: () => gate },
+      textChannel: {
+        id: 't',
+        send: (part) => {
+          noticeText = part.content;
+          return gate;
+        },
+      },
     },
     { meetingSurface: surface },
     { auth: 'public' },
@@ -814,7 +821,7 @@ test('a stopped session cannot join voice after its consent notice finishes', as
   assert.equal(f.stopCalls.length, 0);
   assert.equal(f.posterCalls.length, 0);
   assert.equal(f.closeCalls.length, 1);
-  acceptNotice({ id: 'notice' });
+  acceptNotice({ id: 'notice', content: noticeText });
   assert.match((await starting).content, /session ended before Misty finished starting/);
   assert.equal(f.recorderStartCalls.length, 0);
 });
@@ -929,9 +936,9 @@ test('a rejected recovery notice records its failure and still posts the indepen
   });
   const channel = {
     id: 't',
-    async send() {
+    async send(part) {
       if (++notices > 1) throw Error('write refused');
-      return { id: 'accepted' };
+      return { id: 'accepted', content: part.content };
     },
   };
   await surface.start({ guildId: 'g', voiceChannel: { id: 'v' }, textChannel: channel });
@@ -1010,5 +1017,28 @@ for (const reason of ['capture.stop_requested', 'capture.empty_channel']) {
     assert.ok(marks.includes('pdf.error') && !marks.includes('pdf.posted'));
     if (reason === 'capture.empty_channel')
       assert.match(f.notifies.at(-1).content, /PDF could not be generated/);
+  });
+}
+
+for (const receipt of [{}, { id: '101', content: 'different notice' }]) {
+  test(`an unacknowledged consent message cannot start voice capture (id=${receipt.id})`, async () => {
+    const f = makeFakes();
+    const surface = createMeetingSurface({ ...f, notify: makeChannelNotifier() });
+    const writes = [];
+    const channel = {
+      id: 't',
+      send: async (part) => {
+        writes.push(part);
+        return receipt;
+      },
+    };
+    const result = await surface.start({
+      guildId: 'g',
+      textChannel: channel,
+      voiceChannel: { id: 'v' },
+    });
+    assert.equal(result.status, 'notice-unconfirmed');
+    assert.equal(f.recorderStartCalls.length, 0);
+    assert.equal(writes.length, 1);
   });
 }

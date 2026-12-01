@@ -31,7 +31,7 @@ resume recovery on the next ten-minute local timer tick, even during backoff;
 terminal persistence outcomes do not keep that fast retry active. Skipped timer
 ticks make no catalog request, and slow polls never overlap.
 
-A saved recording joins voice only after Discord acknowledges its consent notice.
+A saved recording joins voice only after Discord returns the consent message ID and matching notice text.
 Stopping while that notice or the voice join is pending closes the meeting stream before capture begins and skips report generation and delivery.
 Status and Q&A wait for voice capture to start. The recorded start time excludes consent and join delays.
 When stop races the WebSocket handshake, the bot queues the final audio marker and waits up to five seconds for the meeting service to acknowledge session registration. A closed socket releases the wait immediately. Older services can finalize after the wait expires.
@@ -41,9 +41,9 @@ PDF delivery starts as soon as the meeting service returns the report, even whil
 the saved-link worker is reading channel history or posting a status notice. If Discord loses the PDF send response, the bot records
 `pdf.uncertain`. An explicit stop tells the requester to check the original
 text channel. An automatic stop reports the uncertainty there. If rendering fails, the bot reports that the PDF could not be generated and continues the saved-link workflow. The bot sends
-the PDF once. An empty attachment or an explicit Discord rejection records `pdf.error`. The SDK
+the PDF once. Confirmation requires a message ID and one attachment matching the upload size. A partial message receipt leaves delivery uncertain. An empty attachment or an explicit Discord rejection records `pdf.error`. The SDK
 can retry an explicit rate limit, but a lost response or server error stops
-that write for both PDFs and saved-link notifications.
+that write for PDFs, saved links and recording notices. A fresh send or edit needs a receipt containing the expected link notice before the catalog records it as posted.
 
 The bot reads each record again before posting so removed, disabled and incomplete
 records are skipped. Google/catalog
