@@ -962,3 +962,5 @@ The meeting API omits this reference from responses. Older rows, disabled
 collection and references at least 30 days old produce unlinked work. A
 confirmed catalog save follows the storage commit. Indexing has its own
 result, and an ambiguous Google create remains visible after a later retry.
+A worker that loses its reconciliation lease before committing completion
+reports an unknown outcome. The next eligible scan can resume cleanup.

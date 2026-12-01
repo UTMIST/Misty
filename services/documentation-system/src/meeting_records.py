@@ -397,6 +397,7 @@ class MeetingRecords:
                 current = self.storage.get_meeting(meeting_id)
                 if (
                     current.create_attempt_id != r.create_attempt_id
+                    or not current.create_lease_until
                     or current.create_lease_until <= self.now()
                 ):
                     return
@@ -417,14 +418,23 @@ class MeetingRecords:
             logger.warning("meeting.reconcile_failed meeting_id=%s", meeting_id)
         finally:
             current = self.storage.get_meeting(meeting_id)
-            if current and current.create_attempt_id == r.create_attempt_id:
-                self._change(
+            updated = None
+            now = self.now()
+            if (
+                current
+                and current.create_attempt_id == r.create_attempt_id
+                and current.create_lease_until
+                and current.create_lease_until > now
+            ):
+                updated = self._change(
                     current,
                     create_lease_until=None,
-                    next_reconcile_at=self.now() + timedelta(hours=1),
+                    next_reconcile_at=now + timedelta(hours=1),
                     last_error=error
                     or (None if current.last_error == "reconcile_failed" else current.last_error),
                 )
+            if updated is None and not error:
+                call.outcome("unknown")
 
     def _delete(self, meeting_id, document_id, *, cleanup_attempt=None):
         # Fence adoption before the external call: even a timed-out delete can

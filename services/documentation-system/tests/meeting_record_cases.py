@@ -875,6 +875,39 @@ class MeetingRecordCases:
                 current, {"google_deletions": {"duplicate": "pending"}}, actor="test"
             )
 
+    def test_reconciliation_cannot_confirm_cleanup_after_the_lease_expires(self, flow, monkeypatch):
+        from platform_auth import telemetry
+
+        records, writer, clock, original = flow
+        records.storage.change_meeting(
+            original, {"persistence_status": "failed", "next_reconcile_at": NOW}, actor="test"
+        )
+        writer.docs["late"] = TaggedDoc(
+            document_id="late", attempt_id=uuid4(), created_at=NOW, trashed=False
+        )
+        events = []
+        monkeypatch.setenv("TELEMETRY_ENABLED", "true")
+        monkeypatch.setenv("TELEMETRY_ENV", "local")
+        monkeypatch.setattr(telemetry._emitter, "offer", events.append)
+        search = writer.search
+
+        def slow_search(meeting_id):
+            clock[0] += timedelta(seconds=records.settings.meeting_doc_create_lease_s + 1)
+            return search(meeting_id)
+
+        monkeypatch.setattr(writer, "search", slow_search)
+        records.reconcile(original.meeting_id)
+        assert not writer.deleted and "late" in writer.docs
+
+        monkeypatch.setattr(writer, "search", search)
+        records.reconcile(original.meeting_id)
+        assert writer.deleted == ["late"]
+        assert [
+            e["result"]
+            for e in events
+            if e["operation"] == "catalog.reconcile" and e["event_name"] == "end"
+        ] == ["unknown", "success"]
+
     def test_uncertain_late_deletion_cannot_delete_retried_canonical(self, flow, monkeypatch):
         records, writer, clock, original = flow
         records.storage.change_meeting(
