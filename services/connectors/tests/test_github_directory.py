@@ -1,3 +1,5 @@
+import json
+
 import httpx
 import pytest
 
@@ -10,7 +12,9 @@ def test_generation_is_sent_on_write_and_delete():
 
     def handler(request):
         requests.append(request)
-        return httpx.Response(200, json={}) if request.method == "PUT" else httpx.Response(204)
+        if request.method == "PUT":
+            return httpx.Response(200, json={"person_id": "person", **json.loads(request.content)})
+        return httpx.Response(204)
 
     directory = HttpGitHubDirectory(
         "https://directory.example",
@@ -54,3 +58,19 @@ def test_mutations_fail_on_unexpected_status_without_following_redirects(status,
         else:
             directory.unlink("person", "generation")
     assert len(requests) == 1
+
+
+@pytest.mark.parametrize(
+    "response",
+    [{}, {"person_id": "person", "github_id": 77, "login": "name", "generation": "older"}, []],
+)
+def test_verification_requires_the_requested_identity_in_the_response(response):
+    directory = HttpGitHubDirectory(
+        "https://directory.example",
+        "fake",
+        client=httpx.Client(
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, json=response))
+        ),
+    )
+    with pytest.raises(GitHubOAuthError, match="directory_unavailable"):
+        directory.verify("person", "123", 77, "name", "generation")

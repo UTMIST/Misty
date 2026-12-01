@@ -35,8 +35,8 @@ older link returns 204 without changing its replacement. Missing or malformed
 generations are 422, before storage is touched. Unlink and replacement permanently
 retire the old generation. Cleanup can also retire a generation before its first
 verification write arrives. A delayed PUT for a retired generation receives 409.
-The connector requires HTTP 200 for verification and 204 for cleanup and does not
-follow redirects. The directory verifies
+The connector requires HTTP 200 with the matching identity for verification
+and HTTP 204 for cleanup. It does not follow redirects. The directory verifies
 that the active person still owns the current Discord identifier. Duplicate
 numeric accounts across people conflict, even after a login rename; an existing
 verified ID can only change after explicit unlink. Reconnect may update a login

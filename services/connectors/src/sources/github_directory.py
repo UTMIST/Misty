@@ -37,7 +37,7 @@ class HttpGitHubDirectory:
             raise GitHubOAuthError("directory_binding_rejected")
 
     def verify(self, person_id, discord_id, github_id, login, generation):
-        self._call(
+        data = self._call(
             "PUT",
             f"/people/{person_id}/github",
             expected_status=200,
@@ -45,6 +45,17 @@ class HttpGitHubDirectory:
                 discord_id=discord_id, github_id=github_id, login=login, generation=generation
             ),
         )
+
+        expected = {
+            "person_id": person_id,
+            "github_id": github_id,
+            "login": login,
+            "generation": generation,
+        }
+        if not isinstance(data, dict) or any(
+            data.get(key) != value for key, value in expected.items()
+        ):
+            raise GitHubOAuthError("directory_unavailable")
 
     def unlink(self, person_id, generation):
         self._call(
