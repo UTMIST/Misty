@@ -1,8 +1,35 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
-import { AttachmentBuilder, MessageFlags, PermissionFlagsBits } from 'discord.js';
+import {
+  AttachmentBuilder,
+  DefaultRestOptions,
+  MessageFlags,
+  PermissionFlagsBits,
+} from 'discord.js';
 import { sendDiscordMessage } from './messages.js';
 import { meetingFilename } from '../../meeting/meetingFilename.js';
 import { meetingLinkMessage } from '../../messages/meeting.js';
+
+// Discord.js retries connection resets, timeouts and 5xx responses inside one
+// channel.send()/message.edit(). Keep its shared rate-limit queue and allow a
+// 429 retry, but never send a second write after the first could have committed.
+const meetingWrite = new AsyncLocalStorage();
+
+export function meetingRequestTransport(makeRequest = DefaultRestOptions.makeRequest) {
+  return async (url, options) => {
+    const write = meetingWrite.getStore();
+    if (!write) return makeRequest(url, options);
+    if (write.uncertain) throw new Error('Meeting message delivery is unconfirmed');
+    try {
+      const response = await makeRequest(url, options);
+      write.uncertain = response.status >= 500;
+      return response;
+    } catch (error) {
+      write.uncertain = true;
+      throw error;
+    }
+  };
+}
 
 // The SDK exposes HTTP status on explicit Discord rejections. A timeout,
 // server error or transport exception can follow a committed message.
@@ -86,17 +113,21 @@ export function makeMeetingLinkPoster(client) {
       .includes(`Saved Google Doc with minutes and the full transcript: <${record.doc_url}>`);
     try {
       if (message) {
-        await message.edit({
-          ...payload,
-          flags: MessageFlags.SuppressEmbeds,
-        });
+        await meetingWrite.run({}, () =>
+          message.edit({
+            ...payload,
+            flags: MessageFlags.SuppressEmbeds,
+          }),
+        );
       } else {
-        message = await channel.send({
-          ...payload,
-          flags: MessageFlags.SuppressEmbeds,
-          nonce: createHash('sha256').update(record.meeting_id).digest('hex').slice(0, 25),
-          enforceNonce: true,
-        });
+        message = await meetingWrite.run({}, () =>
+          channel.send({
+            ...payload,
+            flags: MessageFlags.SuppressEmbeds,
+            nonce: createHash('sha256').update(record.meeting_id).digest('hex').slice(0, 25),
+            enforceNonce: true,
+          }),
+        );
       }
       return message?.id ?? null;
     } catch (error) {
@@ -136,7 +167,7 @@ export function makeAttachmentPoster() {
         async (part) => {
           if (!part.files) return channel.send(part); // Existing rejection fallback.
           try {
-            receipt = await channel.send(part);
+            receipt = await meetingWrite.run({}, () => channel.send(part));
           } catch (error) {
             if (discordRejectedWrite(error)) throw error;
             // The attachment could already be visible. Skip the failure fallback.

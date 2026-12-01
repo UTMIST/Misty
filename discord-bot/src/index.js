@@ -8,6 +8,7 @@ import {
   makeAttachmentPoster,
   makeChannelNotifier,
   makeMeetingLinkPoster,
+  meetingRequestTransport,
 } from './adapters/discord/meetingPosts.js';
 import { startMeetingDelivery } from './meeting/meetingDelivery.js';
 import { runtimeMode } from './runtimeMode.js';
@@ -53,6 +54,7 @@ async function main() {
     // an empty string unless this privileged intent is enabled both here and in
     // the application's Developer Portal settings.
     client = new Client({
+      rest: { makeRequest: meetingRequestTransport() },
       intents: [
         GatewayIntentBits.Guilds,
         GatewayIntentBits.GuildMessages,

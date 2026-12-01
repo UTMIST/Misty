@@ -36,7 +36,9 @@ A failed status notice during stop is recorded separately and PDF delivery
 still runs. If Discord loses the PDF send response, the bot records
 `pdf.uncertain`. An explicit stop tells the requester to check the original
 text channel. An automatic stop reports the uncertainty there. The bot sends
-the PDF once, and an explicit Discord rejection records `pdf.error`.
+the PDF once, and an explicit Discord rejection records `pdf.error`. The SDK
+can retry an explicit rate limit, but a lost response or server error stops
+that write for both PDFs and saved-link notifications.
 
 The bot reads each record again before posting so removed, disabled and incomplete
 records are skipped. Google/catalog

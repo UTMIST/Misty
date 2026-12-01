@@ -1,7 +1,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { MessageFlags, PermissionFlagsBits, PermissionsBitField } from 'discord.js';
-import { makeMeetingLinkPoster } from '../src/adapters/discord/meetingPosts.js';
+import {
+  Client,
+  MessageFlags,
+  PermissionFlagsBits,
+  PermissionsBitField,
+  TextChannel,
+} from 'discord.js';
+import {
+  makeMeetingLinkPoster,
+  meetingRequestTransport,
+} from '../src/adapters/discord/meetingPosts.js';
 import { createMeetingDelivery, traceMeetingDelivery } from '../src/meeting/meetingDelivery.js';
 import { createRecordingProjection } from '../src/meeting/recordingProjection.js';
 import { meetingRecordNotice } from '../src/messages/meeting.js';
@@ -426,4 +435,32 @@ test('admin-only and missing requester/title/time use explicit safe fallbacks', 
   assert.match(f.sends[0].content, /admin-only/);
   assert.match(f.sends[0].content, /\*\*Meeting\*\*/);
   assert.doesNotMatch(f.sends[0].content, /<@|<t:/);
+});
+
+test('the SDK leaves an accepted link unconfirmed until history confirms the message', async () => {
+  const f = setup();
+  let sends = 0;
+  const makeRequest = async (_url, request) => {
+    sends++;
+    if (sends > 1) return Response.json({ code: 50013 }, { status: 403 });
+    const payload = JSON.parse(request.body);
+    assert.equal(payload.enforce_nonce, true);
+    f.messages.set('101', { id: '101', author: f.client.user, content: payload.content });
+    throw Object.assign(new Error('lost acknowledgement'), { code: 'ECONNRESET' });
+  };
+  const sdk = new Client({
+    intents: [],
+    rest: { makeRequest: meetingRequestTransport(makeRequest) },
+  });
+  sdk.rest.setToken('offline-test');
+  try {
+    const channel = new TextChannel(null, { id: f.channel.id, type: 0 }, sdk);
+    f.channel.send = channel.send.bind(channel);
+    const post = makeMeetingLinkPoster(f.client);
+    assert.equal(await post(f.record), null);
+    assert.equal(await post(f.record), '101');
+    assert.equal(sends, 1);
+  } finally {
+    await sdk.destroy();
+  }
 });
