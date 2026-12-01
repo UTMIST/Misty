@@ -16,6 +16,7 @@ export function createGithubLinkClient({ baseUrl, apiKey, fetchImpl }) {
         throw new Error('Invalid link action');
       const response = await http.send(`/github/oauth/${action}`, {
         method: 'POST',
+        redirect: 'error',
         body: JSON.stringify({
           person_id: personId,
           discord_id: discordId,

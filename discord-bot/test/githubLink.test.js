@@ -40,6 +40,40 @@ test('link client rejects a redirected credential-bearing or non-GitHub URL', as
   }
 });
 
+test('linking requests reject HTTP redirects with or without tracing', async () => {
+  const oldEnabled = process.env.TELEMETRY_ENABLED;
+  const oldEnv = process.env.TELEMETRY_ENV;
+  try {
+    process.env.TELEMETRY_ENV = 'local';
+    for (const enabled of ['false', 'true']) {
+      process.env.TELEMETRY_ENABLED = enabled;
+      const client = createGithubLinkClient({
+        baseUrl: 'https://connector.example',
+        apiKey: 'fake',
+        fetchImpl: async (_url, options) => {
+          assert.equal(options.redirect, 'error');
+          assert.equal(Boolean(options.headers.traceparent), enabled === 'true');
+          return {
+            ok: true,
+            json: async () => ({
+              status: 'unlinked',
+              authorize_url: 'https://github.com/login/oauth/authorize',
+            }),
+          };
+        },
+      });
+      for (const action of ['start', 'confirm', 'status', 'unlink']) {
+        await client.request(action, 'person-id', '123', 'fake');
+      }
+    }
+  } finally {
+    if (oldEnabled === undefined) delete process.env.TELEMETRY_ENABLED;
+    else process.env.TELEMETRY_ENABLED = oldEnabled;
+    if (oldEnv === undefined) delete process.env.TELEMETRY_ENV;
+    else process.env.TELEMETRY_ENV = oldEnv;
+  }
+});
+
 test('disabled and failed linking do not expose provider errors', async () => {
   assert.equal((await command.handler({ options: {}, principal, ctx: {} })).ephemeral, true);
   const result = await command.handler({
