@@ -581,7 +581,7 @@ test('stop hands off identities and context; save:false keeps PDF only', async (
   }
 });
 
-test('link delivery precedes PDF so attachment failure cannot suppress a saved record', async () => {
+test('an attachment failure still delivers the saved record', async () => {
   const fakes = makeFakes({
     stopImpl: async () => ({ record: { status: 'saved' }, pdf_b64: 'p' }),
     posterImpl: async () => {
@@ -959,5 +959,56 @@ for (const trigger of ['stop', 'socket loss']) {
     assert.equal(f.posterCalls.length, 1);
     assert.ok(marks.includes('capture.drain_error'));
     assert.ok(!marks.includes('capture.drained'));
+  });
+}
+
+test('a delayed saved-link lookup cannot hold the only minutes PDF in memory', async () => {
+  const f = makeFakes({ stopImpl: async () => ({ record: { status: 'saved' }, pdf_b64: 'cGRm' }) });
+  let release;
+  const lookup = new Promise((resolve) => (release = resolve));
+  const marks = [];
+  const surface = createMeetingSurface({
+    ...f,
+    deliverRecord: () => lookup,
+    beginTrace: () => ({ mark: (event) => marks.push(event) }),
+  });
+  await surface.start({ guildId: '1', voiceChannel: { id: '2' }, textChannel: { id: '3' } });
+  const stopping = surface.stop('1');
+  try {
+    await settle();
+    assert.equal(f.posterCalls.length, 1);
+    assert.ok(marks.includes('pdf.posted'));
+  } finally {
+    release({ status: 'posted' });
+    await stopping;
+  }
+  assert.ok(marks.includes('link.posted'));
+});
+
+for (const reason of ['capture.stop_requested', 'capture.empty_channel']) {
+  test(`a saved recording with a missing rendered PDF reports both outcomes on ${reason}`, async () => {
+    const f = makeFakes({
+      stopImpl: async () => ({ pdf_b64: '', record: { status: 'saved' } }),
+    });
+    let links = 0;
+    const marks = [];
+    const surface = createMeetingSurface({
+      ...f,
+      beginTrace: () => ({ mark: (mark) => marks.push(mark) }),
+      deliverRecord: async () => {
+        links++;
+        return { status: 'posted' };
+      },
+    });
+    await surface.start({ guildId: '1', voiceChannel: { id: '3' }, textChannel: { id: '2' } });
+    assert.deepEqual(await surface.stop('1', reason), {
+      status: 'stopped',
+      pdfDelivery: 'unavailable',
+    });
+    assert.equal(links, 1);
+    assert.equal(f.posterCalls.length, 0);
+    assert.ok(marks.includes('pdf.error') && !marks.includes('pdf.posted'));
+    if (reason === 'capture.empty_channel')
+      assert.match(f.notifies.at(-1).content, /PDF could not be generated/);
   });
 }

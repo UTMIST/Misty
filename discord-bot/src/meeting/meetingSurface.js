@@ -1,7 +1,11 @@
 import { traceMeetingDelivery } from './meetingDelivery.js';
 import { randomUUID } from 'node:crypto';
 import { meetingFilename } from './meetingFilename.js';
-import { meetingRecordNotice, PDF_DELIVERY_UNCONFIRMED } from '../messages/meeting.js';
+import {
+  meetingRecordNotice,
+  PDF_DELIVERY_UNCONFIRMED,
+  PDF_UNAVAILABLE,
+} from '../messages/meeting.js';
 
 // Per-guild live-meeting lifecycle. Pure orchestration: all collaborators
 // (transport client, recorder factory, poster) are injected. No discord.js
@@ -350,7 +354,58 @@ export function createMeetingSurface({
       return { status: 'start-interrupted' };
     }
     trace?.mark(reason);
-    let stageError;
+    async function deliverSavedRecord(record, hasPdf) {
+      if (!record) return;
+      let delivery;
+      try {
+        delivery = await deliverRecord?.(sessionId, trace);
+      } catch {
+        // Only a returned delivery outcome can establish a failed attempt.
+        console.warn('Could not confirm meeting link delivery');
+      }
+      traceMeetingDelivery(trace, delivery, record.status);
+      const content = meetingRecordNotice(record, sessionId, delivery, hasPdf);
+      if (content) {
+        try {
+          await notify({ channel: textChannel, content });
+        } catch {
+          trace?.mark('notice.error');
+          console.warn('Could not deliver recording status notice');
+        }
+      }
+    }
+
+    async function deliverPdf(report) {
+      if (report.record && report.pdf_b64 === '') {
+        trace?.mark('pdf.error');
+        if (reason !== 'capture.stop_requested') {
+          await notify({ channel: textChannel, content: PDF_UNAVAILABLE }).catch(() =>
+            console.warn('Could not deliver PDF status notice'),
+          );
+        }
+        return { status: 'stopped', pdfDelivery: 'unavailable' };
+      }
+      trace?.mark('pdf.posting');
+      let pdf;
+      try {
+        pdf = await poster({ channel: textChannel, report, requesterId, name, startedAt });
+      } catch (error) {
+        trace?.mark('pdf.error');
+        throw error;
+      }
+      if (pdf?.status === 'uncertain') {
+        trace?.mark('pdf.uncertain');
+        if (reason !== 'capture.stop_requested') {
+          await notify({ channel: textChannel, content: PDF_DELIVERY_UNCONFIRMED }).catch(() =>
+            console.warn('Could not deliver PDF status notice'),
+          );
+        }
+        return { status: 'stopped', pdfDelivery: 'uncertain' };
+      }
+      trace?.mark('pdf.posted');
+      return { status: 'stopped' };
+    }
+
     try {
       // Order matters: finalize server-side (POST /stop) BEFORE closing the
       // WS. The service treats a WS disconnect with no prior /stop as an
@@ -394,43 +449,14 @@ export function createMeetingSurface({
         },
         trace,
       );
-      if (report.record) {
-        // Independent of the PDF: a failed attachment must not suppress the
-        // durable link, and a failed delivery must not fail finalization.
-        let delivery;
-        try {
-          delivery = await deliverRecord?.(sessionId, trace);
-        } catch {
-          // Only a returned delivery outcome can establish a failed attempt.
-          console.warn('Could not confirm meeting link delivery');
-        }
-        traceMeetingDelivery(trace, delivery, report.record.status);
-        const content = meetingRecordNotice(report.record, sessionId, delivery);
-        if (content) {
-          try {
-            await notify({ channel: textChannel, content });
-          } catch {
-            trace?.mark('notice.error');
-            console.warn('Could not deliver recording status notice');
-          }
-        }
-      }
-      stageError = 'pdf.error';
-      trace?.mark('pdf.posting');
-      const pdf = await poster({ channel: textChannel, report, requesterId, name, startedAt });
-      if (pdf?.status === 'uncertain') {
-        trace?.mark('pdf.uncertain');
-        if (reason !== 'capture.stop_requested') {
-          await notify({ channel: textChannel, content: PDF_DELIVERY_UNCONFIRMED }).catch(() =>
-            console.warn('Could not deliver PDF status notice'),
-          );
-        }
-        return { status: 'stopped', pdfDelivery: 'uncertain' };
-      }
-      trace?.mark('pdf.posted');
-      return { status: 'stopped' };
+      const [pdf, notice] = await Promise.allSettled([
+        deliverPdf(report),
+        deliverSavedRecord(report.record, report.pdf_b64 !== ''),
+      ]);
+      if (notice.status === 'rejected') console.warn('Could not report saved meeting status');
+      if (pdf.status === 'rejected') throw pdf.reason;
+      return pdf.value;
     } catch (err) {
-      if (stageError) trace?.mark(stageError);
       console.error(`meetingSurface: error stopping meeting for guild ${guildId}:`, err);
       return { status: 'error' };
     } finally {

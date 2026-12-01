@@ -1,4 +1,4 @@
-import { PDF_DELIVERY_UNCONFIRMED } from '../../messages/meeting.js';
+import { PDF_DELIVERY_UNCONFIRMED, PDF_UNAVAILABLE } from '../../messages/meeting.js';
 import { MessageFlags } from 'discord.js';
 import { authMessages } from '../../messages/auth.js';
 import { renderRecordingAnnouncement } from '../../messages/helperActions.js';
@@ -321,11 +321,13 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
       );
     } else if (result.status === 'start-interrupted') {
       await reply('Recording stopped before capture began.');
-    } else if (result.status === 'stopped' && result.pdfDelivery === 'uncertain') {
-      await reply(
-        PDF_DELIVERY_UNCONFIRMED,
-        active?.textChannelId === request.textChannel?.id ? PDF_DELIVERY_UNCONFIRMED : null,
-      );
+    } else if (
+      result.status === 'stopped' &&
+      ['uncertain', 'unavailable'].includes(result.pdfDelivery)
+    ) {
+      const message =
+        result.pdfDelivery === 'unavailable' ? PDF_UNAVAILABLE : PDF_DELIVERY_UNCONFIRMED;
+      await reply(message, active?.textChannelId === request.textChannel?.id ? message : null);
     } else if (result.status === 'stopped') {
       await reply(
         `⏳ Misty stopped recording in ${describeVoiceChannel(active?.voiceChannel)}. Processing — minutes will post shortly.`,

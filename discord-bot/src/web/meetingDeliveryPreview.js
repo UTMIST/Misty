@@ -65,7 +65,10 @@ export async function previewMeetingDelivery(scenario) {
       openStream: () => ({ close() {}, endAudio() {} }),
       stop: async () => {
         operations.push('Finalize once (fake transcript, minutes and persistence)');
-        return { record: { status: record.persistence_status }, pdf_b64: '' };
+        return {
+          record: { status: record.persistence_status },
+          pdf_b64: Buffer.from('%PDF-simulated').toString('base64'),
+        };
       },
     },
     makeRecorder: () => ({ start: async () => {}, stop: async () => {} }),

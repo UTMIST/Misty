@@ -1,3 +1,5 @@
+export const PDF_UNAVAILABLE = 'Recording stopped. The minutes PDF could not be generated.';
+
 export const PDF_DELIVERY_UNCONFIRMED =
   'Recording stopped. Delivery of the minutes PDF is unconfirmed. Check the original recording text channel for the attachment.';
 
@@ -26,13 +28,14 @@ export function meetingLinkMessage(record, { editing = false } = {}) {
 }
 
 /** Describe persistence and delivery separately, without claiming a partial save succeeded. */
-export function meetingRecordNotice(record, meetingId, delivery) {
+export function meetingRecordNotice(record, meetingId, delivery, hasPdf = true) {
   const reference = ` Meeting ID: ${meetingId}.`;
   const status = delivery?.persistenceStatus ?? record.status;
   if (['posted', 'receipt_pending', 'refresh_pending'].includes(delivery?.status)) return null;
   if (delivery?.status === 'disabled' || ['removing', 'removed', 'inaccessible'].includes(status)) {
     return (
-      '⚠️ The Google Doc record is unavailable; keep the PDF and contact a Misty admin.' + reference
+      `⚠️ The Google Doc record is unavailable. ${hasPdf ? 'Keep the PDF and contact' : 'Contact'} a Misty admin.` +
+      reference
     );
   }
   if (status === 'saved' && delivery?.status === 'failed') {
@@ -46,18 +49,18 @@ export function meetingRecordNotice(record, meetingId, delivery) {
   }
   if (status === 'failed') {
     return (
-      '⚠️ The Google Doc save failed. Keep the PDF and contact a Misty admin for recovery.' +
+      `⚠️ The Google Doc save failed. ${hasPdf ? 'Keep the PDF and contact' : 'Contact'} a Misty admin for recovery.` +
       reference
     );
   }
   if (status === 'handoff_pending') {
     return (
-      '⚠️ The Google Doc save is delayed. Misty will retry the hand-off for up to 30 minutes; keep the PDF and contact a Misty admin if it remains unavailable.' +
+      `⚠️ The Google Doc save is delayed. Misty will retry the hand-off for up to 30 minutes. ${hasPdf ? 'Keep the PDF and contact' : 'Contact'} a Misty admin if it remains unavailable.` +
       reference
     );
   }
   return (
-    'The Google Doc save is still processing. Its link will post here after saving succeeds; keep the PDF.' +
+    `The Google Doc save is still processing. Its link will post here after saving succeeds.${hasPdf ? ' Keep the PDF.' : ''}` +
     reference
   );
 }

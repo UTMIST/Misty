@@ -36,10 +36,10 @@ Stopping while that notice or the voice join is pending closes the meeting strea
 Status and Q&A wait for voice capture to start. The recorded start time excludes consent and join delays.
 During stop, the guild can start another recording as soon as its voice connection has drained. A channel move during that drain cuts off forwarding to the saved recording’s original audience.
 If confirmation fails, the requester sees which text-channel permission to check.
-A failed status notice during stop is recorded separately and PDF delivery
-still runs. If Discord loses the PDF send response, the bot records
+PDF delivery starts as soon as the meeting service returns the report, even while
+the saved-link worker is reading channel history or posting a status notice. If Discord loses the PDF send response, the bot records
 `pdf.uncertain`. An explicit stop tells the requester to check the original
-text channel. An automatic stop reports the uncertainty there. The bot sends
+text channel. An automatic stop reports the uncertainty there. If rendering fails, the bot reports that the PDF could not be generated and continues the saved-link workflow. The bot sends
 the PDF once. An empty attachment or an explicit Discord rejection records `pdf.error`. The SDK
 can retry an explicit rate limit, but a lost response or server error stops
 that write for both PDFs and saved-link notifications.
