@@ -548,3 +548,22 @@ def test_discovery_traces_only_internal_requests(monitored_cli, monkeypatch, cha
         else:
             assert request.headers["traceparent"].split("-")[1] == end["trace_id"]
     assert "secret" not in json.dumps(events)
+
+
+def test_invalid_discovery_settings_emit_a_failed_run_except_for_status(monitored_cli, monkeypatch):
+    from platform_auth import telemetry
+
+    _, requests, _, _ = monitored_cli
+    events = []
+    monkeypatch.setattr(telemetry._emitter, "offer", events.append)
+    monkeypatch.setenv("TELEMETRY_ENABLED", "true")
+    monkeypatch.setenv("TELEMETRY_ENV", "local")
+    monkeypatch.setenv("DISCOVERY_MAX_ITEMS", "0")
+    assert main(["--status"]) == 2
+    assert events == []
+    assert main(["--require-monitor"]) == 2
+    assert [(e["operation"], e["event_name"], e["result"]) for e in events] == [
+        ("catalog.discovery", "start", "started"),
+        ("catalog.discovery", "end", "failed"),
+    ]
+    assert requests == []

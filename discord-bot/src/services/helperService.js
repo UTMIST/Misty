@@ -1,4 +1,4 @@
-import { observeModel } from '../toolExecutor.js';
+import { observeModel } from '../telemetry.js';
 
 const HELPER_MAX_TOKENS = 1024;
 

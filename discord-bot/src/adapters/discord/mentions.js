@@ -1,5 +1,4 @@
-import { failureOutcome } from '../../toolExecutor.js';
-import { withSpan } from '../../telemetry.js';
+import { failureOutcome, withSpan } from '../../telemetry.js';
 import { prepareHelperReply, resolveHelperCaller, WITHHELD_ANSWER } from '../../helperFlow.js';
 import { sendDiscordMessage } from './messages.js';
 import { presentHelperAction } from './helperActions.js';
@@ -320,7 +319,7 @@ async function handleAnswer(message, options, run, question) {
               withheld = true;
             },
           });
-          if (reply.action) prepared = presented ? 'action' : 'failed';
+          if (reply.action) prepared = presented;
           else if (withheld && parts) prepared = 'partial';
           else if (prepared === 'answer')
             prepared = withheld ? 'withheld' : parts ? 'full' : 'failed';
@@ -390,7 +389,8 @@ async function answerMention(message, { appContext, botId }, question, observe, 
       ];
     }
   } catch (e) {
-    console.error('thread create/fetch failed:', e.message);
+    observe(failureOutcome(e));
+    console.error('thread create/fetch failed');
     await sendDiscordMessage((part) => message.reply(part), THREAD_UNAVAILABLE).catch(() => {});
     return;
   }
@@ -456,7 +456,8 @@ async function answerDirectMessage(
     }
     turns = directMessageHistoryToTurns(ordered, message.author.id, botId);
   } catch (e) {
-    console.error('DM history fetch failed:', e.message);
+    observe(failureOutcome(e));
+    console.error('DM history fetch failed');
     await sendDiscordMessage((part) => message.reply(part), DM_HISTORY_UNAVAILABLE).catch(() => {});
     return;
   }

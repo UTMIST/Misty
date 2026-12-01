@@ -35,7 +35,7 @@ def test_private_request_contract_and_secret_unwrap():
     upstream.close()
 
 
-@pytest.mark.parametrize("status", [400, 404, 410, 429])
+@pytest.mark.parametrize("status", [400, 404])
 def test_invalid_code_status_is_not_an_identity(status):
     upstream = client(lambda _: httpx.Response(status, text="private-response"))
     assert upstream.confirm_code("opaque", "123456") is None
@@ -94,5 +94,51 @@ def test_unknown_throttles_never_authorize_retry(header, body):
         with pytest.raises(VerificationUnavailable) as exc:
             upstream.request_code("opaque", "a@b.com")
         assert not isinstance(exc.value, VerificationRateLimited)
+    finally:
+        upstream.close()
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        '"observation":"pending","observation":"final"',
+        '"observation":"final","observation":"pending"',
+        '"observation":1,"observation":true',
+        '"observation":1.0,"observation":1.0000000000000001',
+        '"observation":1.0000000000000001,"observation":1.0',
+    ],
+)
+def test_confirmation_rejects_inconsistent_receipt_members(fields):
+    body = '{"verified":true,"subject":"fixture","email":"fixture@example.test",' + fields + "}"
+    upstream = client(lambda _: httpx.Response(200, content=body))
+    try:
+        with pytest.raises(VerificationUnavailable, match="invalid verification response"):
+            upstream.confirm_code("fixture", "000000")
+    finally:
+        upstream.close()
+
+
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity", "2.5"])
+@pytest.mark.parametrize("operation", ["send", "confirm"])
+def test_verification_receipts_require_json_numbers(value, operation):
+    fields = (
+        '"status":"sent"'
+        if operation == "send"
+        else '"verified":true,"subject":"fixture","email":"a@b.com"'
+    )
+    body = "{" + fields + ',"note":' + value + "}"
+    upstream = client(lambda _: httpx.Response(202 if operation == "send" else 200, content=body))
+
+    def read():
+        if operation == "send":
+            return upstream.request_code("fixture", "a@b.com")
+        return upstream.confirm_code("fixture", "000000")
+
+    try:
+        if value == "2.5":
+            assert read() == (None if operation == "send" else "a@b.com")
+        else:
+            with pytest.raises(VerificationUnavailable, match="invalid verification response"):
+                read()
     finally:
         upstream.close()

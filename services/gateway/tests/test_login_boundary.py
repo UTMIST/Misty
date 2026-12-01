@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 import pytest
 from starlette.requests import Request
@@ -127,3 +128,24 @@ def test_chunked_oversized_body_is_rejected_before_router(app, http_version):
         )
 
     asyncio.run(exercise())
+
+
+def test_disconnect_during_upload_records_cancelled_http_request(app, monkeypatch, capsys):
+    from platform_auth import telemetry
+
+    events = []
+    monkeypatch.setattr(telemetry._emitter, "offer", events.append)
+    monkeypatch.setenv("TELEMETRY_ENABLED", "true")
+    monkeypatch.setenv("TELEMETRY_ENV", "local")
+    messages = iter(
+        [{"type": "http.request", "body": b"{", "more_body": True}, {"type": "http.disconnect"}]
+    )
+
+    async def receive():
+        return next(messages)
+
+    assert_private_status(asyncio.run(request(app, receive, path="/v1/auth/email/start")), 499)
+    assert json.loads(capsys.readouterr().out)["status"] == 499
+    assert [(e["operation"], e["result"]) for e in events if e["event_name"] == "end"] == [
+        ("http.request", "cancelled")
+    ]

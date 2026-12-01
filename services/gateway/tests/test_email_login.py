@@ -452,7 +452,7 @@ def test_explicit_delivery_cooldown_is_retried_once(login, monkeypatch, retry_ou
                 429, json={"detail": "rate_limited"}, headers={"Retry-After": "1"}
             )
         original(data["subject"], data["email"])
-        return httpx.Response(202)
+        return httpx.Response(202, json={"status": "sent"})
 
     upstream = HttpVerificationClient(
         "http://verification.test",
@@ -500,8 +500,12 @@ def test_ambiguous_delivery_failure_never_retries(login, status):
 
 def test_login_spans_keep_private_values_out_and_external_context_disconnected(login, monkeypatch):
     import json
+    from itertools import count
     from platform_auth import telemetry
 
+    # Keep the six-digit fixture code from coinciding with part of a random trace ID.
+    ids = count(1)
+    monkeypatch.setattr(telemetry, "token_hex", lambda size: f"{next(ids):0{size * 2}x}")
     client, _, _, _ = login
     events = []
     monkeypatch.setattr(telemetry._emitter, "offer", events.append)
@@ -587,3 +591,105 @@ def test_upstream_deadlines_remain_private_and_are_not_retried(
     observed = {e["operation"]: e["result"] for e in events if e["event_name"] == "end"}
     assert {name: observed[name] for name in expected} == dict.fromkeys(expected, outcome)
     assert "private" not in str(events) and EMAIL not in str(events)
+
+
+@pytest.mark.parametrize("status,result", [(410, "expired"), (429, "rate_limited")])
+def test_verification_check_rejection_preserves_private_reason(login, monkeypatch, status, result):
+    import httpx
+    from platform_auth import telemetry
+    from src.verification.http_client import HttpVerificationClient
+
+    client, _, _, verification = login
+    challenge = start(client).json()["challenge_id"]
+    events = []
+    monkeypatch.setattr(telemetry._emitter, "offer", events.append)
+    monkeypatch.setenv("TELEMETRY_ENABLED", "true")
+    monkeypatch.setenv("TELEMETRY_ENV", "local")
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(status))) as transport:
+        upstream = HttpVerificationClient("http://verification.test", "test-key", client=transport)
+        monkeypatch.setattr(verification, "confirm_code", upstream.confirm_code)
+        response = confirm(client, challenge)
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "invalid or expired login challenge"}
+    observed = [(e["operation"], e["result"]) for e in events if e["event_name"] == "end"]
+    assert ("login.check", result) in observed
+    assert ("login.confirm", "denied") in observed
+
+
+@pytest.mark.parametrize(
+    "acknowledgement,outcome",
+    [
+        (b'{"status":"sent"}', "success"),
+        (b'{"status":"pending"}', "unavailable"),
+        (b'{"status":"pending","status":"sent"}', "unavailable"),
+        (b'{"status":"sent","status":"pending"}', "unavailable"),
+        (b'{"status":"sent","status":"sent"}', "success"),
+        (b'{"nested":{"status":"pending"},"status":"sent"}', "success"),
+        (b'[["status","sent"]]', "unavailable"),
+        (b"", "unavailable"),
+    ],
+)
+def test_delivery_requires_verification_send_acknowledgement(
+    login, monkeypatch, acknowledgement, outcome
+):
+    import httpx
+    from platform_auth import telemetry
+    from src.verification.http_client import HttpVerificationClient
+
+    client, _, _, verification = login
+    events, sends = [], []
+    monkeypatch.setenv("TELEMETRY_ENABLED", "true")
+    monkeypatch.setenv("TELEMETRY_ENV", "local")
+    monkeypatch.setattr(telemetry._emitter, "offer", events.append)
+
+    def respond(request):
+        sends.append(request.url.path)
+        return httpx.Response(202, content=acknowledgement)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as transport:
+        upstream = HttpVerificationClient("http://verification.test", "test-key", client=transport)
+        monkeypatch.setattr(verification, "request_code", upstream.request_code)
+        assert start(client).status_code == 202
+
+    assert sends == ["/verification/request-code"]
+    assert {
+        e["operation"]: e["result"]
+        for e in events
+        if e["event_name"] == "end" and e["operation"] in {"login.send", "login.delivery"}
+    } == {"login.send": outcome, "login.delivery": outcome}
+
+
+@pytest.mark.parametrize(
+    "receipt,expected_sends",
+    [
+        (b'{"detail":"uncertain","detail":"rate_limited"}', 1),
+        (b'{"detail":"rate_limited","detail":"uncertain"}', 1),
+        (b'{"detail":"rate_limited"}', 2),
+    ],
+)
+def test_only_unambiguous_cooldown_authorizes_another_send(
+    login, monkeypatch, receipt, expected_sends
+):
+    import httpx
+    from src.api.routers import email_login
+    from src.verification.http_client import HttpVerificationClient
+
+    client, _, _, verification = login
+    sends = []
+
+    async def wait(seconds):
+        assert seconds == 1
+
+    def respond(request):
+        sends.append(request.url.path)
+        if len(sends) == 1:
+            return httpx.Response(429, content=receipt, headers={"Retry-After": "1"})
+        return httpx.Response(202, json={"status": "sent"})
+
+    monkeypatch.setattr(email_login, "sleep", wait)
+    with httpx.Client(transport=httpx.MockTransport(respond)) as transport:
+        upstream = HttpVerificationClient("http://verification.test", "test-key", client=transport)
+        monkeypatch.setattr(verification, "request_code", upstream.request_code)
+        assert start(client).status_code == 202
+    assert len(sends) == expected_sends

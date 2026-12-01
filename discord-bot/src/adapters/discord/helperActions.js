@@ -1,4 +1,5 @@
 import { MessageFlags } from 'discord.js';
+import { failureOutcome } from '../../telemetry.js';
 import { safeReply } from './interactions.js';
 import { chunkForDiscord, sendDiscordMessage } from './messages.js';
 import { ActionBudgetExceeded, PendingActionsFull } from '../../helperActions.js';
@@ -77,13 +78,20 @@ async function previewPage(action, token, index, send) {
 
 async function deliverResult(payload, sendPrivate, sendPublic, defaultCheck) {
   let privateDelivered = false;
-  let failed = false;
+  let outcome = 'action';
   for (const reply of payload?.replies ?? [payload]) {
-    const { publicReply, keepPrivate, check = defaultCheck, safeFailure, ...privateReply } = reply;
+    const {
+      publicReply,
+      keepPrivate,
+      check = defaultCheck,
+      safeFailure,
+      failureResult,
+      ...privateReply
+    } = reply;
     if (safeFailure) {
       // Only the batch's generic failure receipt may bypass a failed permission
       // check, just like ACTION_FAILED; it contains no command data or labels.
-      failed = true;
+      outcome = failureResult ?? 'failed';
       await sendPrivate(privateReply, async () => {});
       privateDelivered = true;
     } else {
@@ -94,17 +102,28 @@ async function deliverResult(payload, sendPrivate, sendPublic, defaultCheck) {
       if (publicReply && sendPublic) await sendPublic(publicReply, check);
     }
   }
-  return { privateDelivered, failed };
+  return { privateDelivered, outcome };
 }
 
 /** Deliver command output directly; private data never goes through the model. */
 export async function presentHelperAction(message, send, action, appContext) {
-  if (!message || action.userId !== message.author.id) return false;
+  if (!message || action.userId !== message.author.id) return 'failed';
   let token;
   let executionStarted = false;
+  let claimed = false;
   try {
     // Admission must precede checks that may read documents, delivery and work.
-    token = appContext.helperActions.add(action);
+    // A click can claim a delivered button before Discord acknowledges its send.
+    token = appContext.helperActions.add(action, () => {
+      claimed = true;
+    });
+    const checkPresentation = (extend = false) => {
+      if (claimed) return;
+      const usable = extend
+        ? appContext.helperActions.presented(token, action.userId)
+        : appContext.helperActions.get(token, action.userId);
+      if (!usable) throw new DOMException('Action expired before presentation', 'TimeoutError');
+    };
     await action.check();
     // Retain the trusted destination for later button clicks and mixed batches.
     // Only an explicit public projection may leave the private result path.
@@ -117,7 +136,8 @@ export async function presentHelperAction(message, send, action, appContext) {
           return destinationSend({ ...body, allowedMentions: { parse: [] } }, validation);
         }, payload);
       if (action.publicRead && !action.confirm) {
-        if (!appContext.helperActions.take(token, action.userId)) throw new Error('Expired');
+        if (!appContext.helperActions.take(token, action.userId))
+          throw new DOMException('Action expired before execution', 'TimeoutError');
         executionStarted = true;
         const result = await deliverResult(
           await action.execute(),
@@ -127,7 +147,7 @@ export async function presentHelperAction(message, send, action, appContext) {
           action.sendPublic,
           action.check,
         );
-        return !result.failed;
+        return result.outcome;
       }
     }
     let dm;
@@ -142,21 +162,23 @@ export async function presentHelperAction(message, send, action, appContext) {
       const sendPrivate = (payload, check = action.check) =>
         sendDiscordMessage(async (part) => {
           await check();
+          if (action.confirm) checkPresentation();
           const { ephemeral: _ephemeral, ...body } = privatePayload(part);
           return dm.send(body);
         }, payload);
       try {
-        let failed = false;
+        let outcome = 'action';
         if (action.confirm) {
           await preview(action, token, sendPrivate);
-          appContext.helperActions.presented(token, action.userId);
+          checkPresentation(true);
         } else {
           // createDM succeeds even with closed DMs. Test actual delivery before
           // running a read/Q&A; never rerun an action after a later send fails.
           await sendPrivate({ content: 'Preparing your private result…' });
-          if (!appContext.helperActions.take(token, action.userId)) throw new Error('Expired');
+          if (!appContext.helperActions.take(token, action.userId))
+            throw new DOMException('Action expired before execution', 'TimeoutError');
           executionStarted = true;
-          ({ failed } = await deliverResult(
+          ({ outcome } = await deliverResult(
             await action.execute(),
             sendPrivate,
             null,
@@ -168,17 +190,19 @@ export async function presentHelperAction(message, send, action, appContext) {
         await send({
           content: action.confirm
             ? 'I sent you a private confirmation. Nothing has changed yet.'
-            : failed
+            : outcome !== 'action'
               ? 'I sent the failure details to you privately.'
               : 'I sent the result to you privately.',
           allowedMentions: { parse: [] },
         }).catch(() => {});
-        return !failed;
+        return outcome;
       } catch (error) {
         if (executionStarted) throw error;
+        if (claimed) return 'action';
         /* No private payload is ever included in the public fallback. */
       }
     }
+    checkPresentation();
     await send({
       content: action.confirm
         ? 'Review and confirm your request privately here. Only you can open it; nothing has changed yet.'
@@ -186,10 +210,12 @@ export async function presentHelperAction(message, send, action, appContext) {
       components: buttons(token, false, action.confirm),
       allowedMentions: { parse: [] },
     });
-    if (!action.confirm) appContext.helperActions.presented(token, action.userId);
-    return true;
+    checkPresentation(!action.confirm);
+    return 'action';
   } catch (error) {
-    if (token) appContext.helperActions.take(token, action.userId);
+    if (claimed && !executionStarted) return 'action';
+    // An access check may fail after the reservation expired without a typed error.
+    const expired = token && !claimed && !appContext.helperActions.take(token, action.userId);
     await send({
       content:
         error instanceof PendingActionsFull || error instanceof ActionBudgetExceeded
@@ -199,7 +225,7 @@ export async function presentHelperAction(message, send, action, appContext) {
             : 'This action is unavailable or expired. Check your account permissions and try again shortly.',
       allowedMentions: { parse: [] },
     });
-    return false;
+    return expired ? 'timeout' : failureOutcome(error);
   }
 }
 

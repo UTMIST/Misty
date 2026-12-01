@@ -558,6 +558,12 @@ def main(argv=None) -> int:
             monitor_failed = not monitor.ping(event) or monitor_failed
         if monitor_failed:
             code = 2
+        # Configuration can fail before an enabled runner enters its span.
+        # Keep failed invocations visible while excluding status-only commands.
+        if call is None and code and not args.status:
+            call = stack.enter_context(
+                span("catalog.discovery", service="documentation-system", traffic="background")
+            )
         if call:
             if code:
                 call.outcome("failed")

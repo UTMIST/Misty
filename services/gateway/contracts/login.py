@@ -2,7 +2,7 @@
 
 import re
 from datetime import datetime
-from typing import Protocol
+from typing import Literal, Protocol
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, IPvAnyAddress, SecretStr, field_validator
@@ -22,6 +22,14 @@ class VerificationRateLimited(VerificationUnavailable):
     def __init__(self, retry_after: int):
         super().__init__("code delivery cooling down")
         self.retry_after = retry_after
+
+
+class VerificationCheckRejected(Exception):
+    """An expired or throttled check has the same public response as an invalid code."""
+
+    def __init__(self, reason: Literal["expired", "rate_limited"]):
+        super().__init__(reason)
+        self.reason = reason
 
 
 class VerificationClient(Protocol):

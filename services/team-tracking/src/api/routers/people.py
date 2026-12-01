@@ -62,10 +62,20 @@ def search_people(
 
 
 def _primary_email(email: str, storage: StorageAdapter) -> Person:
-    person = storage.get_person_by_email(email)
-    if person is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="person not found")
-    return person
+    try:
+        person = storage.get_person_by_email(email)
+    except Exception:
+        # Driver errors and row validation errors can include the email.
+        # Leave the exception handler before raising the public error so even
+        # a logger that walks the exception chain cannot recover those values.
+        pass
+    else:
+        if person is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="person not found")
+        return person
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="lookup unavailable"
+    )
 
 
 @router.post("/by-email", response_model=Person)

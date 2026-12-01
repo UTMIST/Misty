@@ -838,7 +838,8 @@ and serialization. Cancellation before that boundary produces one cancelled
 search, even if the embedding worker finishes later.
 
 Discovery and source refresh create background spans. Discovery distinguishes a
-clean traversal, gaps, a continuation, and failure. Refresh records attempted
+clean traversal, gaps, a continuation, and failure, including invalid runner
+settings. Status-only invocations emit no run. Refresh records attempted
 documents, item failures and indexing failures. Only authenticated catalog and
 connector requests receive trace context. External heartbeat endpoints do not.
 
@@ -856,8 +857,9 @@ Content freshness uses the stored text's fetch time. Access freshness uses its
 last successful reconciliation, including revocation. Each compares against
 the configured refresh interval. Missing or future timestamps are unknown.
 For searchable text, index currency requires matching content and title hashes
-for the serving model. A missing serving set is stale, and a legacy set with an
-unknown title hash has unknown currency. Missing content also has unknown currency.
+for the serving model. A missing serving set or a mismatched body hash proves
+the index is stale. A legacy set with a matching body hash and an unknown title
+hash has unknown currency. Missing content also has unknown currency.
 Empty or whitespace-only text is current once the serving model has no chunks;
 leftover serving chunks are stale until the indexer clears them.
 The aggregate query never reads document text into the telemetry stream.

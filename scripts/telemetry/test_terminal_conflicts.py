@@ -203,6 +203,96 @@ class TerminalConflictsTest(unittest.TestCase):
                 self.assertIn("<td>7</td>", latest)
                 self.assertNotIn("share the latest observation time", latest)
 
+    def test_discovery_can_change_the_population_after_a_freshness_read(self):
+        service = "documentation-system"
+        scan = dict(span("catalog.discovery", service), traffic="background")
+        older, newer = (span("catalog.freshness", service) for _ in range(2))
+        counts = dict(
+            eligible=1,
+            content_current=1,
+            content_unknown=0,
+            index_current=1,
+            index_unknown=0,
+            access_current=1,
+            access_unknown=0,
+        )
+        with (
+            TemporaryDirectory() as d,
+            closing(connect(Path(d) / "raw", "local")) as db,
+            closing(sqlite3.connect(":memory:")) as snap,
+        ):
+            ingest(
+                db,
+                d,
+                event(older, "start", "started", 0),
+                event(older, "end", "success", 1, measures=counts),
+                event(scan, "start", "started", 3),
+                event(scan, "end", "continued", 5),
+                event(newer, "start", "started", 7),
+                event(newer, "end", "success", 8, measures=counts),
+            )
+            snap.row_factory = sqlite3.Row
+            materialize(db, snap, iso(START))
+            for cutoff, unknown in ((3, False), (4, True), (6, True), (9, False)):
+                with self.subTest(cutoff=cutoff):
+                    page = _catalog(
+                        snap, "synthetic", iso(START + timedelta(seconds=cutoff))
+                    )
+                    self.assertIn("<td>content</td><td>1</td><td>1</td>", page)
+                    self.assertEqual("Current document state unknown" in page, unknown)
+
+    def test_disputed_job_completion_after_sample_invalidates_it_at_the_conflict(self):
+        service = "documentation-system"
+        counts = dict(
+            eligible=1,
+            content_current=1,
+            content_unknown=0,
+            index_current=1,
+            index_unknown=0,
+            access_current=1,
+            access_unknown=0,
+        )
+        for operation, result in (
+            ("catalog.discovery", "clean"),
+            ("catalog.refresh", "drained"),
+        ):
+            for reverse in (False, True):
+                with (
+                    self.subTest(operation=operation, reverse=reverse),
+                    TemporaryDirectory() as d,
+                    closing(connect(Path(d) / "raw", "local")) as db,
+                    closing(sqlite3.connect(":memory:")) as snap,
+                ):
+                    job = dict(span(operation, service), traffic="background")
+                    sample, later = (
+                        span("catalog.freshness", service) for _ in range(2)
+                    )
+                    receipts = [
+                        event(job, "end", result, 1),
+                        event(sample, "start", "started", 2),
+                        event(sample, "end", "success", 3, measures=counts),
+                        event(job, "end", "failed", 4),
+                        event(later, "start", "started", 5),
+                        event(later, "end", "success", 6, measures=counts),
+                    ]
+                    self.assertEqual(
+                        ingest(db, d, *(receipts[::-1] if reverse else receipts))[
+                            "added"
+                        ],
+                        6,
+                    )
+                    snap.row_factory = sqlite3.Row
+                    materialize(db, snap, iso(START))
+                    for end, unknown in ((4, False), (5, True), (7, False)):
+                        with self.subTest(end=end):
+                            page = _catalog(
+                                snap, "synthetic", iso(START + timedelta(seconds=end))
+                            )
+                            self.assertIn("<td>content</td><td>1</td><td>1</td>", page)
+                            self.assertEqual(
+                                "Current document state unknown" in page, unknown
+                            )
+
     def test_delayed_freshness_uses_its_refresh_lineage_and_observed_terminals(self):
         service = "documentation-system"
         first = span("catalog.refresh", service)
@@ -294,6 +384,60 @@ class TerminalConflictsTest(unittest.TestCase):
             self.assertIn("Current document state unknown", page())
             self.assertIn("Current at sample", page())
 
+    def test_unfinished_refresh_invalidates_sample_at_selected_cutoff(self):
+        service = "documentation-system"
+        sample = span("catalog.freshness", service)
+        refresh = span("catalog.refresh", service)
+        counts = dict(
+            eligible=1,
+            content_current=1,
+            content_unknown=0,
+            index_current=1,
+            index_unknown=0,
+            access_current=1,
+            access_unknown=0,
+        )
+
+        def page(db, seconds):
+            with closing(sqlite3.connect(":memory:")) as snap:
+                snap.row_factory = sqlite3.Row
+                materialize(db, snap, iso(START))
+                return _catalog(
+                    snap, "synthetic", iso(START + timedelta(seconds=seconds))
+                )
+
+        for traffic in ("synthetic", "background"):
+            with (
+                self.subTest(traffic=traffic),
+                TemporaryDirectory() as d,
+                closing(connect(Path(d) / "raw", "local")) as db,
+            ):
+                refresh["traffic"] = traffic
+                ingest(
+                    db,
+                    d,
+                    event(sample, "start", "started", 2),
+                    event(sample, "end", "success", 3, 1000, measures=counts),
+                    event(refresh, "start", "started", 4),
+                )
+                warning = "Current document state unknown"
+                self.assertNotIn(warning, page(db, 4))
+                self.assertIn(warning, page(db, 5))
+                self.assertIn("<td>content</td><td>1</td><td>1</td>", page(db, 5))
+                newer = span("catalog.freshness", service)
+                ingest(
+                    db,
+                    d,
+                    event(newer, "start", "started", 8),
+                    event(newer, "end", "success", 9, 1000, measures=counts),
+                )
+                self.assertIn(warning, page(db, 10))
+                # A delayed terminal resolves the interval, including in past views.
+                ingest(db, d, event(refresh, "end", "drained", 7, 3000))
+                for cutoff in (5, 7, 8):
+                    self.assertIn(warning, page(db, cutoff))
+                self.assertNotIn(warning, page(db, 10))
+
     def test_freshness_waits_for_its_own_completed_refresh(self):
         service = "documentation-system"
         measures = dict(
@@ -306,9 +450,9 @@ class TerminalConflictsTest(unittest.TestCase):
             access_unknown=0,
         )
         for result in (None, "incomplete", "failed", "drained", "gaps"):
-            for finish in (1, 4):
+            for begin, finish in ((0, 1), (0, 4), (2, 4), (3, 4)):
                 with (
-                    self.subTest(result=result, finish=finish),
+                    self.subTest(result=result, begin=begin, finish=finish),
                     TemporaryDirectory() as d,
                     closing(connect(Path(d) / "raw", "local")) as db,
                     closing(sqlite3.connect(":memory:")) as snap,
@@ -323,7 +467,7 @@ class TerminalConflictsTest(unittest.TestCase):
                     ingest(
                         db,
                         d,
-                        event(run, "start", "started", 0),
+                        event(run, "start", "started", begin),
                         *([event(run, "end", result, finish)] if result else []),
                         event(sample, "start", "started", 2),
                         event(sample, "end", "success", 3, measures=measures),
@@ -332,7 +476,7 @@ class TerminalConflictsTest(unittest.TestCase):
                     page = _catalog(snap, "synthetic", iso(NOW))
                     assert "<td>content</td><td>1</td><td>1</td>" in page
                     assert ("Current document state unknown" in page) == (
-                        result not in ("drained", "gaps")
+                        begin > 2 or result not in ("drained", "gaps")
                     )
 
     def test_conflicting_refresh_links_keep_counts_but_cannot_certify_freshness(self):
@@ -497,6 +641,70 @@ class TerminalConflictsTest(unittest.TestCase):
             page = _catalog(old, "synthetic", iso(NOW))
             self.assertIn("<td>drained</td>", page)
             self.assertIn("<td>12</td>", page)
+
+    def test_old_snapshot_keeps_sample_counts_until_rebuild_can_verify_owner(self):
+        run = span("catalog.refresh", "documentation-system")
+        sample = dict(
+            span("catalog.freshness", "documentation-system"),
+            link_trace_id=run["trace_id"],
+            link_span_id="b" * 16,
+        )
+        counts = dict(
+            eligible=8,
+            content_current=7,
+            index_current=6,
+            access_current=5,
+            content_unknown=0,
+            index_unknown=0,
+            access_unknown=0,
+        )
+        start = event(sample, "start", "started", 1)
+        end = event(sample, "end", "success", 2, 1000, measures=counts)
+        warning = "Current document state unknown"
+
+        def shows_unknown(snapshot):
+            snapshot.row_factory = sqlite3.Row
+            page = _catalog(snapshot, "synthetic", iso(NOW))
+            self.assertIn("<td>content</td><td>8</td><td>7</td>", page)
+            return warning in page
+
+        with (
+            TemporaryDirectory() as d,
+            closing(connect(Path(d) / "raw", "local")) as raw,
+        ):
+            ingest(raw, d, start, end)
+            with closing(sqlite3.connect(":memory:")) as old:
+                old.executescript("""
+                    create table meta(key text primary key,value text);
+                    create table health_jobs(traffic,operation,ts,started,result,measures);
+                    create table health_runs(traffic,operation,started,ended);
+                """)
+                old.execute(
+                    "insert into health_jobs values(?,?,?,?,?,?)",
+                    (
+                        "synthetic",
+                        "catalog.freshness",
+                        end["ts"],
+                        start["ts"],
+                        "success",
+                        json.dumps(counts),
+                    ),
+                )
+                self.assertTrue(shows_unknown(old))
+            with closing(sqlite3.connect(":memory:")) as snap:
+                materialize(raw, snap, iso(START))
+                self.assertTrue(shows_unknown(snap))
+                ingest(raw, d, event(run, "end", "drained", 3))
+                self.assertTrue(shows_unknown(snap))
+            with closing(sqlite3.connect(":memory:")) as rebuilt:
+                materialize(raw, rebuilt, iso(START))
+                self.assertFalse(shows_unknown(rebuilt))
+                # Intermediate projectors retained a group and conflict time but
+                # could silently discard a missing link on one of the receipts.
+                rebuilt.execute(
+                    "delete from meta where key='health_freshness_ownership'"
+                )
+                self.assertTrue(shows_unknown(rebuilt))
 
     def test_duration_disagreement_excludes_only_its_sample_before_and_after_sealing(
         self,

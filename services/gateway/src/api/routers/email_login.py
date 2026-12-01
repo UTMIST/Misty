@@ -19,6 +19,7 @@ from contracts.login import (
     IssuerOut,
     LoginChallenge,
     PersonStatusOut,
+    VerificationCheckRejected,
     VerificationClient,
     VerificationRateLimited,
     VerificationTimeout,
@@ -208,11 +209,15 @@ def confirm(
     # Unknown/inactive/pending challenges take the same private verification
     # path: otherwise latency or an outage's 400/503 difference reveals members.
     with _component("login.check") as call:
-        email = verification.confirm_code(
-            f"gateway-login:{challenge.id}", payload.code.get_secret_value()
-        )
-        if email is None:
-            call.outcome("denied")
+        try:
+            email = verification.confirm_code(
+                f"gateway-login:{challenge.id}", payload.code.get_secret_value()
+            )
+            if email is None:
+                call.outcome("denied")
+        except VerificationCheckRejected as exc:
+            call.outcome(exc.reason)
+            email = None
     if challenge.person_id is None or email != challenge.email:
         raise invalid
     with _component("login.directory") as call:

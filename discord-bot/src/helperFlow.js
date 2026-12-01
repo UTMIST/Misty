@@ -1,7 +1,8 @@
 import { resolvePrincipal } from './auth/principal.js';
 import { authorize } from './auth/policy.js';
 import { DirectoryUnavailable } from './clients/directoryClient.js';
-import { OUTCOME, failureOutcome } from './toolExecutor.js';
+import { OUTCOME } from './toolExecutor.js';
+import { failureOutcome } from './telemetry.js';
 import { renderHelperAnswer } from './messages/helper.js';
 
 export const LINK_PROMPT =

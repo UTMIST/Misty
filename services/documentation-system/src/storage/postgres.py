@@ -1343,7 +1343,11 @@ class PostgresStorageAdapter:
             ),
             "index_unknown": or_(
                 doc_content.c.doc_id.is_(None),
-                and_(has_text, served.c.doc_id.is_not(None), served.c.source_title_hash.is_(None)),
+                and_(
+                    has_text,
+                    served.c.source_content_hash == doc_content.c.content_hash,
+                    served.c.source_title_hash.is_(None),
+                ),
             ),
         }
         stmt = (

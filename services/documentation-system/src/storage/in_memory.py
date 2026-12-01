@@ -747,14 +747,11 @@ class InMemoryStorageAdapter:
                 # The indexer's finished state for blank text is no serving chunks.
                 if not chunks:
                     counts["index_current"] += 1
-            elif chunks and chunks[0].source_title_hash is None:
-                counts["index_unknown"] += 1
-            elif (
-                chunks
-                and chunks[0].source_content_hash == content[1]
-                and chunks[0].source_title_hash == content_hash(doc.title or "")
-            ):
-                counts["index_current"] += 1
+            elif chunks and chunks[0].source_content_hash == content[1]:
+                if chunks[0].source_title_hash is None:
+                    counts["index_unknown"] += 1
+                elif chunks[0].source_title_hash == content_hash(doc.title or ""):
+                    counts["index_current"] += 1
         return counts
 
     def get_index_coverage(self, models: Sequence[str]) -> IndexCoverage:

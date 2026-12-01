@@ -201,3 +201,25 @@ test('authenticated requests refuse cross-origin redirects with telemetry on and
   assert.equal(seen[0].traceparent, undefined);
   assert.match(seen[1].traceparent, /^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/);
 });
+
+test('readers release ignored bodies and raw response callers retain ownership', async () => {
+  let discarded = 0;
+  const { send } = createHttpClient({
+    baseUrl: 'http://fixture',
+    headers: {},
+    fetchImpl: async () =>
+      new Response(
+        new ReadableStream({
+          cancel() {
+            discarded++;
+          },
+        }),
+        { status: 404 },
+      ),
+  });
+  const raw = await send('/');
+  assert.equal(discarded, 0);
+  await raw.body.cancel();
+  assert.equal(await send('/', {}, (response) => response.status), 404);
+  assert.equal(discarded, 2);
+});

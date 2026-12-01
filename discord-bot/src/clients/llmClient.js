@@ -37,12 +37,17 @@ export function createLlmClient({ baseUrl, apiKey, fetchImpl = fetch, timeoutMs 
       if (Array.isArray(tools) && tools.length > 0) body.tools = tools;
 
       const controller = new AbortController();
-      const abort = () => controller.abort();
-      const failureKind = () =>
-        signal?.aborted ? 'cancelled' : controller.signal.aborted ? 'timeout' : 'failed';
+      const abort = () => controller.abort(signal.reason);
+      const failureKind = () => {
+        if (!controller.signal.aborted) return 'failed';
+        return controller.signal.reason?.name === 'TimeoutError' ? 'timeout' : 'cancelled';
+      };
       signal?.addEventListener('abort', abort, { once: true });
       if (signal?.aborted) abort();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const timer = setTimeout(
+        () => controller.abort(new DOMException('Model request timed out', 'TimeoutError')),
+        timeoutMs,
+      );
       try {
         let resp;
         try {
@@ -69,6 +74,7 @@ export function createLlmClient({ baseUrl, apiKey, fetchImpl = fetch, timeoutMs 
         } catch {
           throw new LlmUnavailable('malformed llm response', failureKind());
         }
+        if (typeof data?.content !== 'string') throw new LlmUnavailable('malformed llm response');
         return {
           content: data.content,
           model: data.model,

@@ -56,6 +56,7 @@ class Report:
     meeting_index_failed: int = 0
     meeting_cleanup_failed: int = 0
     drained: bool = False
+    batch_limit_reached: bool = False
     budget_exhausted: bool = False
     error: str = ""
 
@@ -240,6 +241,7 @@ def run_refresh(
             if batch.attempted < batch_size:
                 report.drained = True
                 return report
+        report.batch_limit_reached = True
         report.error = "batch budget exhausted before the queue was drained"
     except RefreshError as exc:
         report.error = str(exc)
@@ -344,6 +346,7 @@ def _run(args, call):
                         if meetings.attempted < args.batch_size:
                             break
                     else:
+                        report.batch_limit_reached = True
                         raise RefreshError("meeting retry batch limit exhausted")
             except RefreshError as exc:
                 report.error = str(exc)
@@ -371,7 +374,10 @@ def _run(args, call):
         report.error = report.error or "monitor delivery failed"
     code = report.exit_code
     if code:
-        call.outcome("incomplete" if report.budget_exhausted else "failed")
+        incomplete = (report.batch_limit_reached or report.budget_exhausted) and not monitor_failed
+        if report.budget_exhausted and guard_acquired and not guard_released:
+            incomplete = False
+        call.outcome("incomplete" if incomplete else "failed")
     else:
         call.outcome("gaps" if report.has_warnings else "drained")
     call.measure("attempted", report.attempted)

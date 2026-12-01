@@ -93,6 +93,21 @@ class ChunkStorageCases:
         assert adapter.source_freshness(["web"], FAKE_MODEL, since, now) == expected
         assert adapter.source_freshness([], FAKE_MODEL, since, now) == dict.fromkeys(expected, 0)
 
+    def test_legacy_index_with_a_known_body_change_is_stale(self, adapter):
+        now = datetime.now(timezone.utc)
+        doc = self._with_content(adapter, "original")
+        adapter.replace_doc_chunks(doc.id, [make_chunk(text="original", source_title_hash=None)])
+
+        def index_counts():
+            counts = adapter.source_freshness(["web"], FAKE_MODEL, now - timedelta(days=1), now)
+            return counts["index_current"], counts["index_unknown"]
+
+        assert index_counts() == (0, 1)
+        adapter.upsert_doc_content(
+            doc.id, content_text="updated", content_hash=content_hash("updated"), fetched_at=now
+        )
+        assert index_counts() == (0, 0)
+
     @pytest.mark.parametrize("blank", ["", " \t\r\n", "\u3000\u2028\x1c\x85"])
     def test_blank_text_freshness_matches_empty_index(self, adapter, blank):
         now = datetime.now(timezone.utc)

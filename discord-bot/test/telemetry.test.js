@@ -68,3 +68,22 @@ test('slow and failed sink drops bounded observations without changing completed
   assert.equal(new Set(rows.map((r) => r.process_id)).size, 1);
   assert.ok(!JSON.stringify(rows).includes('private-canary'));
 });
+
+test('tool spans preserve the timeout from a document read', async () => {
+  const rows = [];
+  const { withSpan } = createTelemetry({
+    config,
+    write(line, done) {
+      rows.push(JSON.parse(line));
+      done();
+    },
+  });
+  const deadline = new DOMException('deadline', 'TimeoutError');
+  await assert.rejects(
+    withSpan('answer.tools', () => {
+      throw deadline;
+    }),
+    (error) => error === deadline,
+  );
+  assert.equal(rows.at(-1).result, 'timeout');
+});

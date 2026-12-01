@@ -136,6 +136,30 @@ test('chat aborts and throws LlmUnavailable when the request stalls past timeout
   );
 });
 
+test('a caller deadline is reported as timeout', async () => {
+  const client = createLlmClient({
+    baseUrl: BASE,
+    apiKey: KEY,
+    fetchImpl: async (_url, { signal }) => signal.throwIfAborted(),
+  });
+  const signal = AbortSignal.abort(new DOMException('deadline', 'TimeoutError'));
+  await assert.rejects(
+    client.chat({ messages: [], signal }),
+    (error) => error instanceof LlmUnavailable && error.kind === 'timeout',
+  );
+});
+
+test('a successful status with invalid answer content raises the typed client error', async () => {
+  for (const body of [null, {}, { content: 42 }]) {
+    const client = createLlmClient({
+      baseUrl: BASE,
+      apiKey: KEY,
+      fetchImpl: fakeFetch([{ status: 200, body }]),
+    });
+    await assert.rejects(client.chat({ messages: [] }), LlmUnavailable);
+  }
+});
+
 for (const phase of ['headers', 'body']) {
   test(`chat propagates the caller deadline while waiting for response ${phase}`, async () => {
     const controller = new AbortController();

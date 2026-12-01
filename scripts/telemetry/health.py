@@ -6,6 +6,7 @@ from html import escape
 import json
 
 from dashboard_ui import sources
+from store import RETENTION, first_event_time
 
 
 ANSWER_OUTCOMES = (
@@ -56,7 +57,7 @@ def _minutes(stamp, end):
     )
 
 
-def _cohort(db, traffic, start, end):
+def _cohort(db, traffic, start, end, floor=""):
     # Complete one-minute buckets use stored counts and latency histograms.
     # Read projected attempts only at a fractional boundary or when their
     # lifetime crosses a minute. A terminal after the selected end stays unknown.
@@ -72,22 +73,52 @@ def _cohort(db, traffic, start, end):
         for r in db.execute("pragma table_info(health_runs)")
     )
     timing = "latency_conflict_at" if has_latency_conflict else "null"
+    buckets = True
+    reversed_rows = ""
+    if db.execute("pragma table_info(health_reversed_observations)").fetchone():
+        reversed_rows = """union all
+            select r.service,r.operation,r.route,max(case when o.name='admitted' then 1 else 0 end),
+                   case when count(distinct case when o.name='end' then o.result end)=1
+                        then min(case when o.name='end' then o.result end) else 'unknown' end,
+                   case when count(distinct case when o.name='end' then o.elapsed end)=1
+                        then min(case when o.name='end' then o.elapsed end) else -1 end,1
+            from health_runs r left join health_reversed_observations o
+              on o.run=r.id and o.ts>=:floor and o.ts<:end
+            where r.traffic=:traffic and r.started>=:start and r.started<:end and r.sealed=-1
+            group by r.id"""
+    elif db.execute(
+        """select 1 from health_runs where started>=:start and started<:end and
+           (ended<:floor or admitted_at<:floor or sealed=-2) limit 1""",
+        dict(start=start, end=end, floor=floor),
+    ).fetchone():
+        # Earlier projectors folded these spans into the minute totals. Read this
+        # period from individual starts when its older evidence has expired.
+        buckets = False
     rows = db.execute(
         f"""
         with cohort as (
           select service,operation,route,admitted,result,latency,n from health_minutes
-            where traffic=:traffic and minute>=:first and minute<:last
+            where :buckets and traffic=:traffic and minute>=:first and minute<:last
           union all
-          select service,operation,route,coalesce(admitted_at<:end,0) as admitted,
-            case when ended<:end and (conflict_at is null or conflict_at>=:end) then result else 'unknown' end,
-            case when ended<:end and (conflict_at is null or conflict_at>=:end)
+          select service,operation,route,coalesce(admitted_at>=:floor and admitted_at<:end,0) as admitted,
+            case when ended>=:floor and ended<:end and (conflict_at is null or conflict_at>=:end) then result else 'unknown' end,
+            case when ended>=:floor and ended<:end and (conflict_at is null or conflict_at>=:end)
                  and ({timing} is null or {timing}>=:end) then latency else -1 end,
-            1 from health_runs where traffic=:traffic and started>=:start and started<:end and (sealed=0 or minute<:first or minute>=:last)
+            1 from health_runs where traffic=:traffic and started>=:start and started<:end and (not :buckets or (sealed>=0 and (sealed=0 or minute<:first or minute>=:last)))
+          {reversed_rows}
         )
         select service,operation,route,admitted,result,latency,sum(n) as n
         from cohort group by service,operation,route,admitted,result,latency
     """,
-        dict(traffic=traffic, first=first, last=last, start=start, end=end),
+        dict(
+            traffic=traffic,
+            first=first,
+            last=last,
+            start=start,
+            end=end,
+            floor=floor,
+            buckets=buckets,
+        ),
     ).fetchall()
     # Fold the histogram once into the UI totals while retaining exact full-answer percentiles.
     groups = {}
@@ -128,8 +159,30 @@ def _outcomes(rows, operation):
     return counts
 
 
-def _catalog(db, traffic, end):
+def _catalog(db, traffic, end, floor=""):
     parts = ["<h2>Catalog evidence</h2>"]
+    if (
+        floor
+        and db.execute(
+            "select 1 from health_jobs where ts<? limit 1", (floor,)
+        ).fetchone()
+    ):
+        # Only the offline pruner/rebuilder rebases conflicting terminals.
+        # Withhold the catalog section if older evidence could affect this
+        # period until the next scheduled prune. Other sections remain usable.
+        has_ends = db.execute("pragma table_info(health_job_ends)").fetchone()
+        if (
+            not has_ends
+            or db.execute(
+                """select 1 from health_jobs j join health_job_ends e on e.job=j.id
+               where j.ts<? and e.ts>=? and e.ts<? limit 1""",
+                (floor, floor, end),
+            ).fetchone()
+        ):
+            return (
+                parts[0]
+                + "<p>Catalog history requires a retention prune or rebuild. Current document state unknown.</p>"
+            )
     # Snapshots built before collection could retain a conflicting end have
     # no conflict_at column. Keep serving them until the next atomic rebuild.
     fields = {row[1] for row in db.execute("pragma table_info(health_jobs)")}
@@ -139,13 +192,20 @@ def _catalog(db, traffic, end):
     )
     refresh_group = "refresh_group" if "refresh_group" in fields else "null"
     lineage = "lineage_conflict_at" if "lineage_conflict_at" in fields else "null"
-    jobs = f"""with jobs as (
-      select operation,case when started<=ts then started end as started,{refresh_group} as refresh_group,{lineage} as lineage_conflict_at,case when {conflict}<:end then {conflict} else ts end as ts,
+    has_terminals = bool(db.execute("pragma table_info(health_job_ends)").fetchone())
+    last_dispute = (
+        """(select max(e.ts) from health_job_ends e
+            where e.job=health_jobs.id and e.ts<:end)"""
+        if has_terminals
+        else conflict
+    )
+    jobs = f"""with observed as (
+      select traffic,operation,case when started>=:floor and started<=ts then started end as started,{refresh_group} as refresh_group,{lineage} as lineage_conflict_at,case when {conflict}<:end then coalesce({last_dispute},{conflict}) else ts end as ts,
         case when {conflict}<:end then 'unknown' else result end as result,
         case when {conflict}<:end or {measures_conflict}<:end then '{{}}' else measures end as measures
-      from health_jobs where traffic=:traffic and ts<:end and operation=:operation
-    ) """
-    bounds = {"end": end, "traffic": traffic}
+      from health_jobs where ts>=:floor and ts<:end
+    ), jobs as (select * from observed where traffic=:traffic and operation=:operation) """
+    bounds = {"floor": floor, "end": end, "traffic": traffic}
     for operation, label, good in (
         ("catalog.discovery", "Discovery", "clean"),
         ("catalog.refresh", "Refresh", "drained"),
@@ -231,18 +291,23 @@ def _catalog(db, traffic, end):
     # Only this release's own refresh may end during or after its sample.
     # A different completed run can change the data during the database read.
     # Its terminal is sufficient evidence even when its start was lost.
-    missing_after_refresh = db.execute(
+    catalog_changed = db.execute(
         jobs
-        + """select 1 where exists (select 1 from jobs where
-                ts>=:sample and (:owner is null or refresh_group is not :owner))
+        + """select 1 where exists (select 1 from observed where
+                (ts>=:sample or (:legacy and result='unknown')) and (operation='catalog.discovery' or
+                    (operation='catalog.refresh' and (traffic!=:traffic or :owner is null or refresh_group is not :owner))))
+             or exists (select 1 from health_runs where operation in ('catalog.refresh','catalog.discovery')
+                and started>=:floor and started<:end and (ended is null or ended>=:end or ended<started))
              or (:owner is not null and (
                 not exists (select 1 from jobs where refresh_group=:owner)
-                or exists (select 1 from jobs where refresh_group=:owner and result not in ('drained','gaps'))
+                or exists (select 1 from jobs where refresh_group=:owner
+                    and (started>:sample or result not in ('drained','gaps')))
              ))""",
         dict(
             bounds,
             operation="catalog.refresh",
             sample=sample_time,
+            legacy=not has_terminals,
             owner=last["refresh_group"],
         ),
     ).fetchone()
@@ -267,9 +332,16 @@ def _catalog(db, traffic, end):
             "".join(parts)
             + "<p>Incomplete or inconsistent catalog counts. Current document state unknown.</p>"
         )
+    # Older projections can look like standalone samples even when the raw
+    # receipts carried a refresh link. Column presence alone cannot identify
+    # the projection that checked both receipts.
+    ownership_checked = db.execute(
+        "select 1 from meta where key='health_freshness_ownership' and value='1'"
+    ).fetchone()
     if (
-        not last["started"]
-        or missing_after_refresh
+        not ownership_checked
+        or not last["started"]
+        or catalog_changed
         or (last["lineage_conflict_at"] and last["lineage_conflict_at"] < end)
         or age >= 65
         or last["result"] != "success"
@@ -309,9 +381,14 @@ def _resources(db, start, end, previous_start):
     ):
         for service, last, n, cpu, mem, deploy in db.execute(
             """
-            select service,max(rtrim(observed_at,'Z')) || 'Z',count(*),avg(cpu_cores),max(memory_bytes),
-                   max(rtrim(deployed_at,'Z')) || 'Z'
-            from health_resources where observed_at>=? and observed_at<? group by service order by service
+            with samples as (
+              select *,max(cpu_cores) over(partition by service) as peak from health_resources
+              where rtrim(observed_at,'Z')>=? and rtrim(observed_at,'Z')<?
+            )
+            select service,max(rtrim(observed_at,'Z')) || 'Z',count(*),
+                   coalesce(avg(cpu_cores/nullif(peak,0))*max(peak),0),max(memory_bytes),
+                   max(rtrim(nullif(deployed_at,''),'Z')) || 'Z'
+            from samples group by service order by service
         """,
             (left.removesuffix("Z"), right.removesuffix("Z")),
         ):
@@ -351,14 +428,68 @@ def _resources(db, start, end, previous_start):
     )
 
 
+def _period_coverage(db, participants, left, right, source_db=None):
+    if (
+        left >= right
+        or not db.execute("pragma table_info(health_source_windows)").fetchone()
+    ):
+        return "Unknown"
+    # The collector coalesces touching clean windows per physical feed. Any
+    # overlapping lossy read takes precedence, even after a later clean poll.
+    covered = {}
+    for service, feed, complete, lossy in db.execute(
+        """select service,source_id,max(partial=0 and start<=? and end>=?),max(partial)
+           from health_source_windows where start<? and
+               ((partial=0 and end>? and start<end) or (partial=1 and end>=?))
+           group by service,source_id""",
+        (left, right, right, left, left),
+    ):
+        covered[service, feed] = complete and not lossy
+    if all(covered.get(feed) for feed in participants):
+        # A later read can reveal a loss inside a previously clean interval.
+        # A repair only certifies totals after the next snapshot incorporates it.
+        revision = db.execute(
+            "select value from meta where key='health_repair_revision'"
+        ).fetchone()
+        if (
+            revision is None
+            or source_db is None
+            or not source_db.execute("pragma table_info(sequence_repairs)").fetchone()
+            or source_db.execute(
+                """select 1 from source_windows where partial=1 and start<? and end>=?
+                   union all select 1 from sequence_gap_windows where start<? and end>=?
+                   union all select 1 from sequence_repairs where revision>? and start<? and end>=? limit 1""",
+                (right, left, right, left, revision[0], right, left),
+            ).fetchone()
+        ):
+            return "Partial"
+        return "Complete"
+    return "Partial" if covered else "Unknown"
+
+
 def render_health(
     db, traffic, start, end, previous_start, now, stale_seconds=300, source_db=None
 ):
+    resource_bounds = (start, end, previous_start)
+
+    start, previous_start = (
+        first_event_time(datetime.fromisoformat(boundary.replace("Z", "+00:00")))
+        for boundary in (start, previous_start)
+    )
     parts = ["<h2>Workflow health</h2>"]
     source_status = []
     source_db = source_db or db
     has_windows = (
         source_db.execute("pragma table_info(source_windows)").fetchone() is not None
+    )
+    open_gaps = (
+        dict(
+            source_db.execute(
+                "select source_id,count(*) from sequence_gap_windows group by source_id"
+            )
+        )
+        if source_db.execute("pragma table_info(sequence_gap_windows)").fetchone()
+        else None
     )
     live_incomplete = False
     feeds = sources(
@@ -374,9 +505,12 @@ def render_health(
         "team-tracking",
         "verification",
     }
+    expected.update(row["service"] for row, _ in feeds)
+    participants = set()
     for row, status in feeds:
         service = row["service"]
         if row.get("source_id"):
+            participants.add((service, row["source_id"]))
             expected.discard(service)
             label = f"{service} / {row['source_id']}"
             if status == "Current":
@@ -389,14 +523,18 @@ def render_health(
                     if has_windows
                     else None
                 )
-                if partial is None:
+                if partial is None or open_gaps is None:
                     status = "Unverified read"
                 elif partial:
                     status = "Partial read"
+                elif open_gaps.get(row["source_id"]):
+                    status = "Open sequence gap"
             live_incomplete |= status != "Current"
         else:
             origin = "file import" if "source_id" in row else "unidentified source"
             label = f"{service} / {origin}"
+            if status == "Current":
+                status = "Imported" if "source_id" in row else "Unverified read"
         source_status.append(
             (
                 label,
@@ -408,6 +546,7 @@ def render_health(
             )
         )
     for service in expected:
+        participants.add((service, None))
         source_status.append((service, "Unknown", "No receipt", "—", "—", "—"))
     source_status.sort()
     parts.append(
@@ -434,8 +573,36 @@ def render_health(
         parts.append(
             "<p>Historical gaps, drops and rejections cover the collector's lifetime. A recent successful read cannot recover missing records.</p>"
         )
-    currents, current_median = _cohort(db, traffic, start, end)
-    previous, previous_median = _cohort(db, traffic, previous_start, start)
+    coverage = {
+        name: _period_coverage(db, participants, left, right, source_db)
+        for name, left, right in (
+            ("Current", start, end),
+            ("Previous", previous_start, start),
+        )
+    }
+
+    parts.append(
+        "<p>Transport coverage describes the reads used to build this snapshot. "
+        "Complete covers registered feeds. A scheduled job whose service ID has never been polled "
+        "is invisible to this check. Known losses since the build can lower coverage. Later receipts enter "
+        "the counts at the next build.</p>"
+    )
+
+    def activity_table(columns, rows):
+        return _table(
+            (*columns, "Transport coverage at snapshot"),
+            [(*row, coverage[row[0]]) for row in rows],
+        )
+
+    if any(state != "Complete" for state in coverage.values()):
+        parts.append(
+            "<p>Partial or unknown coverage: counts are observed events only. "
+            "A zero in those periods cannot establish inactivity.</p>"
+        )
+    catalog_floor = datetime.fromisoformat(now.replace("Z", "+00:00")) - RETENTION
+    floor = first_event_time(catalog_floor)
+    currents, current_median = _cohort(db, traffic, start, end, floor)
+    previous, previous_median = _cohort(db, traffic, previous_start, start, floor)
     summary = []
     searches = []
     components = []
@@ -572,7 +739,7 @@ def render_health(
                 )
             )
     parts.append(
-        _table(
+        activity_table(
             (
                 "Period",
                 "Received",
@@ -594,7 +761,7 @@ def render_health(
     )
     parts.append(
         "<h2>Authorized search</h2>"
-        + _table(
+        + activity_table(
             (
                 "Period",
                 "Searches",
@@ -614,7 +781,7 @@ def render_health(
         )
     )
     parts.append(
-        _table(
+        activity_table(
             (
                 "Period",
                 "Tool rounds requested",
@@ -625,11 +792,11 @@ def render_health(
             work,
         )
     )
-    parts.append(_catalog(db, traffic, end))
+    parts.append(_catalog(db, traffic, end, floor))
     parts.append(
         "<h2>Workflow components</h2>"
         + (
-            _table(
+            activity_table(
                 (
                     "Period",
                     "Service",
@@ -648,7 +815,7 @@ def render_health(
     parts.append(
         "<h2>HTTP route templates</h2>"
         + (
-            _table(
+            activity_table(
                 (
                     "Period",
                     "Service",
@@ -670,5 +837,5 @@ def render_health(
             else "<p>No route observations.</p>"
         )
     )
-    parts.append(_resources(db, start, end, previous_start))
+    parts.append(_resources(db, *resource_bounds))
     return "".join(parts)

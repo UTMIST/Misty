@@ -4,21 +4,59 @@ from itertools import groupby
 import json
 
 
-def materialize(raw, snap, cutoff):
+def materialize(raw, snap, cutoff, *, resource_cutoff=None):
     snap.executescript("""
+        create table if not exists meta(key text primary key,value text);
+        insert into meta values ('health_freshness_ownership','1');
         create table health_minutes(traffic text, minute text, service text, operation text, route text, admitted integer,
           result text, latency integer, n integer,
           primary key(traffic,minute,service,operation,route,admitted,result,latency)) without rowid;
-        create table health_runs(traffic text, started text, minute text, sealed integer,
+        create table health_runs(id integer primary key,traffic text, started text, minute text, sealed integer,
           service text,operation text,route text,admitted_at text,ended text,result text,latency integer,conflict_at text,latency_conflict_at text);
         create index health_bounds on health_runs(traffic,started);
         create index health_crossings on health_runs(traffic,sealed,started);
-        create table health_jobs(traffic text,operation text,ts text,started text,result text,measures text,conflict_at text,measures_conflict_at text,refresh_group integer,lineage_conflict_at text);
+        create index health_catalog_intervals on health_runs(started,ended)
+          where operation in ('catalog.refresh','catalog.discovery');
+        create table health_reversed_observations(run integer,ts text,name text,result text,elapsed integer);
+        create index reversed_run_time on health_reversed_observations(run,ts);
+        create table health_jobs(id integer primary key,traffic text,operation text,ts text,started text,result text,measures text,conflict_at text,measures_conflict_at text,refresh_group integer,lineage_conflict_at text);
         create index job_end on health_jobs(traffic,operation,ts);
+        create index job_retention on health_jobs(ts);
+        create table health_job_ends(receipt integer primary key,job integer,ts text,result text,measures text,refresh_group integer,start_group integer);
+        create index job_ends_by_time on health_job_ends(job,ts);
         create table health_marks(traffic text,ts text,name text,n integer, primary key(traffic,ts,name)) without rowid;
+        create table health_source_windows(service text,source_id text,partial integer,start text,end text,
+          primary key(service,source_id,partial,end)) without rowid;
         create table health_resources(service text,observed_at text,cpu_cores real,memory_bytes integer,deployed_at text,
           primary key(service,observed_at)) without rowid;
     """)
+    # Certify only the reads in the same raw snapshot as the projected counts.
+    if raw.execute("pragma table_info(source_windows)").fetchone():
+        snap.executemany(
+            "insert into health_source_windows values(?,?,?,?,?)",
+            raw.execute(
+                "select service,source_id,partial,max(start,?),end from source_windows where end>=?",
+                (cutoff, cutoff),
+            ),
+        )
+        if raw.execute("pragma table_info(sequence_gap_windows)").fetchone():
+            if raw.execute("pragma table_info(sequence_repairs)").fetchone():
+                snap.execute(
+                    "insert into meta values ('health_repair_revision',?)",
+                    raw.execute(
+                        "select coalesce(max(revision),0) from sequence_repairs"
+                    ).fetchone(),
+                )
+            snap.execute("insert into meta values ('health_sequence_coverage','1')")
+            snap.executemany(
+                """insert into health_source_windows values(?,?,?,?,?)
+                   on conflict(service,source_id,partial,end) do update set start=min(start,excluded.start)""",
+                raw.execute(
+                    """select s.service,g.source_id,1,max(g.start,?),g.end from sequence_gap_windows g
+                       join sources s on s.source_id=g.source_id where g.end>=?""",
+                    (cutoff, cutoff),
+                ),
+            )
     # Stream one span at a time. No document, account or trace identifiers enter
     # these aggregate tables. A span with only an end cannot start a cohort.
     events = raw.execute(
@@ -34,7 +72,8 @@ def materialize(raw, snap, cutoff):
     # back to it through the guard-release request. Keep only a snapshot-local
     # number in the aggregate database so the UI can compare their intervals.
     refresh_groups = {}
-    for identity, group in groupby(events, key=lambda row: tuple(row[:5])):
+    grouped = groupby(events, key=lambda row: tuple(row[:5]))
+    for run_id, (identity, group) in enumerate(grouped, 1):
         service, traffic, op, trace, _ = identity
         start = admitted = ended = conflict = result = None
         route = ""
@@ -43,6 +82,7 @@ def materialize(raw, snap, cutoff):
         last = None
         job_measures = refresh_group = first_owner = lineage_conflict = None
         start_owner = None
+        later_ends = []
         for row in group:
             name, ts, value, elapsed, payload = row[5:]
             last = ts
@@ -62,20 +102,23 @@ def materialize(raw, snap, cutoff):
                         sort_keys=True,
                         separators=(",", ":"),
                     )
-                if ended is None:
-                    if op in ("catalog.refresh", "catalog.freshness"):
-                        origin = (
-                            observation.get("link_trace_id")
-                            if op == "catalog.freshness"
-                            else trace
+                origin = owner_group = None
+                if op in ("catalog.refresh", "catalog.freshness"):
+                    origin = (
+                        observation.get("link_trace_id")
+                        if op == "catalog.freshness"
+                        else trace
+                    )
+                    if origin:
+                        owner_group = refresh_groups.setdefault(
+                            (traffic, origin), len(refresh_groups) + 1
                         )
-                        first_owner = origin
-                        if origin:
-                            refresh_group = refresh_groups.setdefault(
-                                (traffic, origin), len(refresh_groups) + 1
-                            )
+                if ended is None:
+                    first_owner, refresh_group = origin, owner_group
                     ended, result, latency, job_measures = ts, value, elapsed, measures
                 else:
+                    if measures is not None:
+                        later_ends.append((ts, value, measures, owner_group))
                     if (
                         op == "catalog.freshness"
                         and observation.get("link_trace_id") != first_owner
@@ -106,8 +149,9 @@ def materialize(raw, snap, cutoff):
                 disagreement = max(start, ended)
                 lineage_conflict = min(lineage_conflict or disagreement, disagreement)
             snap.execute(
-                "insert into health_jobs values(?,?,?,?,?,?,?,?,?,?)",
+                "insert into health_jobs values(?,?,?,?,?,?,?,?,?,?,?)",
                 (
+                    run_id,
                     traffic,
                     op,
                     ended,
@@ -120,13 +164,39 @@ def materialize(raw, snap, cutoff):
                     lineage_conflict,
                 ),
             )
+            if later_ends:
+                opening_group = (
+                    refresh_groups.setdefault(
+                        (traffic, start_owner), len(refresh_groups) + 1
+                    )
+                    if start_owner
+                    else None
+                )
+                snap.executemany(
+                    "insert into health_job_ends values(null,?,?,?,?,?,?)",
+                    ((run_id, *end, opening_group) for end in later_ends),
+                )
         if not start:
             continue
         minute = start[:16] + ":00.000Z"
         sealed = int(last[:16] == start[:16])
+        if (ended and ended < start) or (admitted and admitted < start):
+            # A clock correction can make observations expire before their cohort.
+            # Keep their content-free values so even an offline view can reaggregate.
+            sealed = -1
+            snap.executemany(
+                "insert into health_reversed_observations values(?,?,?,?,?)",
+                raw.execute(
+                    """select ?,ts,event_name,result,elapsed_ms from events
+                       where trace_id=? and span_id=? and service=? and traffic=? and operation=?
+                         and ts>=? and event_name in ('end','admitted')""",
+                    (run_id, trace, identity[4], service, traffic, op, cutoff),
+                ),
+            )
         snap.execute(
-            "insert into health_runs values(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "insert into health_runs values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
+                run_id,
                 traffic,
                 start,
                 minute,
@@ -142,7 +212,7 @@ def materialize(raw, snap, cutoff):
                 latency_conflict,
             ),
         )
-        if sealed:
+        if sealed == 1:
             known = result if ended and not conflict else "unknown"
             snap.execute(
                 """insert into health_minutes values(?,?,?,?,?,?,?,?,1)
@@ -169,7 +239,7 @@ def materialize(raw, snap, cutoff):
         snap.executemany(
             "insert into health_resources values(?,?,?,?,?)",
             raw.execute(
-                "select service,observed_at,cpu_cores,memory_bytes,deployed_at from railway_samples where observed_at>=?",
-                (cutoff.removesuffix("Z"),),
+                "select service,observed_at,cpu_cores,memory_bytes,deployed_at from railway_samples where rtrim(observed_at,'Z')>=?",
+                ((resource_cutoff or cutoff).removesuffix("Z"),),
             ),
         )

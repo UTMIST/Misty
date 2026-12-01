@@ -195,10 +195,16 @@ def test_cli_releases_only_owned_guard_on_time_budget_exhaustion(
 
 
 @pytest.mark.parametrize("phase", ["refresh", "meeting"])
-@pytest.mark.parametrize("monitor_ok", [True, False])
-def test_budget_timeout_releases_guard_even_when_monitor_fails(
-    monkeypatch, capsys, phase, monitor_ok
+@pytest.mark.parametrize("monitor_ok,release_ok", [(True, True), (False, True), (True, False)])
+def test_budget_timeout_attempts_release_and_reports_operational_failures(
+    monkeypatch, capsys, phase, monitor_ok, release_ok
 ):
+    from platform_auth import telemetry
+
+    traces = []
+    monkeypatch.setattr(telemetry._emitter, "offer", traces.append)
+    monkeypatch.setenv("TELEMETRY_ENABLED", "true")
+    monkeypatch.setenv("TELEMETRY_ENV", "local")
     clock = [0.0]
     monkeypatch.setattr(source_refresh, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     monkeypatch.setenv("DOCS_API_KEY", "offline-key")
@@ -216,17 +222,26 @@ def test_budget_timeout_releases_guard_even_when_monitor_fails(
             clock[0] = 10.0
             raise source_refresh.RefreshTimeout("offline timeout")
 
+        if not release_ok:
+
+            def fail_release(run_id):
+                raise RefreshError("guard release failed")
+
+            monkeypatch.setattr(client, "release_run", fail_release)
         monkeypatch.setattr(
             client, "refresh_batch" if phase == "refresh" else "retry_meetings", timeout
         )
         monkeypatch.setattr(source_refresh, "DocsApiClient", lambda **kwargs: client)
         assert main(["--max-seconds", "10", "--meeting-records"]) == 2
     finish = json.loads(capsys.readouterr().out.splitlines()[-1])
-    assert finish["budget_exhausted"] and finish["guard_released"]
+    assert finish["budget_exhausted"] and finish["guard_released"] is release_ok
     assert finish["drained"] is (phase == "meeting")
     assert finish["monitor_failed"] is not monitor_ok
-    assert requests[-1].method == "DELETE"
-    assert events == ["start", "fail"]
+    if release_ok:
+        assert requests[-1].method == "DELETE"
+    assert events == (["start", "fail"] if release_ok else ["start", "fail", "fail"])
+    [end] = [e for e in traces if e["event_name"] == "end"]
+    assert end["result"] == ("incomplete" if monitor_ok and release_ok else "failed")
 
 
 @pytest.mark.parametrize(
@@ -838,3 +853,28 @@ def test_refresh_trace_counts_failures_after_drain(monkeypatch, index_failed, ex
     assert end["result"] == expected
     assert end["measures"] == {"attempted": 1, "item_failed": 0, "index_failed": index_failed}
     assert "offline-key" not in json.dumps(events)
+
+
+@pytest.mark.parametrize("phase", ["documents", "meetings"])
+def test_full_final_batch_traces_incomplete_and_retains_guard(monkeypatch, phase):
+    from contracts.meeting import MeetingRetryResult
+    from platform_auth import telemetry
+
+    events = []
+    monkeypatch.setattr(telemetry._emitter, "offer", events.append)
+    monkeypatch.setenv("TELEMETRY_ENABLED", "true")
+    monkeypatch.setenv("TELEMETRY_ENV", "local")
+    monkeypatch.setenv("DOCS_API_KEY", "offline-key")
+    with api([counts(int(phase == "documents"))], scopes=["docs:write", "meetings:write"]) as (
+        client,
+        requests,
+    ):
+        if phase == "meetings":
+            monkeypatch.setattr(
+                client, "retry_meetings", lambda **kw: MeetingRetryResult(attempted=1, succeeded=1)
+            )
+        monkeypatch.setattr(source_refresh, "DocsApiClient", lambda **kw: client)
+        assert main(["--max-batches", "1", "--batch-size", "1", "--meeting-records"]) == 2
+    assert all(r.method != "DELETE" for r in requests)
+    [end] = [e for e in events if e["event_name"] == "end"]
+    assert end["result"] == "incomplete"

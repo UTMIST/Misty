@@ -22,7 +22,7 @@
 // Callback errors fail closed. These callbacks are never sent to the model.
 
 import { ActionBudgetExceeded, combineHelperActions, MAX_HELPER_ACTIONS } from './helperActions.js';
-import { withSpan } from './telemetry.js';
+import { withSpan, observeModel } from './telemetry.js';
 import { checkOnce } from './helperChecks.js';
 
 const PREPARATION_CLARIFICATION =
@@ -45,25 +45,6 @@ export const OUTCOME = {
   WITHHELD: 'withheld', // access/evidence could not be revalidated; nothing published
   EXHAUSTED: 'exhausted', // a work limit was reached before a final answer
 };
-
-export function failureOutcome(error) {
-  if (error?.kind === 'timeout' || error?.name === 'TimeoutError') return 'timeout';
-  if (error?.kind === 'cancelled' || error?.name === 'AbortError') return 'cancelled';
-  return 'failed';
-}
-
-export function observeModel(run) {
-  return withSpan('answer.model', async (span) => {
-    try {
-      const response = await run();
-      if (response?.stop_reason === 'tool_use') span.mark('tool_round');
-      return response;
-    } catch (error) {
-      span.outcome(failureOutcome(error));
-      throw error;
-    }
-  });
-}
 
 function toolUseBlocks(blocks) {
   return (blocks ?? []).filter((b) => b && b.type === 'tool_use');
@@ -136,22 +117,24 @@ export function createToolExecutor({
       const withDeadline = async (operation) => {
         if (isExhausted()) throw new Error('helper work limit reached');
         const controller = new AbortController();
+        const expire = () => {
+          exhausted = true;
+          observe('timeout');
+          const error = new DOMException('helper deadline reached', 'TimeoutError');
+          controller.abort(error);
+          return error;
+        };
         let timer;
         try {
-          return await Promise.race([
+          const result = await Promise.race([
             new Promise((_, reject) => {
-              timer = setTimeout(
-                () => {
-                  observe('timeout');
-                  exhausted = true;
-                  controller.abort();
-                  reject(new DOMException('helper deadline reached', 'TimeoutError'));
-                },
-                Math.ceil(deadline - performance.now()),
-              );
+              timer = setTimeout(() => reject(expire()), Math.ceil(deadline - performance.now()));
             }),
             operation(controller.signal),
           ]);
+          // A settled promise can resume before a due timer after an event-loop stall.
+          if (performance.now() >= deadline) throw expire();
+          return result;
         } finally {
           clearTimeout(timer);
         }

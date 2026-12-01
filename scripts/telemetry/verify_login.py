@@ -66,7 +66,7 @@ def serve(name, fd, work):
             name="fixture",
             prefix=prefix,
             key_hash=digest,
-            scopes=["auth:email"],
+            scopes=["auth:email", "auth:status"],
             actor="fixture",
         )
         (work / "key").write_text(token)
@@ -178,6 +178,10 @@ def verify(work):
         good, person = http(base, "/v1/auth/email/confirm", request, token)
         replay = http(base, "/v1/auth/email/confirm", request, token)[0]
         assert (start, wrong, good, replay) == (202, 400, 200, 400)
+        status, account = http(
+            base, f"/v1/auth/people/{person['person_id']}/status", key=token
+        )
+        assert status == 200 and account == {"issuer": person["issuer"], "active": True}
     db = connect(work / "evidence.sqlite", "local")
     try:
         now = datetime.now(timezone.utc)
@@ -232,14 +236,69 @@ def verify(work):
                     if p["trace_id"] == e["trace_id"]
                     and p["span_id"] == e["parent_span_id"]
                 ]
-                if e["service"] == "team-tracking":
-                    assert e["route"] in ("/people/by-email", "/people/{person_id}")
-                edges.append((parent["operation"], e["service"], e["result"]))
-        assert {a for a, _, _ in edges} == {
-            "login.check",
-            "login.directory",
-            "login.send",
-        }
+                assert parent["service"] == "gateway"
+                [workflow] = [
+                    p
+                    for p in ended
+                    if p["trace_id"] == parent["trace_id"]
+                    and p["span_id"] == parent["parent_span_id"]
+                ]
+                assert workflow["service"] == "gateway"
+                edges.append(
+                    (
+                        workflow["operation"],
+                        parent["operation"],
+                        e["service"],
+                        e["route"],
+                        e["result"],
+                    )
+                )
+        assert sorted(edges) == sorted(
+            [
+                (
+                    "login.delivery",
+                    "login.directory",
+                    "team-tracking",
+                    "/people/by-email",
+                    "success",
+                ),
+                (
+                    "login.status",
+                    "login.directory",
+                    "team-tracking",
+                    "/people/{person_id}",
+                    "success",
+                ),
+                (
+                    "login.confirm",
+                    "login.directory",
+                    "team-tracking",
+                    "/people/{person_id}",
+                    "success",
+                ),
+                (
+                    "login.delivery",
+                    "login.send",
+                    "verification",
+                    "/verification/request-code",
+                    "success",
+                ),
+                (
+                    "login.confirm",
+                    "login.check",
+                    "verification",
+                    "/verification/confirm-code",
+                    "invalid_request",
+                ),
+                (
+                    "login.confirm",
+                    "login.check",
+                    "verification",
+                    "/verification/confirm-code",
+                    "success",
+                ),
+            ]
+        )
         assert not raw_locations, raw_locations
         return {
             "HTTP": {
@@ -247,6 +306,7 @@ def verify(work):
                 "wrong_code": wrong,
                 "confirm": good,
                 "replay": replay,
+                "status": status,
             },
             "linked_components": edges,
             "events_collected": len(events),

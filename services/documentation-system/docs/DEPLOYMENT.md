@@ -627,7 +627,10 @@ ping also exits `2`; confirmed completion of all enabled queues still releases
 the guard. `drained` records document-queue completion; a subsequent meeting API
 failure can leave it `true` while retaining the guard.
 `budget_exhausted=true` identifies a time-budget stop, and `guard_released=true`
-confirms acknowledged deletion of this runner's guard. Budget exhaustion still
+confirms acknowledged deletion of this runner's guard. `batch_limit_reached=true`
+identifies a document or meeting queue that returned a full final batch. Both
+budget stops emit `incomplete` workflow telemetry. A failed heartbeat or
+failed guard release takes precedence and emits `failed`. Time-budget exhaustion still
 exits `2` and sends a failure heartbeat, but attempts guard release even if an API
 request is still finishing or heartbeat delivery failed. Earlier HTTP timeouts,
 other HTTP/response errors and batch-limit exhaustion retain the guard.

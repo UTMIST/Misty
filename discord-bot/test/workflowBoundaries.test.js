@@ -4,13 +4,15 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { mock, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { handleDirectMessage } from '../src/adapters/discord/mentions.js';
+import { handleDirectMessage, handleMention } from '../src/adapters/discord/mentions.js';
 import {
   createVerificationClient,
   VerificationUnavailable,
   RateLimited,
 } from '../src/clients/verificationClient.js';
 import { createMeetingRecordClient } from '../src/clients/meetingRecordClient.js';
+import { createDocClient, DocUnavailable } from '../src/clients/docClient.js';
+import { createDirectoryClient, DirectoryUnavailable } from '../src/clients/directoryClient.js';
 import { createLlmClient } from '../src/clients/llmClient.js';
 import { createHelperActions, combineHelperActions } from '../src/helperActions.js';
 import { prepareHelperReply } from '../src/helperFlow.js';
@@ -62,6 +64,96 @@ async function actionDelivery() {
   ctx.toolExecutor.run = async () => ({ outcome: OUTCOME.ACTION, action: batch });
   await handleDirectMessage(message, { appContext: ctx, botId: 'bot' });
   assert.ok(privateReplies.some((text) => text.includes('Action 1 could not be completed')));
+
+  for (const name of ['AbortError', 'TimeoutError', null]) {
+    const read = {
+      ...action,
+      execute: async () => {
+        if (name) throw new DOMException('read interrupted', name);
+        return { content: 'read completed' };
+      },
+    };
+    for (const proposal of [read, combineHelperActions([read, read])]) {
+      ctx.toolExecutor.run = async () => ({ outcome: OUTCOME.ACTION, action: proposal });
+      await handleDirectMessage(message, { appContext: ctx, botId: 'bot' });
+    }
+  }
+  assert.ok(privateReplies.includes('read completed'));
+}
+
+async function historyOutcomes() {
+  const ctx = {
+    directory: { getPersonByDiscordId: async () => ({ id: '3', active: true }) },
+    helperRequestLimiter: { tryConsume: () => ({ allowed: true }) },
+    helperService: { answer: async () => ({ content: 'completed' }) },
+  };
+  for (const handler of [handleDirectMessage, handleMention]) {
+    for (const errorName of ['TimeoutError', 'AbortError', null]) {
+      const replies = [];
+      const message = {
+        id: '1',
+        author: { id: '2' },
+        content: '<@bot> question',
+        reply: async (part) => replies.push(part),
+        channel: {
+          isThread: () => true,
+          messages: {
+            fetch: async () => {
+              if (errorName) throw new DOMException('history unavailable', errorName);
+              return [message];
+            },
+          },
+          sendTyping: async () => {},
+          send: async (part) => replies.push(part),
+        },
+      };
+      await handler(message, { appContext: ctx, botId: 'bot' });
+      assert.equal(replies.length, 1);
+      if (!errorName) assert.equal(replies[0], 'completed');
+    }
+  }
+}
+
+async function helperReadBodies() {
+  const bodies = ['{"results":', '{"results":null}', '{"results":[]}', '{', '{"id":"3"}'];
+  const options = {
+    baseUrl: 'http://fixture.invalid',
+    apiKey: 'fixture',
+    fetchImpl: async () => new Response(bodies.shift()),
+  };
+  const docs = createDocClient(options);
+  const directory = createDirectoryClient(options);
+  const search = { onBehalfOf: '3', query: 'fixture' };
+  await assert.rejects(docs.searchDocs(search), DocUnavailable);
+  await assert.rejects(docs.searchDocs(search), DocUnavailable);
+  assert.deepEqual(await docs.searchDocs(search), []);
+  await assert.rejects(directory.getPersonByDiscordId('2'), DirectoryUnavailable);
+  assert.deepEqual(await directory.getPersonByDiscordId('2'), { id: '3' });
+
+  let reading;
+  const started = new Promise((resolve) => (reading = resolve));
+  const ctl = new AbortController();
+  const client = createDocClient({
+    ...options,
+    fetchImpl: async () =>
+      new Response(
+        new ReadableStream({
+          pull(controller) {
+            controller.enqueue(new TextEncoder().encode('{"results":'));
+            reading();
+            return new Promise((_, reject) => {
+              ctl.signal.addEventListener('abort', () => reject(ctl.signal.reason), { once: true });
+            });
+          },
+        }),
+      ),
+  });
+  const interrupted = client.searchDocs(search, { signal: ctl.signal });
+  await started;
+  ctl.abort();
+  await assert.rejects(interrupted, DocUnavailable);
+  bodies.push('{"results":[]}');
+  assert.deepEqual(await docs.searchDocs(search), []);
 }
 
 async function modelCalls() {
@@ -254,6 +346,8 @@ async function modelSocket() {
 }
 
 const scenarios = {
+  helperReadBodies,
+  historyOutcomes,
   modelSocket,
   actionDelivery,
   modelCalls,
@@ -266,7 +360,27 @@ if (process.argv[2] in scenarios) {
   await scenarios[process.argv[2]]();
 } else {
   for (const [scenario, operation, expected] of [
-    ['actionDelivery', 'answer.delivery', ['action', 'failed', 'failed']],
+    [
+      'helperReadBodies',
+      'http.client',
+      ['failed', 'failed', 'success', 'failed', 'success', 'cancelled', 'success'],
+    ],
+    ['historyOutcomes', 'answer', ['timeout', 'cancelled', 'full', 'timeout', 'cancelled', 'full']],
+    [
+      'actionDelivery',
+      'answer.delivery',
+      [
+        'action',
+        'failed',
+        'failed',
+        'cancelled',
+        'cancelled',
+        'timeout',
+        'timeout',
+        'action',
+        'action',
+      ],
+    ],
     ['modelCalls', 'answer.model', ['success']],
     ['modelSocket', 'answer.model', ['timeout', 'cancelled', 'success']],
     ['recordBody', 'http.client', ['timeout']],
