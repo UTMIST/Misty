@@ -33,6 +33,7 @@ async function* eventLines(input) {
 
 const grouped = traceId === '--grouped';
 let current;
+let traffic;
 let projection = createRecordingProjection();
 function output() {
   const report = projection.report();
@@ -55,6 +56,16 @@ for await (const line of eventLines(stdin)) {
     ['saved', 'accepted', 'exhausted', 'save_failed'].includes(r?.persistence) &&
     Number.isFinite(Date.parse(r.ts));
   if ((!grouped && r?.trace_id !== traceId) || (!persistence && !isRecordingEvent(r))) continue;
+  if (!grouped && r.traffic !== undefined) {
+    if (traffic !== undefined && traffic !== r.traffic) {
+      console.error(
+        'This trace contains multiple traffic classes. Filter the input to one traffic class.',
+      );
+      process.exitCode = 1;
+      break;
+    }
+    traffic = r.traffic;
+  }
   if (grouped && current && current !== r.trace_id) {
     output();
     projection = createRecordingProjection();
@@ -63,4 +74,4 @@ for await (const line of eventLines(stdin)) {
   if (persistence) projection.observePersistence(r.persistence, r.ts);
   else projection.observe(r);
 }
-if (!grouped || current) output();
+if (!process.exitCode && (!grouped || current)) output();

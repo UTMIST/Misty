@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DirectoryUnavailable } from '../src/clients/directoryClient.js';
 import { runRecordAction } from '../src/adapters/discord/recording.js';
@@ -37,6 +37,7 @@ for (const scenario of [
   'server drain timed out',
   'server stream disconnected',
   'server omitted drain',
+  'end signal failed',
   'failed recovery',
   'uncertain recovery',
   'removed during recovery',
@@ -106,7 +107,12 @@ for (const scenario of [
         ...client,
         openStream: (_id, callbacks) => {
           streamLost = callbacks.onClose;
-          return { endAudio() {}, close() {} };
+          return {
+            endAudio() {
+              if (scenario === 'end signal failed') throw new Error('signal unavailable');
+            },
+            close() {},
+          };
         },
       },
       makeRecorder: ({ onVoiceLost }) => {
@@ -190,6 +196,7 @@ for (const scenario of [
       'server drain timed out': 'observed_error',
       'server stream disconnected': 'interrupted',
       'server omitted drain': 'unconfirmed',
+      'end signal failed': 'observed_error',
       'failed recovery': 'observed_error',
       'uncertain recovery': 'unconfirmed',
       'removed during recovery': 'unconfirmed',
@@ -208,6 +215,14 @@ for (const scenario of [
     if (scenario === 'saved') {
       const withoutPdf = lines.filter((line) => JSON.parse(line).event_name !== 'pdf.posted');
       const pdf = JSON.parse(lines.find((line) => JSON.parse(line).event_name === 'pdf.posted'));
+      const otherTraffic = pdf.traffic === 'member' ? 'synthetic' : 'member';
+      const mixed = spawnSync(process.execPath, [script, traceId], {
+        input: [...withoutPdf, JSON.stringify({ ...pdf, traffic: otherTraffic })].join('\n'),
+        encoding: 'utf8',
+      });
+      assert.equal(mixed.status, 1);
+      assert.equal(mixed.stdout, '');
+      assert.match(mixed.stderr, /traffic class/);
       const contaminated = JSON.stringify({ ...pdf, raw_content: 'private-extra' });
       assert.equal(replay([...withoutPdf, contaminated], traceId).outcome, 'unconfirmed');
       for (const missing of [

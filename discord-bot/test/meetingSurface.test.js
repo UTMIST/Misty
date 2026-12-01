@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { makeAttachmentPoster, makeChannelNotifier } from '../src/adapters/discord/meetingPosts.js';
+import { runQnaAction } from '../src/adapters/discord/qna.js';
 import { runRecordAction } from '../src/adapters/discord/recording.js';
 import { createMeetingSurface } from '../src/meeting/meetingSurface.js';
 
@@ -633,9 +634,31 @@ test('an unexpected delivery rejection leaves link delivery unconfirmed and stil
   assert.ok(!marks.some((mark) => mark.startsWith('link.')));
 });
 
+test('an empty PDF records a delivery error without sending an attachment', async () => {
+  const marks = [];
+  const sends = [];
+  const surface = createMeetingSurface({
+    ...makeFakes({ stopImpl: async () => ({ pdf_b64: '' }) }),
+    poster: makeAttachmentPoster(),
+    beginTrace: () => ({ mark: (mark) => marks.push(mark) }),
+  });
+  await surface.start({
+    guildId: 'g',
+    voiceChannel: { id: 'v' },
+    textChannel: { id: 't', send: (part) => sends.push(part) },
+    save: false,
+  });
+  assert.equal((await surface.stop('g')).status, 'error');
+  assert.deepEqual(sends, []);
+  assert.deepEqual(
+    marks.filter((mark) => mark.startsWith('pdf.')),
+    ['pdf.posting', 'pdf.error'],
+  );
+});
+
 test('a lost PDF response leaves one attachment and an unconfirmed delivery on explicit or automatic stop', async () => {
   for (const reason of ['capture.stop_requested', 'capture.empty_channel']) {
-    const fakes = makeFakes();
+    const fakes = makeFakes({ stopImpl: async () => ({ pdf_b64: 'cGRm' }) });
     const marks = [];
     const visible = [];
     const channel = {
@@ -782,10 +805,117 @@ test('a stopped session cannot join voice after its consent notice finishes', as
     { meetingSurface: surface },
     { auth: 'public' },
   );
-  await surface.stop('g');
+  const stopping = await runRecordAction(
+    { guildId: 'g', subcommand: 'stop', voiceChannel: { id: 'v' }, textChannel: { id: 't' } },
+    { meetingSurface: surface },
+    { auth: 'public' },
+  );
+  assert.match(stopping.content, /before capture began/);
+  assert.equal(f.stopCalls.length, 0);
+  assert.equal(f.posterCalls.length, 0);
+  assert.equal(f.closeCalls.length, 1);
   acceptNotice({ id: 'notice' });
   assert.match((await starting).content, /session ended before Misty finished starting/);
   assert.equal(f.recorderStartCalls.length, 0);
+});
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+test('a guild can restart after voice drains while its previous report is still pending', async () => {
+  const f = makeFakes();
+  const drained = deferred();
+  const reporting = deferred();
+  const report = deferred();
+  f.recorder.stop = () => drained.promise;
+  f.meetingClient.stop = () => {
+    reporting.resolve();
+    return report.promise;
+  };
+  const surface = createMeetingSurface(f);
+  const request = { guildId: 'g', voiceChannel: { id: 'v' }, textChannel: { id: 't' }, save: true };
+  const frames = [];
+  f.stream.sendFrame = (...args) => frames.push(args);
+  await surface.start(request);
+  const stopping = surface.stop('g');
+  assert.equal((await surface.start(request)).status, 'stopping');
+  assert.equal(f.recorderStartCalls.length, 1);
+  const sink = f.makeRecorderCalls[0].sink;
+  sink.sendFrame('speaker', 0, 'original tail');
+  surface.updateVoiceChannel('g', { id: 'other' });
+  sink.sendFrame('speaker', 1, 'after move');
+  assert.deepEqual(frames, [['speaker', 0, 'original tail']]);
+  drained.resolve();
+  await reporting.promise;
+  assert.equal((await surface.start(request)).status, 'recording');
+  report.resolve({ pdf_b64: 'cGRm' });
+  assert.equal((await stopping).status, 'stopped');
+  assert.equal(surface.status('g').status, 'recording');
+});
+
+test('status, elapsed time and Q&A follow the actual start of voice capture', async () => {
+  const f = makeFakes();
+  const notice = deferred();
+  const joined = deferred();
+  const joining = deferred();
+  let clock = 1000;
+  let questions = 0;
+  f.recorder.start = () => {
+    joining.resolve();
+    return joined.promise;
+  };
+  f.meetingClient.qna = () => {
+    questions++;
+    return {};
+  };
+  const surface = createMeetingSurface({ ...f, now: () => clock, notify: () => notice.promise });
+  const request = { guildId: 'g', voiceChannel: { id: 'v' }, textChannel: { id: 't' } };
+  const start = surface.start(request);
+  async function checkStarting() {
+    const ctx = { meetingSurface: surface };
+    const status = await runRecordAction({ ...request, subcommand: 'status' }, ctx, {
+      auth: 'public',
+    });
+    assert.match(status.content, /Voice capture has not started/);
+    const question = await runQnaAction({ guildId: 'g', channelId: 't', question: '?' }, ctx);
+    assert.match(question.content, /after voice capture begins/);
+    assert.equal(questions, 0);
+  }
+  await checkStarting();
+  notice.resolve();
+  await joining.promise;
+  await checkStarting();
+  clock += 5000;
+  joined.resolve();
+  await start;
+  assert.deepEqual(surface.status('g'), { status: 'recording', elapsedMs: 0 });
+  await surface.stop('g');
+  assert.equal(f.posterCalls[0].startedAt, clock);
+});
+
+test('stop during a voice join releases the recorder and skips finalization', async () => {
+  const f = makeFakes();
+  let finishJoin;
+  f.recorder.start = () => new Promise((resolve) => (finishJoin = resolve));
+  const surface = createMeetingSurface(f);
+  const starting = surface.start({
+    guildId: 'g',
+    voiceChannel: { id: 'v' },
+    textChannel: { id: 't' },
+    save: false,
+  });
+  assert.equal((await surface.stop('g')).status, 'start-interrupted');
+  finishJoin();
+  assert.equal((await starting).status, 'start-interrupted');
+  assert.equal(f.recorderStopCalls.length, 1);
+  assert.equal(f.closeCalls.length, 1);
+  assert.equal(f.stopCalls.length, 0);
+  assert.equal(f.posterCalls.length, 0);
 });
 
 test('a rejected recovery notice records its failure and still posts the independent PDF', async () => {
@@ -810,3 +940,24 @@ test('a rejected recovery notice records its failure and still posts the indepen
   assert.ok(marks.includes('notice.error'));
   assert.ok(marks.includes('pdf.posted'));
 });
+
+for (const trigger of ['stop', 'socket loss']) {
+  test(`${trigger} still finalizes captured audio after voice teardown fails`, async () => {
+    const f = makeFakes();
+    const marks = [];
+    const surface = createMeetingSurface({
+      ...f,
+      beginTrace: () => ({ mark: (event) => marks.push(event) }),
+    });
+    f.recorder.stop = async () => {
+      throw new Error('voice connection already destroyed');
+    };
+    await surface.start({ guildId: '1', voiceChannel: { id: '3' }, textChannel: { id: '2' } });
+    if (trigger === 'stop') await surface.stop('1');
+    else await f.openStreamOpts[0].onClose();
+    assert.equal(f.stopCalls.length, 1);
+    assert.equal(f.posterCalls.length, 1);
+    assert.ok(marks.includes('capture.drain_error'));
+    assert.ok(!marks.includes('capture.drained'));
+  });
+}

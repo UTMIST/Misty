@@ -2,6 +2,19 @@ import { createHttpClient, discardBody } from './httpClient.js';
 import { DocUnavailable } from './docClient.js';
 import { withRecordingContext } from '../telemetry.js';
 
+const catalogStates = new Set([
+  'pending',
+  'creating',
+  'create_uncertain',
+  'doc_created',
+  'shared',
+  'saved',
+  'failed',
+  'inaccessible',
+  'removing',
+  'removed',
+]);
+
 /** Read saved meeting references and acknowledge Discord delivery independently. */
 export function createMeetingRecordClient({
   baseUrl,
@@ -20,7 +33,9 @@ export function createMeetingRecordClient({
         console.warn(`meetingRecordClient: HTTP ${response.status}`);
         throw new DocUnavailable('meeting record service unavailable');
       }
-      return parseJson(response);
+      const body = await parseJson(response);
+      if (body === null) throw new DocUnavailable('malformed meeting record response');
+      return body;
     },
     networkError: () => new DocUnavailable('meeting record service unavailable'),
     parseError: () => new DocUnavailable('malformed meeting record response'),
@@ -49,8 +64,27 @@ export function createMeetingRecordClient({
     }
   }
 
+  function checkedRecord(record, id) {
+    if (record === null) return null; // Only a 404 reaches here as null.
+    if (
+      record?.meeting_id !== id ||
+      !catalogStates.has(record.persistence_status) ||
+      !['pending', 'posted', 'failed', 'disabled'].includes(record.delivery_status) ||
+      (record.delivery_status === 'posted' &&
+        (typeof record.discord_message_id !== 'string' || !record.discord_message_id.trim()))
+    ) {
+      throw new DocUnavailable('malformed meeting record response');
+    }
+    return record;
+  }
+
   return {
-    get: (id, recording) => request(`/meeting-records/${encodeURIComponent(id)}`, {}, recording),
+    async get(id, recording) {
+      return checkedRecord(
+        await request(`/meeting-records/${encodeURIComponent(id)}`, {}, recording),
+        id,
+      );
+    },
     async list(deliveryStatus, { includeTraffic = false } = {}) {
       const query = new URLSearchParams({
         persistence_status: 'saved',
@@ -61,14 +95,28 @@ export function createMeetingRecordClient({
       if (!Array.isArray(records)) throw new DocUnavailable('malformed meeting record list');
       return records;
     },
-    update: (id, status, messageId, recording) =>
-      request(
+    async update(id, status, messageId, recording) {
+      const response = await request(
         `/meeting-records/${encodeURIComponent(id)}/delivery`,
         {
           method: 'PATCH',
           body: JSON.stringify({ status, discord_message_id: messageId ?? null }),
         },
         recording,
-      ),
+      );
+      const record = checkedRecord(response, id);
+      if (record === null) return null;
+      // A delayed failure can race a peer's already-committed Discord receipt.
+      const peerPosted = status === 'failed' && record.delivery_status === 'posted';
+      if (
+        record.persistence_status !== 'saved' ||
+        record.removed_at ||
+        (!peerPosted && record.delivery_status !== status) ||
+        (status === 'posted' && record.discord_message_id !== messageId)
+      ) {
+        throw new DocUnavailable('unconfirmed meeting delivery update');
+      }
+      return record;
+    },
   };
 }

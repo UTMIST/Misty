@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createMeetingRecordClient } from '../src/clients/meetingRecordClient.js';
+import { createMeetingDelivery } from '../src/meeting/meetingDelivery.js';
 import { DocUnavailable } from '../src/clients/docClient.js';
 
 test('meeting record transport only reads references and PATCHes delivery with service auth', async () => {
@@ -13,7 +14,21 @@ test('meeting record transport only reads references and PATCHes delivery with s
       return {
         ok: true,
         status: 200,
-        json: async () => (url.includes('?') ? [] : { meeting_id: 'id' }),
+        json: async () =>
+          url.includes('?')
+            ? []
+            : options.method === 'PATCH'
+              ? {
+                  meeting_id: 'id',
+                  persistence_status: 'saved',
+                  delivery_status: 'posted',
+                  discord_message_id: '123',
+                }
+              : {
+                  meeting_id: 'id/with space',
+                  persistence_status: 'saved',
+                  delivery_status: 'pending',
+                },
       };
     },
   });
@@ -110,7 +125,15 @@ for (const [operation, request] of [
   test(`${operation} shares one deadline across headers and body, then allows retry`, async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const signals = [];
-    const result = operation === 'list' ? [] : { meeting_id: 'id' };
+    const result =
+      operation === 'list'
+        ? []
+        : {
+            meeting_id: 'id',
+            persistence_status: 'saved',
+            delivery_status: 'posted',
+            discord_message_id: '123',
+          };
     let bodyStarted;
     const readingBody = new Promise((resolve) => (bodyStarted = resolve));
     let finishBody;
@@ -150,3 +173,58 @@ for (const [operation, request] of [
     assert.equal(signals[1].aborted, false, 'completed requests release their deadline');
   });
 }
+
+test('an unconfirmed catalog receipt retries the PATCH without posting to Discord again', async () => {
+  const pending = { meeting_id: 'm', persistence_status: 'saved', delivery_status: 'pending' };
+  const posted = { ...pending, delivery_status: 'posted', discord_message_id: '123' };
+  for (const reply of [
+    {},
+    pending,
+    { ...posted, meeting_id: 'other' },
+    { ...posted, discord_message_id: '456' },
+  ]) {
+    let updates = 0;
+    let sends = 0;
+    const records = createMeetingRecordClient({
+      baseUrl: 'http://docs',
+      apiKey: 'fixture',
+      fetchImpl: async (_url, init) => {
+        const body = init.method === 'PATCH' ? (++updates === 1 ? reply : posted) : pending;
+        return { ok: true, json: async () => body };
+      },
+    });
+    const worker = createMeetingDelivery({
+      records,
+      post: async () => {
+        sends++;
+        return '123';
+      },
+    });
+    assert.equal((await worker.deliver('m')).status, 'receipt_pending');
+    assert.equal(worker.hasPendingWork(), true);
+    assert.equal((await worker.deliver('m')).status, 'posted');
+    assert.equal(worker.hasPendingWork(), false);
+    assert.deepEqual([sends, updates], [1, 2]);
+  }
+});
+
+test('an incomplete successful catalog lookup leaves recovery eligible', async () => {
+  for (const reply of [
+    { meeting_id: 'm' },
+    { meeting_id: 'm', persistence_status: 'handoff_pending', delivery_status: 'pending' },
+    null,
+    { meeting_id: 'm', persistence_status: 'saved', delivery_status: 'posted' },
+  ]) {
+    const records = createMeetingRecordClient({
+      baseUrl: 'http://docs',
+      apiKey: 'fixture',
+      fetchImpl: async () => ({ ok: true, json: async () => reply }),
+    });
+    const worker = createMeetingDelivery({
+      records,
+      post: async () => assert.fail('unexpected send'),
+    });
+    assert.equal((await worker.deliver('m')).status, 'lookup_failed');
+    assert.equal(worker.hasPendingWork(), true);
+  }
+});

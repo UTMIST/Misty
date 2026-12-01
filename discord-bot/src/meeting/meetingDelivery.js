@@ -7,6 +7,7 @@ export function traceMeetingDelivery(trace, delivery, reportedStatus) {
   else if (status === 'create_uncertain') trace.mark('save.uncertain');
   else if (['handoff_pending', 'pending', 'creating', 'doc_created', 'shared'].includes(status)) {
     trace.mark('save.pending');
+    if (status !== 'handoff_pending') trace.mark('save.accepted');
   } else if (['removed', 'removing', 'inaccessible'].includes(status)) {
     trace.mark('save.unavailable');
   }
@@ -141,6 +142,10 @@ export function createMeetingDelivery({ records, post, beginTrace }) {
           for (const record of await records.list(status, {
             includeTraffic: Boolean(beginTrace),
           })) {
+            if (typeof record?.meeting_id !== 'string' || !record.meeting_id.trim()) {
+              listed = false;
+              continue;
+            }
             pending.set(
               record.meeting_id,
               record.delivery_traffic ?? pending.get(record.meeting_id),

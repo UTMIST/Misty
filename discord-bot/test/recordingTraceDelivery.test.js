@@ -180,7 +180,12 @@ test('recording-only tracing keeps the private parent; classless recovery falls 
         json: async () =>
           list
             ? [{ meeting_id: id }]
-            : { meeting_id: id, persistence_status: 'saved', delivery_status: 'posted' },
+            : {
+                meeting_id: id,
+                persistence_status: 'saved',
+                delivery_status: 'posted',
+                discord_message_id: '123',
+              },
       };
     },
   });

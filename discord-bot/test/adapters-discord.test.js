@@ -1008,6 +1008,19 @@ async function recordingWithTwoChannels({ save = false } = {}) {
   return { client, meetingSurface, original, destination, move, stops };
 }
 
+test('a bot move with only a channel ID stops capture for the original audience', async () => {
+  const { client, meetingSurface, original, stops } = await recordingWithTwoChannels({
+    save: true,
+  });
+  client.emitVoiceStateUpdate(
+    { id: BOT_ID, channelId: original.id, guild: original.guild },
+    { id: BOT_ID, channelId: 'uncached', channel: null, guild: original.guild },
+  );
+  assert.equal(meetingSurface.activeSession('g1'), null);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(stops[0].record.voice_channel_id, original.id);
+});
+
 test('PDF-only /record follows a moved bot for status and stop permissions', async () => {
   const { client, meetingSurface, original, destination, move } = await recordingWithTwoChannels();
   const calls = [];

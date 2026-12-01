@@ -32,12 +32,15 @@ terminal persistence outcomes do not keep that fast retry active. Skipped timer
 ticks make no catalog request, and slow polls never overlap.
 
 A saved recording joins voice only after Discord acknowledges its consent notice.
+Stopping while that notice or the voice join is pending closes the meeting stream before capture begins and skips report generation and delivery.
+Status and Q&A wait for voice capture to start. The recorded start time excludes consent and join delays.
+During stop, the guild can start another recording as soon as its voice connection has drained. A channel move during that drain cuts off forwarding to the saved recording’s original audience.
 If confirmation fails, the requester sees which text-channel permission to check.
 A failed status notice during stop is recorded separately and PDF delivery
 still runs. If Discord loses the PDF send response, the bot records
 `pdf.uncertain`. An explicit stop tells the requester to check the original
 text channel. An automatic stop reports the uncertainty there. The bot sends
-the PDF once, and an explicit Discord rejection records `pdf.error`. The SDK
+the PDF once. An empty attachment or an explicit Discord rejection records `pdf.error`. The SDK
 can retry an explicit rate limit, but a lost response or server error stops
 that write for both PDFs and saved-link notifications.
 
@@ -68,10 +71,10 @@ Discord message deletion allows replacing a known receipt. If the Discord write
 times out, receives a server error or returns no message ID, the bot reports
 delivery as unconfirmed. The record stays eligible for recovery. An ambiguous retry of a failed record
 returns its catalog delivery state to pending.
-The next attempt searches the latest 100 channel messages for the bot's meeting ID
-marker, including after a restart. A deterministic enforced nonce also deduplicates recent sends. If a
-notification is older than that history window, has no saved receipt, and is
-outside Discord's nonce window, a replacement can still occur. Do not run
+Recovery reads channel history in pages of 100 back to the recording start,
+or to the beginning of history for a legacy record without a start time.
+A failed page read leaves delivery eligible for retry. A deterministic enforced
+nonce also deduplicates recent sends. Do not run
 multiple bot workers; this feature adds no distributed delivery queue or lock.
 
 Link messages contain no summary, decisions, participant list or transcript;
@@ -80,6 +83,9 @@ previews are suppressed and only the requester can be mentioned. Stored
 including private threads; no retry promotes it to a parent channel. Team Drive
 and catalog grants remain owned by #222. Removing already posted Discord links
 or PDF attachments remains the admin-owned workflow in the recording design.
+
+If voice teardown fails during a stop, the bot still requests minutes for the
+audio already received. The trace records the failed drain.
 
 ## Verification
 
@@ -119,13 +125,15 @@ through the most recent delivery retry.
 node scripts/recording-report.js "$TRACE_ID" < recording.jsonl
 ```
 
-The report reconstructs milestones from duplicate or reordered lines. It links
+The report reconstructs milestones from duplicate or reordered lines. If the
+trace contains multiple explicit traffic classes, filter the input to the class
+under investigation before replaying it. It links
 the recording span to one stop request and its response using the actual span
 and parent IDs. Missing or conflicting links leave finalization unconfirmed.
 A normal capture needs a linked successful stop, service confirmation that
 the end-of-audio marker arrived, and confirmed PDF delivery. A saved recording
-also needs save and link confirmation. A drain timeout produces an observed
-error. A disconnect or lost voice connection marks the attempt interrupted,
+also needs save and link confirmation. A failed end-of-audio send or a drain
+timeout produces an observed error. A disconnect or lost voice connection marks the attempt interrupted,
 including after later delivery. Older stop responses without drain evidence
 leave the outcome unconfirmed.
 
@@ -141,7 +149,9 @@ uncertain send supersedes an earlier failed attempt. Existing evidence of
 successful delivery remains authoritative. A successful send emits
 `link.send_acknowledged` for latency. The broader `link.acknowledged`
 milestone covers both a Discord send receipt and verification in message
-history. If the catalog update loses its reply, recovery re-reads the record
+history. A posted catalog receipt must identify the same meeting and Discord message.
+An incomplete receipt keeps the message ID available for retry. If the catalog
+update loses its reply, recovery re-reads the record
 on its next poll. A successful catalog receipt appears as `link.posted`.
 Each receipt establishes that the delivery worker verified a saved record
 and can confirm save and handoff after a restart. Normal stop, drain, and PDF

@@ -96,10 +96,21 @@ export function makeMeetingLinkPoster(client) {
     if (!message) {
       // Covers send-success/PATCH-failure and ambiguous sends across restarts.
       // Read failure stops delivery: we cannot safely assume no message exists.
-      const recent = await channel.messages.fetch({ limit: 100, cache: false });
-      message = recent.find(
-        (item) => item.author.id === client.user.id && item.content.endsWith(marker),
-      );
+      const started = Date.parse(record.started_at);
+      let before;
+      do {
+        const page = await channel.messages.fetch({ limit: 100, cache: false, before });
+        message = page.find(
+          (item) => item.author.id === client.user.id && item.content.endsWith(marker),
+        );
+        if (message || page.size !== 100) break;
+        const oldest = page.last();
+        if (oldest.createdTimestamp < started) break;
+        if (before && BigInt(oldest.id) >= BigInt(before)) {
+          throw new Error('meeting history cursor did not advance');
+        }
+        before = oldest.id;
+      } while (before);
     }
     if (message && (message.author.id !== client.user.id || !message.content.endsWith(marker))) {
       throw new Error('meeting notification receipt mismatch');
@@ -156,9 +167,9 @@ export function makeAttachmentPoster() {
   return async ({ channel, report, requesterId, name, startedAt }) => {
     try {
       const filename = meetingFilename(name, startedAt);
-      const pdfFile = new AttachmentBuilder(Buffer.from(report.pdf_b64, 'base64'), {
-        name: filename,
-      });
+      const bytes = Buffer.from(report.pdf_b64, 'base64');
+      if (!bytes.length) throw new Error('Meeting report contains an empty PDF');
+      const pdfFile = new AttachmentBuilder(bytes, { name: filename });
       // No requesterId (e.g. a recording started before this field existed, or
       // any path that couldn't resolve one) => post unaddressed rather than
       // dropping the minutes.
@@ -181,5 +192,13 @@ export function makeAttachmentPoster() {
       console.error('meeting minutes post failed');
       throw e;
     }
+  };
+}
+
+export function makeMeetingPosters(client) {
+  return {
+    poster: makeAttachmentPoster(),
+    notify: makeChannelNotifier(),
+    postMeetingLink: client ? makeMeetingLinkPoster(client) : undefined,
   };
 }

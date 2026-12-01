@@ -44,12 +44,21 @@ test('catalog lookup failure retries without reporting a Discord failure', async
   const result = await delivery.deliver('meeting-1');
   const marks = [];
   traceMeetingDelivery({ mark: (mark) => marks.push(mark) }, result, 'pending');
-  assert.deepEqual(marks, ['save.pending']);
+  assert.deepEqual(marks, ['save.pending', 'save.accepted']);
   assert.equal(f.posts.length, 0);
   assert.equal(delivery.hasPendingWork(), true);
   f.records.get = get;
   await delivery.poll();
   assert.equal(f.posts.length, 1);
+});
+
+test('only catalog-backed pending states confirm acceptance during recovery', () => {
+  for (const status of ['handoff_pending', 'pending', 'creating', 'doc_created', 'shared']) {
+    const marks = [];
+    traceMeetingDelivery({ mark: (event) => marks.push(event) }, { persistenceStatus: status });
+    assert.ok(marks.includes('save.pending'));
+    assert.equal(marks.includes('save.accepted'), status !== 'handoff_pending', status);
+  }
 });
 
 test('a delayed failed send honors a receipt already committed by a peer', async () => {
@@ -164,6 +173,28 @@ test('fresh read prevents delivery of removed/disabled/incomplete records', asyn
     assert.equal(f.posts.length, 0, JSON.stringify(overrides));
     assert.equal(f.updates.length, 0);
   }
+});
+
+test('a malformed list entry cannot hide a later meeting or start an empty-poll backoff', async () => {
+  const f = setup();
+  const malformed = [null, {}, { meeting_id: 7 }, { meeting_id: '' }];
+  const lookedUp = [];
+  f.records.list = async (status) =>
+    status === 'pending'
+      ? f.record.delivery_status === 'pending'
+        ? [...malformed, f.record]
+        : malformed
+      : [];
+  f.records.get = async (id) => {
+    lookedUp.push(id);
+    return { ...f.record };
+  };
+  const worker = createMeetingDelivery(f);
+  assert.deepEqual(await worker.poll(), { empty: false });
+  assert.deepEqual(lookedUp, ['meeting-1']);
+  assert.equal(f.posts.length, 1);
+  assert.deepEqual(await worker.poll(), { empty: false });
+  assert.deepEqual(lookedUp, ['meeting-1']);
 });
 
 test('poll continues after one bad record and attempts each failed record once per pass', async () => {

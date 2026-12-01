@@ -87,8 +87,8 @@ export function createRecordingProjection() {
     }
     let save = latest(
       'save.pending',
-      'save.unavailable',
       'save.failed',
+      'save.unavailable',
       'save.uncertain',
       'save.confirmed',
     );
@@ -107,10 +107,15 @@ export function createRecordingProjection() {
       else if (persistence.has('save_failed')) save = 'save.failed';
       if (
         save === 'save.confirmed' ||
+        events.has('save.accepted') ||
+        events.has('save.failed') ||
+        events.has('save.uncertain') ||
+        events.has('save.unavailable') ||
         persistence.has('save_failed') ||
         persistence.has('accepted')
       ) {
         handoff = 'accepted';
+        if (save === 'unknown' && events.has('save.accepted')) save = 'save.pending';
       } else if (persistence.has('exhausted')) {
         handoff = 'exhausted';
         if (save === 'save.pending') save = 'unknown';
@@ -145,6 +150,7 @@ export function createRecordingProjection() {
     else if (
       events.has('capture.start_failed') ||
       events.has('capture.drain_error') ||
+      events.has('capture.end_signal_error') ||
       finalized === 'stop.error' ||
       drain === 'timed_out' ||
       pdf === 'pdf.error' ||
@@ -158,7 +164,6 @@ export function createRecordingProjection() {
       normal &&
       events.has('capture.started') &&
       events.has('capture.drained') &&
-      !events.has('capture.end_signal_error') &&
       !events.has('capture.start_denied') &&
       drain === 'confirmed' &&
       outputs &&

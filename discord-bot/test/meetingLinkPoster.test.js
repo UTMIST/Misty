@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   Client,
+  Collection,
   MessageFlags,
   PermissionFlagsBits,
   PermissionsBitField,
@@ -9,6 +10,7 @@ import {
 } from 'discord.js';
 import {
   makeMeetingLinkPoster,
+  makeMeetingPosters,
   meetingRequestTransport,
 } from '../src/adapters/discord/meetingPosts.js';
 import { createMeetingDelivery, traceMeetingDelivery } from '../src/meeting/meetingDelivery.js';
@@ -156,6 +158,45 @@ test('lost receipt plus restart with denied history fails delivery, then recover
   assert.equal(f.record.discord_message_id, '101');
   assert.equal(f.sends.length, 1);
   assert.equal(f.edits.length, 0); // The original message still matches the saved record.
+});
+
+test('Discord startup wiring forwards the fresh send receipt to the delivery trace', async () => {
+  const f = setup();
+  const worker = createMeetingDelivery({
+    records: { get: async () => f.record, update: async () => f.record },
+    post: makeMeetingPosters(f.client).postMeetingLink,
+  });
+  const marks = [];
+  await worker.deliver(f.record.meeting_id, { mark: (name) => marks.push(name) });
+  assert.deepEqual(marks, ['link.send_acknowledged', 'link.acknowledged']);
+});
+
+test('restart recovers a notice buried behind a full channel history page', async () => {
+  const f = setup();
+  const post = makeMeetingLinkPoster(f.client);
+  const original = await post(f.record);
+  const newer = new Collection();
+  for (let id = 201; id >= 102; id--) {
+    newer.set(String(id), {
+      id: String(id),
+      author: { id: 'member' },
+      createdTimestamp: Date.parse(f.record.started_at) + id,
+    });
+  }
+  f.channel.messages.fetch = async ({ before }) => {
+    if (!before) return newer;
+    assert.equal(before, '102');
+    return new Collection(f.messages);
+  };
+  const records = {
+    list: async (status) => (status === 'pending' ? [f.record] : []),
+    get: async () => f.record,
+    update: async (_id, status, id) =>
+      Object.assign(f.record, { delivery_status: status, discord_message_id: id }),
+  };
+  await createMeetingDelivery({ records, post }).poll();
+  assert.equal(f.sends.length, 1);
+  assert.equal(f.record.discord_message_id, original);
 });
 
 test('receipt recovery rechecks the catalog after the bot loses channel access', async () => {

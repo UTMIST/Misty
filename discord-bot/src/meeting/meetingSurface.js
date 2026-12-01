@@ -20,6 +20,7 @@ export function createMeetingSurface({
   genId = randomUUID,
 }) {
   const sessions = new Map();
+  const draining = new Map();
 
   function noteStartRejected(save = true, outcome = 'capture.start_denied') {
     const trace = beginTrace?.();
@@ -45,6 +46,10 @@ export function createMeetingSurface({
   // minutes always @-mention the person who asked for them -- including when
   // the recording ends via auto-stop, where there's no interaction at all.
   async function start(request) {
+    if (draining.has(request.guildId)) {
+      noteStartRejected(request.save);
+      return { status: 'stopping' };
+    }
     if (sessions.has(request.guildId)) {
       noteStartRejected(request.save);
       return { status: 'already-recording' };
@@ -144,7 +149,7 @@ export function createMeetingSurface({
         console.error(`meetingSurface: salvage finalize failed for guild ${guildId}:`, err);
         return { status: 'error' };
       });
-      if (result?.status === 'stopped') return;
+      if (result?.status === 'stopped' || result?.status === 'start-interrupted') return;
 
       // stop() has already deregistered the session and closed the stream, so
       // teardown()'s owner guard would no-op here -- do the two things it would
@@ -219,7 +224,8 @@ export function createMeetingSurface({
 
     // Register BEFORE awaiting the join, so a teardown firing mid-join can
     // actually find the session and tear it down (it keys off sessionId).
-    sessions.set(guildId, {
+    const session = {
+      phase: save ? 'notice' : 'joining',
       trace,
       sessionId,
       stream,
@@ -234,14 +240,14 @@ export function createMeetingSurface({
       stopCapture: () => {
         captureAllowed = false;
       },
-      startedAt: now(),
-    });
+      startedAt: null,
+    };
+    sessions.set(guildId, session);
     registered = true;
 
     // AWAIT the join. Returning "recording" before the voice connection is up
     // means a missing Connect permission, a full channel, or a 20s timeout is
     // reported to the user as success, and they only find out at /record stop.
-    let noticeConfirmed = !save;
     try {
       if (save) {
         await notify({
@@ -249,27 +255,31 @@ export function createMeetingSurface({
           content:
             '🔴 Recording is starting. The full transcript and minutes will be saved as a Google Doc for the configured voice channel teams, or admins only if team access is unavailable. Everyone present should consent; ask the requester to stop or contact a Misty admin to remove a record.',
         });
-        noticeConfirmed = true;
+        session.phase = 'joining';
         // A stop or disconnect can retire this session during the Discord send.
         if (sessions.get(guildId)?.sessionId !== sessionId) return { status: 'start-interrupted' };
       }
       await recorder.start(voiceChannel);
     } catch (err) {
       console.error(`meetingSurface: capture failed to start for guild ${guildId}:`, err);
-      if (sessions.get(guildId)?.sessionId === sessionId) sessions.delete(guildId);
+      if (sessions.get(guildId) !== session) return { status: 'start-interrupted' };
+      sessions.delete(guildId);
       await Promise.resolve(stream.close()).catch(() => {});
-      return { status: noticeConfirmed ? 'error' : 'notice-unconfirmed' };
+      return { status: session.phase === 'notice' ? 'notice-unconfirmed' : 'error' };
     }
 
     // A teardown may have removed us while we were joining.
     if (sessions.get(guildId)?.sessionId !== sessionId) return { status: 'start-interrupted' };
 
+    session.startedAt = now();
+    session.phase = 'capturing';
     return { status: 'recording', sessionId };
   }
 
   function status(guildId) {
     const session = sessions.get(guildId);
     if (!session) return { status: 'not-recording' };
+    if (session.phase !== 'capturing') return { status: 'starting' };
     return { status: 'recording', elapsedMs: now() - session.startedAt };
   }
 
@@ -294,12 +304,15 @@ export function createMeetingSurface({
   // gate synchronously on a move, before recorder.stop() drains receive streams.
   // This prevents destination-channel audio entering the original team's Doc.
   function updateVoiceChannel(guildId, voiceChannel) {
+    const tail = draining.get(guildId);
+    if (tail?.save && tail.recordVoiceChannelId !== voiceChannel.id) tail.stopCapture();
     const session = sessions.get(guildId);
     if (!session || session.voiceChannel.id === voiceChannel.id) return;
     session.voiceChannel = voiceChannel;
     if (!session.save) return;
     session.stopCapture();
     const stopping = stop(guildId, 'capture.moved');
+    if (session.phase !== 'capturing') return stopping;
     notify({
       channel: session.textChannel,
       content:
@@ -318,17 +331,39 @@ export function createMeetingSurface({
 
     const { sessionId, trace, stream, recorder, textChannel, requesterId, name, startedAt } =
       session;
+    // Discord reuses the guild connection until the recorder finishes its drain.
+    async function releaseVoice() {
+      draining.set(guildId, session);
+      try {
+        await recorder.stop();
+      } finally {
+        session.stopCapture();
+        draining.delete(guildId);
+      }
+    }
+    if (session.phase !== 'capturing') {
+      try {
+        if (session.phase === 'joining') await releaseVoice();
+      } finally {
+        await stream.close();
+      }
+      return { status: 'start-interrupted' };
+    }
     trace?.mark(reason);
-    let stageError = 'capture.drain_error';
+    let stageError;
     try {
       // Order matters: finalize server-side (POST /stop) BEFORE closing the
       // WS. The service treats a WS disconnect with no prior /stop as an
       // abrupt-disconnect discard() (deregister + drop buffers, no
       // finalize) -- closing the WS first would race the session into being
       // discarded, so the subsequent /stop 404s and we lose the minutes.
-      await recorder.stop();
-      trace?.mark('capture.drained');
-      stageError = undefined;
+      try {
+        await releaseVoice();
+        trace?.mark('capture.drained');
+      } catch {
+        trace?.mark('capture.drain_error');
+        console.warn('Meeting voice drain failed; finalizing available audio');
+      }
       // Then tell the service that was the last of the audio. This rides the
       // WS behind every frame already sent, so the service can wait for it
       // before finalizing instead of racing the tail. Without it, POST /stop
@@ -417,6 +452,7 @@ export function createMeetingSurface({
     if (!recordingChannelId || recordingChannelId !== channelId) {
       return { status: 'wrong-channel', channelId: recordingChannelId };
     }
+    if (session.phase !== 'capturing') return { status: 'starting' };
     // Capture this session before awaiting: stopping/new recording must never
     // redirect an accepted question to another meeting in the same guild.
     const meetingName = meetingFilename(session.name, session.startedAt);

@@ -27,6 +27,7 @@ const events = new Set([
   'capture.end_signal_error',
   'save.confirmed',
   'save.pending',
+  'save.accepted',
   'save.failed',
   'save.uncertain',
   'save.unavailable',

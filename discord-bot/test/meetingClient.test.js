@@ -119,6 +119,7 @@ test('stop POSTs the stop endpoint with X-API-Key and returns parsed JSON', asyn
   const call = fetchImpl.calls[0];
   assert.equal(call.url, `${BASE}/meetings/sess-1/stop`);
   assert.equal(call.opts.method, 'POST');
+  assert.equal(call.opts.redirect, 'error');
   assert.equal(call.opts.headers['X-API-Key'], KEY);
 });
 
@@ -339,4 +340,58 @@ test('endAudio is queued like any other frame if the socket is not open yet', ()
   ws._open();
 
   assert.equal(ws.sent.at(-1), JSON.stringify({ end_of_audio: true }));
+});
+
+for (const failure of ['auth', 'queued audio', 'live audio']) {
+  test(`a send failure during ${failure} stops the stream and reports the loss once`, () => {
+    const client = createMeetingClient({
+      baseUrl: BASE,
+      apiKey: KEY,
+      WebSocketImpl: FakeWebSocket,
+    });
+    const errors = [];
+    const stream = client.openStream('sess-1', { guildId: 'g1', onError: (e) => errors.push(e) });
+    const ws = FakeWebSocket.instances.at(-1);
+    const originalSend = ws.send.bind(ws);
+    const error = new Error('send failed');
+    ws.send = (data) => {
+      if (failure === 'auth' || Buffer.isBuffer(data)) throw error;
+      originalSend(data);
+    };
+    if (failure === 'queued audio') stream.sendFrame('1', 0, Buffer.from([1]));
+    ws._open();
+    if (failure === 'live audio') stream.sendFrame('1', 0, Buffer.from([1]));
+    assert.deepEqual(errors, [error]);
+    ws._error(error);
+    assert.deepEqual(errors, [error]);
+    stream.sendControl({ speakerId: '1', displayName: 'Alice' });
+    assert.throws(() => stream.endAudio());
+    assert.equal(ws.sent.length, failure === 'auth' ? 0 : 1);
+  });
+}
+
+test('endAudio reports a closing socket before the close event arrives', () => {
+  const client = createMeetingClient({ baseUrl: BASE, apiKey: KEY, WebSocketImpl: FakeWebSocket });
+  const stream = client.openStream('sess-1', { guildId: 'g1' });
+  const ws = FakeWebSocket.instances.at(-1);
+  ws._open();
+  ws.readyState = FakeWebSocket.CLOSING;
+  assert.throws(() => stream.endAudio());
+  assert.equal(ws.sent.length, 1);
+});
+
+test('closing before open discards queued audio even if the open callback runs later', () => {
+  const client = createMeetingClient({ baseUrl: BASE, apiKey: KEY, WebSocketImpl: FakeWebSocket });
+  const closed = [];
+  const stream = client.openStream('sess-1', {
+    guildId: 'g1',
+    onClose: (info) => closed.push(info),
+  });
+  const ws = FakeWebSocket.instances.at(-1);
+  stream.sendFrame('1', 0, Buffer.from([1]));
+  stream.close();
+  ws._open();
+  assert.deepEqual(ws.sent, []);
+  ws._close();
+  assert.deepEqual(closed, [{ code: 'unknown', reason: '(none)' }]);
 });

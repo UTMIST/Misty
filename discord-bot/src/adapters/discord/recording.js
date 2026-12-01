@@ -199,7 +199,11 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
     const active = activeRecording(appContext.meetingSurface, request.guildId);
     if (active) {
       noteStartRejected();
-      await reply(busyRecordingMessage(request, active, resolvedBotId));
+      await reply(
+        appContext.meetingSurface.status?.(request.guildId)?.status === 'starting'
+          ? 'A recording is already starting in this server.'
+          : busyRecordingMessage(request, active, resolvedBotId),
+      );
       return payload;
     }
 
@@ -226,6 +230,8 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
       if (activeAfterRace)
         await reply(busyRecordingMessage(request, activeAfterRace, resolvedBotId));
       else await reply('Misty is already recording, so no new recording was started.');
+    } else if (result.status === 'stopping') {
+      await reply('Misty is finishing the previous voice capture. Try starting again in a moment.');
     } else if (result.status === 'start-interrupted') {
       await reply('The recording session ended before Misty finished starting it.');
     } else if (result.status === 'notice-unconfirmed') {
@@ -255,6 +261,8 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
     const result = appContext.meetingSurface.status(request.guildId);
     if (result.status === 'not-recording')
       await reply(noRecordingMessage(request), 'No recording is currently in progress.');
+    else if (result.status === 'starting')
+      await reply('Misty is preparing to record. Voice capture has not started.');
     else {
       const active = activeRecording(appContext.meetingSurface, request.guildId);
       if (active)
@@ -311,6 +319,8 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
       await reply(
         `Something went wrong stopping the recording in ${describeVoiceChannel(active?.voiceChannel)}. Please try again.`,
       );
+    } else if (result.status === 'start-interrupted') {
+      await reply('Recording stopped before capture began.');
     } else if (result.status === 'stopped' && result.pdfDelivery === 'uncertain') {
       await reply(
         PDF_DELIVERY_UNCONFIRMED,
