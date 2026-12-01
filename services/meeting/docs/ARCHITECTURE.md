@@ -205,7 +205,8 @@ checks in the [live verification checklist](../README.md#live-verification).
 `SessionRegistry` injects a `RecordHandoff` from `wiring.py`. Stop finalizes once
 and hands text/metadata to documentation-system before cleanup. The HTTP adapter
 owns a bounded in-memory retry task, protected from HTTP cancellation; it holds
-no audio. The recovery deadline also bounds an in-flight retry. Shutdown cancels
+no audio. Each catalog attempt has a ten-second deadline including the response body.
+The remaining recovery window can shorten that deadline on a retry. Shutdown cancels
 outstanding deliveries and releases their in-memory payloads. The adapter
 acknowledges durability only when a 200/202 catalog receipt identifies the
 submitted meeting and includes a recognized catalog persistence state.

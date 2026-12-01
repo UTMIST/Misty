@@ -238,3 +238,91 @@ def test_hold_expiry_cancels_stalled_retry(caplog):
             assert "meeting.record_handoff_failed" in caplog.text
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("save", [True, False])
+def test_pdf_render_failure_preserves_requested_text_handoff(monkeypatch, save):
+    from src.api import wiring
+    from src.contracts import Minutes
+
+    def broken_pdf(*args):
+        raise RuntimeError("fixture rendering failure")
+
+    monkeypatch.setattr(wiring, "summarize_minutes", lambda *args: Minutes(summary="Decided"))
+    monkeypatch.setattr(wiring, "render_meeting_pdf", broken_pdf)
+
+    async def scenario():
+        captured = []
+
+        class Handoff:
+            async def submit(self, meeting_id, payload):
+                captured.append(payload)
+                return RecordResult(status="pending")
+
+        stream = FakeTranscriptionStream([{"text": "hello", "start_ms": 0}])
+        deps = _make_deps([stream])
+        deps.update(report_builder=wiring._build_report_builder(), record_handoff=Handoff())
+        registry = SessionRegistry(deps)
+        session = registry.create(str(uuid4()), "1")
+        session.feed("4", "Angela", _pcm(20), ts_ms=0)
+        session.mark_audio_complete()
+        if save:
+            result = await session.stop(
+                record=RecordContext(
+                    guild_id="1",
+                    text_channel_id="2",
+                    voice_channel_id="3",
+                    requester_discord_id="4",
+                    started_at=deps["now"](),
+                )
+            )
+            assert result.record.status == "pending" and result.pdf_b64 == ""
+            assert captured[0]["summary"] == "Decided" and "hello" in captured[0]["transcript"]
+        else:
+            with pytest.raises(RuntimeError):
+                await session.stop()
+            assert not captured
+        assert registry.get(session.session_id) is None
+
+    asyncio.run(scenario())
+
+
+def test_slow_first_receipt_releases_stop_and_retries_same_payload(monkeypatch):
+    from src.pipeline import record_handoff
+
+    monkeypatch.setattr(record_handoff, "REQUEST_TIMEOUT_S", 0.05)
+
+    async def scenario():
+        meeting_id = str(uuid4())
+        calls = []
+        retry = asyncio.Event()
+
+        class SlowBody(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                while True:
+                    await asyncio.sleep(0.01)
+                    yield b" "
+
+        async def handle(request):
+            calls.append(request.content)
+            if len(calls) == 1:
+                return httpx.Response(200, stream=SlowBody())
+            return httpx.Response(
+                200, json={"meeting_id": meeting_id, "persistence_status": "saved"}
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            handoff = HttpRecordHandoff(
+                "http://catalog", "key", 30, client=client, sleep=lambda _: retry.wait()
+            )
+            try:
+                result = await asyncio.wait_for(handoff.submit(meeting_id, {"summary": "text"}), 1)
+                assert result.status == "handoff_pending" and meeting_id in handoff.pending
+                retry.set()
+                await asyncio.wait_for(asyncio.gather(*handoff.tasks), 1)
+                assert len(calls) == 2 and calls[0] == calls[1]
+                assert not handoff.pending
+            finally:
+                await handoff.close()
+
+    asyncio.run(scenario())

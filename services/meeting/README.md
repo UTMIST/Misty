@@ -97,7 +97,7 @@ Every **protected** endpoint (HTTP and WS) requires `X-API-Key` + the `meetings`
 
 **`GET /meetings/{id}/transcript` → `TranscriptView`:** `{"segments": [{"speaker", "start_ms", "text"}, ...]}`. Reads whatever each speaker's live Transcribe stream has finalized so far. Polling is **free** — no AWS call, no audio re-sent — so it can be polled as often as you like. It is a cumulative view, not a diff/append stream.
 
-**`POST /meetings/{id}/stop` → `StopResponse`:** `{"transcript", "minutes": {"title", "summary", "decisions": [...], "action_items": [...]}, "pdf_b64", "record"}`. `record` carries durable-save status when requested (see [the contract](docs/API.md#durable-record-context)). `pdf_b64` is the base64-encoded minutes PDF. **No meeting audio is returned** — it exists only as transcription input and is never mixed or persisted.
+**`POST /meetings/{id}/stop` → `StopResponse`:** `{"transcript", "minutes": {"title", "summary", "decisions": [...], "action_items": [...]}, "pdf_b64", "record"}`. `record` carries durable-save status when requested (see [the contract](docs/API.md#durable-record-context)). `pdf_b64` contains the base64-encoded minutes PDF, or an empty string if a saved recording’s PDF could not be rendered. **No meeting audio is returned** — it exists only as transcription input and is never mixed or persisted.
 
 ### WebSocket: `WS /meetings/{id}/stream`
 

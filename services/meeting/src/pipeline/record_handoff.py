@@ -13,6 +13,9 @@ from src.contracts import RecordResult
 logger = logging.getLogger("meeting.audit")
 
 
+REQUEST_TIMEOUT_S = 10
+
+
 # States persisted by documentation-system. handoff_pending is local to meeting.
 CATALOG_STATES = frozenset(
     {
@@ -52,7 +55,11 @@ class HttpRecordHandoff:
 
     async def _put(self, meeting_id, payload):
         with span("meeting.handoff", service="meeting") as attempt:
-            result = await self._send(meeting_id, payload)
+            try:
+                async with asyncio.timeout(REQUEST_TIMEOUT_S):
+                    result = await self._send(meeting_id, payload)
+            except TimeoutError:
+                result = None
             attempt.outcome("confirmed" if result is not None else "pending")
             return result
 
@@ -87,7 +94,7 @@ class HttpRecordHandoff:
 
         if self.client is not None:
             return await send(self.client)
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_S) as client:
             return await send(client)
 
     async def submit(self, meeting_id, payload):

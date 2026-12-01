@@ -65,8 +65,12 @@ def _build_report_builder():
     def report_builder(segments, meta):
         transcript = assemble_transcript(segments)
         minutes = summarize_minutes(transcript, llm_client)
-        with span("meeting.pdf", service="meeting"):
-            pdf_bytes = render_meeting_pdf(minutes, transcript, meta)
+        try:
+            with span("meeting.pdf", service="meeting"):
+                pdf_bytes = render_meeting_pdf(minutes, transcript, meta)
+        except Exception:
+            # The catalog can still save the completed minutes and transcript.
+            pdf_bytes = b""
         return minutes, pdf_bytes
 
     return report_builder

@@ -516,10 +516,14 @@ class MeetingSession:
             # The sync internals (llm_client/minutes/pdf) are intentionally left
             # as-is -- thread-offloading at this async boundary is the chosen
             # fix, not an async rewrite of those modules.
-            with span("meeting.report", service="meeting"):
+            with span("meeting.report", service="meeting") as report:
                 minutes, pdf_bytes = await asyncio.to_thread(
                     self._deps["report_builder"], segments, self._meta(title)
                 )
+                if not pdf_bytes:
+                    if record is None:
+                        raise RuntimeError("meeting PDF generation failed")
+                    report.outcome("partial")
             pdf_b64 = base64.b64encode(pdf_bytes).decode("ascii")
 
             # Meeting audio is deliberately NOT returned: consumers get the
