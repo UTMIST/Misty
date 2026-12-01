@@ -132,7 +132,20 @@ classless source cannot be separated.
 The pilot emits all eligible observations. Required workflow marks and terminal
 component spans stay unsampled. Missing terminal evidence gives an unknown
 outcome. Partial trees remain visible. Process sequence gaps and reported drops
-are evidence of loss. A replay uses the immutable event ID (or an exact recording
+are evidence of loss. The live collector checks for missing numbers between two
+accepted observations from the same physical feed, process ID and boot across all
+traffic classes. A lone sequence number establishes an initial boundary. Processes
+that omit sequence numbers supply no sequence-gap evidence. Unresolved gaps mark
+the interval between their neighboring Railway receipt times as partial.
+A live overlap can narrow or close a gap in either arrival order. File imports
+cannot close a live gap. The raw status field `sequence_gaps` counts unresolved
+ranges for that feed. A gap intersecting the latest poll breaches collection health.
+Historical recording coverage reflects a repair after the next snapshot.
+Older stores begin tracking sequences with their first live poll after upgrade,
+including duplicate receipts from an overlap. The collector expires gap evidence
+and idle process boundaries with the raw retention window.
+
+A replay uses the immutable event ID (or an exact recording
 payload digest). If a classless recording mark replays under a different source
 traffic class, the collector keeps the first classification, rejects the replay,
 and marks the affected live read window partial. To correct a mistaken import,

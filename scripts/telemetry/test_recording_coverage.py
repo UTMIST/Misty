@@ -370,6 +370,105 @@ class RecordingCoverage(unittest.TestCase):
         self.assertIn("<td>observed_error</td><td>1</td>", page)
         self.assertNotIn("<td>Previous</td><td>Unknown output</td>", page)
 
+    def test_interior_sequence_gap_withdraws_coverage_until_live_receipt_and_projection(
+        self,
+    ):
+        end = T0 + HOUR
+        at = end - timedelta(seconds=3)
+
+        def row(seq, traffic):
+            ts = iso(at + timedelta(milliseconds=seq))
+            payload = dict(
+                schema="misty.telemetry.v1",
+                service="discord-bot",
+                operation="command",
+                event_name="end",
+                result="success",
+                environment="local",
+                deployment="unknown",
+                traffic=traffic,
+                process_id="a" * 16,
+                process_started_at=iso(T0),
+                ts=ts,
+                elapsed_ms=2,
+                dropped_before=0,
+                sequence=seq,
+                trace_id=f"{seq:032x}",
+                span_id=f"{seq:016x}",
+                event_id=f"{seq:032x}",
+            )
+            return {"timestamp": ts, "message": json.dumps(payload)}
+
+        first, middle, last = [
+            row(i, t) for i, t in [(1, "member"), (2, "synthetic"), (3, "member")]
+        ]
+        self.poll(end, [first])
+        for i, service in enumerate(
+            ("meeting", "documentation-system", "connectors"), 4
+        ):
+            self.poll(
+                end, [], service=service, source=f"12345678-abcd-abcd-abcd-{i:012}"
+            )
+        self.assertIn(NO_OBSERVED_ATTEMPTS, self.page(end))
+
+        def condition(now=end):
+            with (
+                closing(readonly(self.raw, "local")) as raw,
+                closing(readonly(self.snap, "local")) as snap,
+            ):
+                return evaluate(raw, snap, "member", now, 60, 1, 1, 180)["collection"][
+                    0
+                ]
+
+        self.poll(end, [last], overlap=5)
+        self.assertEqual(condition(), "breach")
+        self.assertIn(
+            "Selected period coverage is incomplete", self.page(end, rebuild=False)
+        )
+        self.assertIn("Selected period coverage is incomplete", self.page(end))
+        self.assertEqual(
+            self.db.execute("select low,high from sequence_gaps").fetchall(), [(2, 2)]
+        )
+
+        # A file can supply a missing event, but cannot certify what the live
+        # physical source returned. Its later live duplicate closes the hole.
+        source_file = self.raw.with_suffix(".jsonl")
+        source_file.write_text(json.dumps(middle) + "\n")
+        collect.pull(
+            self.db,
+            Namespace(
+                command="import",
+                service="discord-bot",
+                environment="local",
+                traffic="synthetic",
+                until=iso(end),
+                available_since=None,
+                input=source_file,
+            ),
+            end,
+        )
+        self.assertEqual(condition(), "breach")
+        # A later clean poll restores current collection health, while the
+        # earlier historical period stays partial. Re-reading the gap's bounds
+        # without its missing receipt cannot certify that interval.
+        later = end + timedelta(seconds=1)
+        self.poll(later, [])
+        self.assertEqual(condition(later), "healthy")
+        self.assertIn(
+            "Selected period coverage is incomplete", self.page(end, now=later)
+        )
+        self.poll(later, [first, last], overlap=5)
+        self.assertEqual(condition(later), "breach")
+        self.assertEqual(self.poll(later, [middle], overlap=5)["duplicate"], 1)
+        self.assertEqual(condition(later), "healthy")
+        self.assertIn(
+            "Selected period coverage is incomplete", self.page(end, rebuild=False)
+        )
+        self.assertIn(NO_OBSERVED_ATTEMPTS, self.page(end))
+        self.assertEqual(
+            self.db.execute("select count(*) from sequence_gaps").fetchone()[0], 0
+        )
+
     def test_collection_recovery_requires_a_clean_checkpoint_on_every_live_feed(self):
         end = T0 + HOUR
         feeds = [

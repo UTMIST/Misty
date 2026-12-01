@@ -48,6 +48,26 @@ def materialize(raw, snap, cutoff):
         ),
     )
 
+    if has_sequence_gaps(raw):
+        # Fold currently unresolved holes into this snapshot's partial windows.
+        # A later replay repairs coverage after the next projection.
+        snap.executemany(
+            """insert into recording_windows values(?,?,?,?,?)
+               on conflict(service,source_id,partial,end) do update set start=min(start,excluded.start)""",
+            raw.execute(
+                """select s.service,g.source_id,1,max(g.start,?),g.end from sequence_gap_windows g
+                   join sources s on s.source_id=g.source_id where g.end>=?""",
+                (cutoff, cutoff),
+            ),
+        )
+
+
+def has_sequence_gaps(db):
+    return (
+        db.execute("select 1 from sqlite_master where name='sequence_gaps'").fetchone()
+        is not None
+    )
+
 
 def recent_bot_checkpoint(snap, now, generated, max_age):
     if not snap.execute(
@@ -107,6 +127,15 @@ def covers(snap, raw, service, left, right, *, traffic=None, duration=None):
                        and start<:right and end>=:left limit 1""",
         bounds,
     ).fetchone():
+        return False
+    if (
+        has_sequence_gaps(raw)
+        and raw.execute(
+            """select 1 from sources s join sequence_gap_windows g on g.source_id=s.source_id
+           where s.service=:service and g.start<:right and g.end>=:left limit 1""",
+            bounds,
+        ).fetchone()
+    ):
         return False
     after = snapshot_cursor(snap, raw)
     if after is None:

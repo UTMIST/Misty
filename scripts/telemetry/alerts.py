@@ -17,6 +17,7 @@ from recording_view import RUNBOOK
 from recording_coverage import (
     changed_recordings,
     covers,
+    has_sequence_gaps,
     recent_bot_checkpoint,
     snapshot_cursor,
 )
@@ -45,6 +46,15 @@ def evaluate(raw, snap, traffic, now, window, minimum, failures, max_age):
         == 0
         for row, status in feeds
     )
+    if healthy and has_sequence_gaps(raw):
+        healthy = not any(
+            raw.execute(
+                """select 1 from sequence_gap_windows where source_id=:source_id
+                   and start<=:last_success and end>=:last_poll_start limit 1""",
+                row,
+            ).fetchone()
+            for row, _ in feeds
+        )
     recording_source = any(
         r["service"] == "discord-bot" and s == "Current" for r, s in health
     )

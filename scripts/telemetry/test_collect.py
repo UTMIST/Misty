@@ -620,6 +620,71 @@ class CollectorTest(unittest.TestCase):
             self.read()
         self.assertEqual(iso(logs.call_args.args[1]), TS)
 
+    def test_sequences_survive_restart_and_separate_physical_process_streams(self):
+        args = collect.argparse.Namespace(**vars(self.args))
+        args.command = "railway"
+        stamp = iso(NOW)
+
+        def add(n, *, source=SOURCE, boot=TS, process="4" * 16, copy=0):
+            args.service_id = source
+            id_number = n + copy * 100
+            data = event(
+                sequence=n,
+                process_started_at=boot,
+                process_id=process,
+                ts=stamp,
+                trace_id=f"{id_number:032x}",
+                span_id=f"{id_number:016x}",
+                event_id=f"{id_number:032x}",
+                dropped_before=0,
+            )
+            with patch.object(
+                collect,
+                "railway_rows",
+                return_value=[dict(timestamp=stamp, message=json.dumps(data))],
+            ):
+                return collect.pull(self.db, args, NOW)
+
+        add(8)
+        add(2)
+        add(5)
+        add(2)
+        self.assertEqual(
+            self.db.execute(
+                "select low,high from sequence_gaps order by low"
+            ).fetchall(),
+            [(3, 4), (6, 7)],
+        )
+        # Independent processes, boots, and physical feeds cannot fill a gap.
+        add(3, process="5" * 16, copy=1)
+        add(4, boot=stamp, copy=2)
+        add(6, source=ENV, copy=3)
+        self.assertEqual(
+            self.db.execute("select count(*) from sequence_gaps").fetchone()[0], 2
+        )
+        with closing(connect(self.path / "data.sqlite", "local")) as reopened:
+            self.assertEqual(
+                reopened.execute(
+                    "select low,high from sequence_gaps order by low"
+                ).fetchall(),
+                [(3, 4), (6, 7)],
+            )
+        add(3)
+        add(7)
+        self.assertEqual(
+            self.db.execute(
+                "select low,high from sequence_gaps order by low"
+            ).fetchall(),
+            [(4, 4), (6, 6)],
+        )
+        collect.prune(self.db, NOW + collect.RETENTION + timedelta(seconds=1))
+        self.assertEqual(
+            self.db.execute("select count(*) from sequence_gaps").fetchone()[0], 0
+        )
+        self.assertEqual(
+            self.db.execute("select count(*) from sequence_bounds").fetchone()[0], 0
+        )
+
     def test_retention_and_private_mode(self):
         self.write(outer(event()))
         self.read()

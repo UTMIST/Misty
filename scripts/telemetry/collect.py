@@ -12,7 +12,7 @@ import sys
 from urllib.error import URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from source_store import record_window
+from source_store import observe_sequence, record_window
 from store import (
     ENVIRONMENTS,
     LEGACY,
@@ -325,6 +325,13 @@ def pull(db, args, now):
                          last_seen=max(last_seen,excluded.last_seen)""",
                     (source_id, p["traffic"], iso(received), iso(received)),
                 )
+            if (
+                source_id
+                and status != "rejected"
+                and p["schema"] == SHARED
+                and "sequence" in p
+            ):
+                observe_sequence(db, source_id, p, iso(received))
             reported_loss |= p["dropped_before"] > 0
             drops += lost
         if args.command == "railway":
@@ -339,12 +346,15 @@ def pull(db, args, now):
         checkpoint = iso(max(prior, end) if prior else end)
         db.execute(
             """update sources set checkpoint=?,last_success=?,
+                   last_poll_start=case when ? then ? else last_poll_start end,
                    observed_at=case when ? then ? else observed_at end,
                    last_error=case when ? then ? else last_error end,
                    gaps=gaps+?,rejected=rejected+?,drops=drops+? where service=? and source_id=?""",
             (
                 checkpoint,
                 checkpoint,
+                update_health and bool(source_id),
+                iso(start),
                 update_health,
                 observed,
                 update_health,
@@ -393,7 +403,10 @@ def status(db, now):
             state = "stale"
         else:
             state = "fresh"
-        yield dict(row, age_seconds=age, state=state)
+        holes = db.execute(
+            "select count(*) from sequence_gaps where source_id=?", (row["source_id"],)
+        ).fetchone()[0]
+        yield dict(row, age_seconds=age, state=state, sequence_gaps=holes)
 
 
 def main():
