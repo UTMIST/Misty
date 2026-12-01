@@ -195,7 +195,7 @@ connectors remains stateless. See [API](API.md#post-discovergoogle) and the
 `contracts/meeting.py` is the injected writer boundary; only
 `src/sources/meeting_google.py` imports Google OAuth/upload clients.
 `src/api/deps.py` wires it separately from read-only source fetching. Each call
-uses a fresh HTTP transport. Its `_execute()` calls `request.execute(num_retries=0)`
+uses a fresh HTTP transport. Its OAuth transport sends mutations through HTTPX with redirects disabled so a lost response cannot replay a Drive write. Its `_execute()` calls `request.execute(num_retries=0)`
 and raises `MeetingWriteError` with an `uncertain` flag; shared ACL-read errors are
 also translated to that writer contract. Do not substitute read-source errors:
 the writer router returns content-free `{code, uncertain}` details, and callers

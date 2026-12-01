@@ -4,6 +4,8 @@ from contextlib import contextmanager
 from io import BytesIO
 from uuid import UUID
 
+import httplib2
+import httpx
 from platform_auth.telemetry import span
 
 from contracts.fetch import FetchResponse, SourcePermission
@@ -12,6 +14,20 @@ from src.sources.base import SourceError
 from src.sources.google import GOOGLE_DOC, _read_permissions
 
 FOLDER = "application/vnd.google-apps.folder"
+
+
+class _MeetingHttp(httplib2.Http):
+    def request(self, uri, method="GET", body=None, headers=None, **kwargs):
+        if method not in {"POST", "PUT", "PATCH", "DELETE"}:
+            return super().request(uri, method, body, headers, **kwargs)
+        # httplib2 replays writes on RemoteDisconnected even with SDK retries
+        # disabled. Only an explicit rejection may permit an OAuth refresh/retry.
+        with httpx.Client(timeout=self.timeout, follow_redirects=False) as client:
+            response = client.request(method, uri, content=body, headers=headers)
+            return (
+                httplib2.Response({**response.headers, "status": str(response.status_code)}),
+                response.content,
+            )
 
 
 def _execute(request):
@@ -58,7 +74,6 @@ class GoogleMeetingWriter:
         if not all((self._client_id, self._client_secret, self._refresh_token)):
             raise MeetingWriteError("writer_not_configured")
         import google_auth_httplib2
-        import httplib2
         from google.oauth2.credentials import Credentials
         from googleapiclient.discovery import build
 
@@ -76,7 +91,7 @@ class GoogleMeetingWriter:
             "v3",
             cache_discovery=False,
             http=google_auth_httplib2.AuthorizedHttp(
-                credentials, http=httplib2.Http(timeout=self._timeout)
+                credentials, http=_MeetingHttp(timeout=self._timeout)
             ),
         )
         try:
