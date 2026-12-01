@@ -78,6 +78,35 @@ def test_explicit_adoption_rename_retirement_and_no_reactivation(setup):
     assert client.get(path, headers=headers).json()["status"] == "inactive"
 
 
+@pytest.mark.parametrize("rejection", ["provider_rejection", "wrong_organization", "wrong_team"])
+def test_rejected_adoption_leaves_no_reservation_and_accepts_correction(setup, rejection):
+    client, store, provider, team = setup
+    path = f"/teams/{team.id}/github-team"
+    headers = {"X-API-Key": "test-key"}
+    inspect = provider.inspect
+
+    def wrong_candidate(team_id, *, organization_id):
+        if team_id == 77:
+            return inspect(team_id, organization_id=organization_id)
+        assert team_id == 88 and organization_id == 123
+        if rejection == "provider_rejection":
+            raise GitHubProviderError("organization_mismatch")
+        return {
+            "organization_id": 456 if rejection == "wrong_organization" else 123,
+            "team_id": 99 if rejection == "wrong_team" else team_id,
+            "slug": "wrong",
+            "name": "Wrong",
+        }
+
+    provider.inspect = wrong_candidate
+    body = {"mode": "adopt", "github_team_id": 88, "adoption_reviewed": True}
+    assert client.post(path, headers=headers, json=body).status_code == 409
+    assert store.get_github_mapping(team.id) is None
+    response = client.post(path, headers=headers, json={**body, "github_team_id": 77})
+    assert response.status_code == 200
+    assert response.json()["github_team_id"] == 77 and response.json()["status"] == "active"
+
+
 def test_uncertain_create_cannot_be_retried_but_can_reconcile(setup):
     client, store, provider, team = setup
     path = f"/teams/{team.id}/github-team"

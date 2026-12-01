@@ -12,7 +12,7 @@ All bodies forbid unknown fields. Every operation requires `X-API-Key`.
 | Service / method | Path | Scope | Result |
 |---|---|---|---|
 | Directory GET | `/teams/{uuid}/github-team` | `github-teams:read` | Mapping status (revalidates active IDs), 404 if absent |
-| Directory POST | same | `github-teams:manage` | Reserve then adopt/provision, 409 for conflicts |
+| Directory POST | same | `github-teams:manage` | Inspect then reserve for adoption, or reserve then provision. 409 for conflicts. |
 | Directory POST | same + `/reconcile` | `github-teams:manage` | Read provider state; refresh display names or recover pending creation |
 | Directory DELETE | same | `github-teams:manage` | Soft-disable, increment version; never delete the GitHub team |
 | Connectors GET | `/github/teams/{github_id}?organization_id=<id>` | `github-teams:read` | Stable organization/team ID and current name/slug |
@@ -61,8 +61,9 @@ After a lost response, read-only reconciliation verifies the exact marker on
 the numeric team before binding it. Recovery never sends a second create.
 If no matching team can be found, keep the reservation pending and inspect
 GitHub activity. Reservations from older previews without an attempt ID cannot
-be reconciled automatically. A rejected adoption retains its reserved ID for
-reconciliation or deactivation.
+be reconciled automatically. Adoption inspects the candidate’s organization,
+numeric ID, and eligibility before reserving it. A rejected inspection leaves
+the mapping untouched so an administrator can submit a corrected ID.
 
 A definitive no-write failure releases the unbound reservation to `retryable`.
 This includes a name collision caught before creation and the connector's

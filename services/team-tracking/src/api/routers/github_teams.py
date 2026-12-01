@@ -23,11 +23,15 @@ def _team(storage, team_id):
         raise HTTPException(409, "team is retired")
 
 
-def _finish(storage, item, data, actor, *, attempt_id=None):
-    if data["organization_id"] != item.organization_id or (
-        item.github_team_id is not None and data["team_id"] != item.github_team_id
+def _check_identity(data, organization_id, github_team_id):
+    if data["organization_id"] != organization_id or (
+        github_team_id is not None and data["team_id"] != github_team_id
     ):
         raise HTTPException(409, "GitHub identity mismatch")
+
+
+def _finish(storage, item, data, actor, *, attempt_id=None):
+    _check_identity(data, item.organization_id, item.github_team_id)
     try:
         return storage.finish_github_mapping(
             item.team_id,
@@ -77,11 +81,7 @@ def get_mapping(
             data = provider.inspect(item.github_team_id, organization_id=item.organization_id)
         except GitHubProviderError:
             raise HTTPException(502, "GitHub team status unavailable") from None
-        if (
-            data["organization_id"] != item.organization_id
-            or data["team_id"] != item.github_team_id
-        ):
-            raise HTTPException(409, "GitHub identity mismatch")
+        _check_identity(data, item.organization_id, item.github_team_id)
         if data["slug"] != item.slug or data["name"] != item.name:
             return _finish(storage, item, data, actor)
     return item
@@ -97,31 +97,35 @@ def create_mapping(
     _: AuthedKey = Depends(require_scope("github-teams:manage")),
 ):
     _team(storage, team_id)
-    if provider.organization_id <= 0:
+    organization_id = provider.organization_id
+    if organization_id <= 0:
         raise HTTPException(503, "GitHub team management not configured")
-    # Reservation prevents concurrent create calls and survives lost responses/restarts.
+    adoption = None
+    if body.mode == "adopt":
+        # Adoption is a read. Verify the candidate before reserving its identity.
+        adoption = _provider_call(
+            lambda: provider.inspect(body.github_team_id, organization_id=organization_id)
+        )
+        _check_identity(adoption, organization_id, body.github_team_id)
+    # Storage enforces uniqueness again after inspection and reserves before any create.
     try:
         reservation = storage.reserve_github_mapping(
-            team_id, provider.organization_id, actor=actor, github_team_id=body.github_team_id
+            team_id, organization_id, actor=actor, github_team_id=body.github_team_id
         )
     except ValueError as e:
         raise HTTPException(409, str(e)) from None
+    if adoption is not None:
+        return _finish(storage, reservation, adoption, actor)
     data = _provider_call(
-        lambda: (
-            provider.inspect(body.github_team_id, organization_id=reservation.organization_id)
-            if body.mode == "adopt"
-            else provider.provision(
-                team_id,
-                organization_id=reservation.organization_id,
-                attempt_id=reservation.attempt_id,
-                reconcile_only=False,
-            )
+        lambda: provider.provision(
+            team_id,
+            organization_id=reservation.organization_id,
+            attempt_id=reservation.attempt_id,
+            reconcile_only=False,
         ),
-        on_retryable=(
-            lambda: storage.mark_github_mapping_retryable(team_id, reservation.version, actor=actor)
-        )
-        if body.mode == "provision"
-        else None,
+        on_retryable=lambda: storage.mark_github_mapping_retryable(
+            team_id, reservation.version, actor=actor
+        ),
     )
     return _finish(storage, reservation, data, actor, attempt_id=reservation.attempt_id)
 
