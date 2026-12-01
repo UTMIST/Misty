@@ -31,7 +31,11 @@ class RecordingPersistenceTest(unittest.TestCase):
         for service, envelope in fixture(self.now):
             item = json.loads(envelope["message"])
             if item["trace_id"] == self.trace and service == "discord-bot":
-                if item["event_name"] not in ("save.confirmed", "link.posted"):
+                if item["event_name"] not in (
+                    "save.confirmed",
+                    "link.send_acknowledged",
+                    "link.posted",
+                ):
                     self.bot.append(item)
         self.write("discord-bot", self.bot)
         # A clean physical bot poll certifies the complete alert window. An
@@ -280,6 +284,36 @@ class RecordingPersistenceTest(unittest.TestCase):
             (delivered[0], delivered[3], delivered[5], signal),
             ("complete", "link.acknowledged", initial[5], "healthy"),
         )
+
+    def test_verified_link_receipt_supersedes_exhausted_handoff_after_restart(self):
+        meeting = "meeting"
+        self.write(meeting, [self.end(meeting, "meeting.handoff_recovery", "failed")])
+        self.assertEqual(self.state()[1], "breach")
+        # The recovery worker verified the saved record and Discord message.
+        # It stopped before emitting another catalog or bot save observation.
+        self.write(
+            "discord-bot",
+            [
+                dict(
+                    self.bot[-1],
+                    event_name="link.acknowledged",
+                    span_id="b" * 16,
+                    ts=iso(self.now - timedelta(seconds=1)),
+                )
+            ],
+        )
+        row, alert = self.state()
+        self.assertEqual(
+            row[:5],
+            (
+                "complete",
+                "save.confirmed",
+                "accepted",
+                "link.acknowledged",
+                "pdf.posted",
+            ),
+        )
+        self.assertEqual(alert, "healthy")
 
     def test_recording_save_requires_start_and_end_to_agree_on_the_link(self):
         service = "documentation-system"

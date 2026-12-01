@@ -31,6 +31,7 @@ const events = new Set([
   'save.uncertain',
   'save.unavailable',
   'link.acknowledged',
+  'link.send_acknowledged',
   'link.posted',
   'link.failed',
   'link.uncertain',

@@ -39,7 +39,7 @@ function discordRejectedWrite(error) {
 
 /** Post to the recorded destination, recovering a previous notification where possible. */
 export function makeMeetingLinkPoster(client) {
-  return async (record) => {
+  return async (record, onSendAcknowledged) => {
     if (
       !/^[0-9a-f-]{36}$/i.test(record.meeting_id ?? '') ||
       !/^\d{1,20}$/.test(record.guild_id ?? '') ||
@@ -128,6 +128,7 @@ export function makeMeetingLinkPoster(client) {
             enforceNonce: true,
           }),
         );
+        if (message?.id) onSendAcknowledged?.();
       }
       return message?.id ?? null;
     } catch (error) {

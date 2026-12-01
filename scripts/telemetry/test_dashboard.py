@@ -352,7 +352,7 @@ class DashboardTests(unittest.TestCase):
         with closing(sqlite3.connect(self.raw)) as db:
             # Move only the later save and link confirmation into the next hour.
             db.execute(
-                "update events set ts=? where trace_id=? and event_name in ('save.confirmed','link.posted')",
+                "update events set ts=? where trace_id=? and event_name in ('save.confirmed','link.send_acknowledged','link.posted')",
                 (iso(self.now + timedelta(hours=1)), f"{3:032x}"),
             )
             db.commit()
@@ -491,6 +491,36 @@ class DashboardTests(unittest.TestCase):
         self.assertIn(
             "link.acknowledged", self.request("/local/attempt/" + trace, "dev")[1]
         )
+
+    def test_only_the_original_send_acknowledgment_supplies_link_timing(self):
+        trace = f"{3:032x}"
+        with closing(sqlite3.connect(self.raw)) as db:
+            db.execute(
+                "delete from events where trace_id=? and event_name='link.posted'",
+                (trace,),
+            )
+            db.commit()
+
+        def observation():
+            build(self.raw, self.snapshot, "local", self.now)
+            with closing(readonly(self.snapshot, "local")) as snap:
+                return tuple(
+                    snap.execute(
+                        "select outcome,link,latency_ms from attempts where trace_id=?",
+                        (trace,),
+                    ).fetchone()
+                )
+
+        self.assertEqual(observation(), ("complete", "link.acknowledged", 60010))
+        for event in ("link.posted", "link.acknowledged"):
+            with closing(sqlite3.connect(self.raw)) as db:
+                db.execute(
+                    "update events set event_name=?,ts=?,payload=json_set(payload,'$.event_name',?,'$.ts',?) "
+                    "where trace_id=? and event_name in ('link.send_acknowledged','link.posted')",
+                    (event, iso(self.now), event, iso(self.now), trace),
+                )
+                db.commit()
+            self.assertEqual(observation(), ("complete", event, None))
 
     def test_call_tree_withholds_a_relationship_when_receipts_disagree(self):
         with closing(sqlite3.connect(self.raw)) as db:

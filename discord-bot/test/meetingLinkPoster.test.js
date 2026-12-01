@@ -187,6 +187,7 @@ test('receipt recovery rechecks the catalog after the bot loses channel access',
     await delivery.poll();
     assert.deepEqual(writes, Array(removed ? 1 : 2).fill(['posted', '101']));
     assert.deepEqual(marks, [
+      'link.send_acknowledged',
       'link.acknowledged',
       ...(removed ? ['save.unavailable', 'link.disabled'] : ['save.confirmed', 'link.posted']),
     ]);

@@ -92,11 +92,18 @@ export function createRecordingProjection() {
       'save.uncertain',
       'save.confirmed',
     );
+    const acknowledged = events.has('link.posted')
+      ? 'link.posted'
+      : events.has('link.send_acknowledged') || events.has('link.acknowledged')
+        ? 'link.acknowledged'
+        : 'unknown';
     let handoff = 'unknown';
     if (mode === 'record.saved_requested') {
       // This is historical proof of the save. A bot status read can be stale
       // or unavailable, and later access revocation is a separate operation.
-      if (events.has('save.confirmed') || persistence.has('saved')) save = 'save.confirmed';
+      // Link delivery first verifies the saved record, including after a restart.
+      if (acknowledged !== 'unknown' || events.has('save.confirmed') || persistence.has('saved'))
+        save = 'save.confirmed';
       else if (persistence.has('save_failed')) save = 'save.failed';
       if (
         save === 'save.confirmed' ||
@@ -111,7 +118,6 @@ export function createRecordingProjection() {
     }
     // Discord acceptance and the catalog receipt write are distinct. Once
     // members received the link, a failed bookkeeping retry cannot undo it.
-    const acknowledged = first('link.posted', 'link.acknowledged');
     const link =
       acknowledged !== 'unknown'
         ? acknowledged

@@ -49,6 +49,7 @@ def fixture(now):
                     ("save.pending", 181020),
                     ("link.pending", 181021),
                     ("save.confirmed", 240000),
+                    ("link.send_acknowledged", 240010),
                     ("link.posted", 240010),
                 ]
             )

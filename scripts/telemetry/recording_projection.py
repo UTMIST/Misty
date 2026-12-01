@@ -134,7 +134,7 @@ def project_recordings(raw, snap, traffic, cutoff, bot_boot):
                min(case when event_name in ('capture.start_denied','capture.start_failed') then ts end) refused_or_failed,
                min(case when event_name in ('capture.stop_requested','capture.empty_channel') then ts end) stopped,
                min(case when event_name='pdf.posted' then ts end) pdf,
-               min(case when event_name in ('link.acknowledged','link.posted') then ts end) link,max(ts) last_seen
+               min(case when event_name='link.send_acknowledged' then ts end) link,max(ts) last_seen
                from events where trace_id=? and service='discord-bot' and traffic=? and ts>=?""",
                 (r["trace_id"], traffic, cutoff),
             ).fetchone()

@@ -138,11 +138,14 @@ or uncertain save can prevent a link attempt entirely.
 
 A missing Discord write acknowledgment produces `link.uncertain`. A newer
 uncertain send supersedes an earlier failed attempt. Existing evidence of
-successful delivery remains authoritative. The `link.acknowledged` milestone
-records Discord acceptance as soon as the
-send returns a message ID. If the catalog update loses its reply, the
-recording keeps this acknowledgment. Recovery re-reads the record on its
-next poll. A successful catalog receipt appears as `link.posted`.
+successful delivery remains authoritative. A successful send emits
+`link.send_acknowledged` for latency. The broader `link.acknowledged`
+milestone covers both a Discord send receipt and verification in message
+history. If the catalog update loses its reply, recovery re-reads the record
+on its next poll. A successful catalog receipt appears as `link.posted`.
+Each receipt establishes that the delivery worker verified a saved record
+and can confirm save and handoff after a restart. Normal stop, drain, and PDF
+delivery still need their own evidence.
 
 With recording tracing enabled on Discord, a denied start records
 `capture.start_denied` even when the meeting backend is unconfigured.

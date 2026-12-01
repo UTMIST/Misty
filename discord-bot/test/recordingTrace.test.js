@@ -219,9 +219,13 @@ for (const scenario of [
         'stop.drain_confirmed',
         'capture.started',
       ]) {
-        const absent = missing === 'link.posted' ? ['link.posted', 'link.acknowledged'] : [missing];
+        const absent =
+          missing === 'link.posted'
+            ? ['link.posted', 'link.acknowledged', 'link.send_acknowledged']
+            : [missing];
         const incomplete = lines.filter((line) => !absent.includes(JSON.parse(line).event_name));
-        assert.equal(replay(incomplete, traceId).outcome, 'unconfirmed', missing);
+        const expectedOutcome = missing === 'save.confirmed' ? 'complete' : 'unconfirmed';
+        assert.equal(replay(incomplete, traceId).outcome, expectedOutcome, missing);
       }
       for (const mutation of [
         { event: 'stop.response', edits: { parent_span_id: 'ffffffffffffffff' } },

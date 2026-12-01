@@ -55,7 +55,9 @@ export function createMeetingDelivery({ records, post, beginTrace }) {
       }
       if (!sentMessageId) {
         messageId = record.discord_message_id;
-        const receipt = await post({ ...record, discord_message_id: messageId });
+        const receipt = await post({ ...record, discord_message_id: messageId }, () =>
+          trace?.mark('link.send_acknowledged'),
+        );
         if (!receipt || receipt.refreshPending) {
           // Keep an ambiguous retry eligible and retain any newly discovered
           // message ID for history recovery after a worker restart.
