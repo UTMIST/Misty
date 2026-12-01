@@ -12,7 +12,7 @@ def check_github_mapping_contract(store):
     first_a = store.reserve_github_mapping(a.id, 123, actor="admin")
     assert first_a.status == "pending"
     with pytest.raises(ValueError, match="mapping_exists"):
-        store.reserve_github_mapping(a.id, 123, actor="admin")
+        store.reserve_github_mapping(a.id, 456, actor="admin")
     mapped = store.finish_github_mapping(
         a.id, 123, 77, "old", "Old", attempt_id=first_a.attempt_id, actor="admin"
     )
@@ -39,7 +39,8 @@ def check_github_mapping_contract(store):
     assert released.status == "retryable"
     with pytest.raises(ValueError, match="inactive_or_unknown_mapping"):
         store.finish_github_mapping(retry.id, 123, 99, "retry", "Retry", actor="stale")
-    second = store.reserve_github_mapping(retry.id, 123, actor="second")
+    second = store.reserve_github_mapping(retry.id, 456, actor="second")
+    assert second.organization_id == 456 and second.attempt_id != first.attempt_id
     assert second.status == "pending" and second.version > released.version
     assert second.created_by == "first" and second.updated_by == "second"
     store.mark_github_mapping_retryable(retry.id, first.version, actor="stale")
@@ -48,13 +49,15 @@ def check_github_mapping_contract(store):
         store.reserve_github_mapping(retry.id, 123, actor="concurrent")
     with pytest.raises(ValueError, match="reservation_attempt_mismatch"):
         store.finish_github_mapping(
-            retry.id, 123, 99, "retry", "Retry", attempt_id=first.attempt_id, actor="stale"
+            retry.id, 456, 99, "retry", "Retry", attempt_id=first.attempt_id, actor="stale"
         )
     store.finish_github_mapping(
-        retry.id, 123, 99, "retry", "Retry", attempt_id=second.attempt_id, actor="second"
+        retry.id, 456, 99, "retry", "Retry", attempt_id=second.attempt_id, actor="second"
     )
     store.mark_github_mapping_retryable(retry.id, second.version, actor="stale")
     assert store.get_github_mapping(retry.id).status == "active"
+    with pytest.raises(ValueError, match="mapping_exists"):
+        store.reserve_github_mapping(retry.id, 789, actor="other-org")
 
     for retire_team, github_id in ((True, 100), (False, 101)):
         retired = store.create_team(

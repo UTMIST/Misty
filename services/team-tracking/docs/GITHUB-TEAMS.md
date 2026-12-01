@@ -66,12 +66,14 @@ numeric ID, and eligibility before reserving it. A rejected inspection leaves
 the mapping untouched so an administrator can submit a corrected ID.
 
 A definitive no-write failure releases the unbound reservation to `retryable`.
-This includes a name collision caught before creation and the connector's
-explicit missing-key or missing-scope response. A later provision claims the row
-with a fresh attempt UUID and preserves creation audit fields. An administrator
-can also claim a retryable row through explicit adoption. A late response
-cannot release or bind a newer attempt. Transport failures, malformed responses,
-and ambiguous writes keep the reservation pending.
+This includes a name collision, a configured organization mismatch before
+creation, and the connector's explicit missing-key or missing-scope response.
+A later provision claims the row with a fresh attempt UUID and preserves creation
+audit fields. The directory can correct the organization ID only while reclaiming
+an unbound, retryable row. An administrator can also claim a retryable row
+through explicit adoption. A late response cannot release or bind a newer
+attempt. Transport failures, malformed responses, and ambiguous writes keep
+the reservation pending.
 
 Provider errors are static codes without vendor bodies.
 Provider requests have timeouts and a 64 KiB response cap; there are no automatic

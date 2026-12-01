@@ -218,6 +218,7 @@ def test_connector_rejection_leaves_existing_mapping_unchanged(setup):
         (401, "Invalid or missing X-API-Key"),
         (403, "missing scope: github-teams:manage"),
         (409, {"code": "name_conflict", "uncertain": False, "retryable": True}),
+        (409, {"code": "organization_mismatch", "uncertain": False, "retryable": True}),
     ],
 )
 def test_correcting_prewrite_rejection_allows_one_create(setup, status, detail):
@@ -226,13 +227,14 @@ def test_correcting_prewrite_rejection_allows_one_create(setup, status, detail):
     from src.providers.github_teams import HttpGitHubTeamsClient
 
     client, store, _, team = setup
+    wrong_org = isinstance(detail, dict) and detail["code"] == "organization_mismatch"
     allowed = False
     attempts = []
     creates = []
 
     def handle(request):
         body = json.loads(request.content)
-        assert body["organization_id"] == 123
+        assert body["organization_id"] == (456 if wrong_org and not allowed else 123)
         attempts.append(body["attempt_id"])
         if not allowed:
             return httpx.Response(status, json={"detail": detail})
@@ -244,7 +246,7 @@ def test_correcting_prewrite_rejection_allows_one_create(setup, status, detail):
     provider = HttpGitHubTeamsClient(
         url="https://connector.example",
         key="fake",
-        organization_id=123,
+        organization_id=456 if wrong_org else 123,
         client=httpx.Client(transport=httpx.MockTransport(handle)),
     )
     client.app.dependency_overrides[get_github_teams] = lambda: provider
@@ -253,6 +255,8 @@ def test_correcting_prewrite_rejection_allows_one_create(setup, status, detail):
     assert client.post(path, headers=headers, json={"mode": "provision"}).status_code in (409, 502)
     assert store.get_github_mapping(team.id).status == "retryable"
     allowed = True
+    provider.organization_id = 123
     assert client.post(path, headers=headers, json={"mode": "provision"}).status_code == 200
     assert client.post(path, headers=headers, json={"mode": "provision"}).status_code == 409
+    assert store.get_github_mapping(team.id).organization_id == 123
     assert len(creates) == 1 and len(set(attempts)) == 2

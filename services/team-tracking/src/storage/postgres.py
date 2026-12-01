@@ -902,11 +902,7 @@ class PostgresStorageAdapter:
                     .first()
                 )
                 if old is not None:
-                    if (
-                        old["status"] != "retryable"
-                        or int(old["organization_id"]) != organization_id
-                        or old["github_team_id"] is not None
-                    ):
+                    if old["status"] != "retryable" or old["github_team_id"] is not None:
                         raise ValueError("mapping_exists")
                     row = (
                         conn.execute(
@@ -914,6 +910,7 @@ class PostgresStorageAdapter:
                             .where(team_github_mappings.c.team_id == team_id)
                             .values(
                                 status="pending",
+                                organization_id=str(organization_id),
                                 github_team_id=str(github_team_id) if github_team_id else None,
                                 attempt_id=uuid4() if github_team_id is None else None,
                                 version=old["version"] + 1,
