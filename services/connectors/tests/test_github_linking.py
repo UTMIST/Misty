@@ -460,3 +460,31 @@ def test_upgrade_discards_legacy_pending_confirmation_safely(system):
     with pytest.raises(GitHubOAuthError, match="confirmation_expired"):
         service.confirm(person, "123", result["confirmation_code"])
     assert service.status(person, "123")["status"] == "reauthorization_required"
+
+
+@pytest.mark.parametrize("failed_status_cleanup", [False, True])
+def test_expired_confirmation_releases_identity_after_lost_directory_response(
+    system, monkeypatch, failed_status_cleanup
+):
+    service, provider, directory, now, path, key = system
+    first, second = str(uuid4()), str(uuid4())
+    pending = service.callback(begin(service, first), "code")
+    verify = directory.verify
+
+    def wrote_then_failed(*args, **kwargs):
+        verify(*args, **kwargs)
+        raise GitHubOAuthError("directory_unavailable")
+
+    monkeypatch.setattr(directory, "verify", wrote_then_failed)
+    with pytest.raises(GitHubOAuthError, match="directory_unavailable"):
+        service.confirm(first, "123", pending["confirmation_code"])
+    assert first in directory.records
+    now[0] += 301
+    if failed_status_cleanup:
+        directory.cleanup_failure = True
+        with pytest.raises(GitHubOAuthError, match="directory_unavailable"):
+            service.status(first, "123")
+        directory.cleanup_failure = False
+    monkeypatch.setattr(directory, "verify", verify)
+    assert link(service, second)["github_id"] == 77
+    assert first not in directory.records

@@ -76,6 +76,11 @@ class GitHubLinking:
         )
         if status != "unlinked" and self._has_verified_claim(row):
             result["github_id"] = row["github_id"]
+        elif row.get("github_id"):
+            # Keep a cleanup target without continuing to reserve the account.
+            result["cleanup_github_id"] = row["github_id"]
+        elif row.get("directory_cleanup_pending") and row.get("cleanup_github_id"):
+            result["cleanup_github_id"] = row["cleanup_github_id"]
         return result
 
     def _cleanup_directory(self, tx, person_id, row):
@@ -85,6 +90,7 @@ class GitHubLinking:
             for generation in self._generations(row):
                 self.directory.unlink(person_id, generation)
             row["directory_cleanup_pending"] = False
+            row.pop("cleanup_github_id", None)
             tx.set("person:" + person_id, row)
 
     def _retry_directory_cleanup(self, person_id):
@@ -142,17 +148,21 @@ class GitHubLinking:
             if old.get("github_id") and old["github_id"] != profile["github_id"]:
                 raise GitHubOAuthError("unlink_before_switching_accounts")
             for key in tx.keys("person:"):
+                other_person = key.split(":", 1)[1]
+                if other_person == person_id:
+                    continue
                 other = tx.get(key)
-                if (
-                    key != "person:" + person_id
-                    and other.get("github_id") == profile["github_id"]
-                    and not (
-                        other.get("status") == "awaiting_confirmation"
-                        and self._confirmation_expired(other)
-                        and not self._has_verified_claim(other)
-                    )
-                ):
-                    raise GitHubOAuthError("github_account_already_linked")
+                if other.get("github_id") == profile["github_id"]:
+                    if (
+                        other.get("status") != "awaiting_confirmation"
+                        or not self._confirmation_expired(other)
+                        or self._has_verified_claim(other)
+                    ):
+                        raise GitHubOAuthError("github_account_already_linked")
+                    other = self._terminal(other, "reauthorization_required")
+                if other.get("cleanup_github_id") == profile["github_id"]:
+                    # A timed-out confirmation may have written the directory identity.
+                    self._cleanup_directory(tx, other_person, other)
             self.directory.validate(person_id, discord_id)
             confirmation = secrets.token_urlsafe(24)
             link_generation = str(uuid4())
