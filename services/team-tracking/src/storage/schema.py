@@ -200,6 +200,7 @@ team_google_groups = Table(
 team_github_mappings = Table(
     "team_github_mappings",
     metadata,
+    Column("attempt_id", UUID(as_uuid=True), nullable=True),
     Column("team_id", UUID(as_uuid=True), ForeignKey("teams.id"), primary_key=True),
     Column("organization_id", Text, nullable=False),
     Column("github_team_id", Text, nullable=True),

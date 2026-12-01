@@ -9,6 +9,7 @@ class GitHubTeamMapping(BaseModel):
     model_config = ConfigDict(extra="forbid")
     team_id: UUID
     organization_id: int = Field(gt=0)
+    attempt_id: UUID | None = Field(default=None, exclude=True)
     github_team_id: int | None = Field(default=None, gt=0)
     slug: str | None = None
     name: str | None = None
@@ -46,5 +47,7 @@ class GitHubProviderError(Exception):
 class GitHubTeamsClient(Protocol):
     organization_id: int
 
-    def inspect(self, team_id: int) -> dict: ...
-    def provision(self, team_id: UUID, *, reconcile_only: bool) -> dict: ...
+    def inspect(self, team_id: int, *, organization_id: int) -> dict: ...
+    def provision(
+        self, team_id: UUID, *, organization_id: int, attempt_id: UUID, reconcile_only: bool
+    ) -> dict: ...

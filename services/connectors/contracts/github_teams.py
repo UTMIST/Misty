@@ -17,6 +17,8 @@ class GitHubTeam(BaseModel):
 class ProvisionTeam(BaseModel):
     model_config = ConfigDict(extra="forbid")
     misty_team_id: UUID
+    organization_id: int = Field(gt=0, strict=True)
+    attempt_id: UUID
     # Reconciliation is read-only after any uncertain creation. Never blind retry.
     reconcile_only: bool = False
 
@@ -30,5 +32,7 @@ class GitHubTeamError(Exception):
 
 
 class GitHubTeams(Protocol):
-    def inspect(self, team_id: int) -> GitHubTeam: ...
-    def provision(self, team_id: UUID, *, reconcile_only: bool) -> GitHubTeam: ...
+    def inspect(self, team_id: int, *, organization_id: int) -> GitHubTeam: ...
+    def provision(
+        self, team_id: UUID, *, organization_id: int, attempt_id: UUID, reconcile_only: bool
+    ) -> GitHubTeam: ...

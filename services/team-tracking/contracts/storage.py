@@ -291,6 +291,7 @@ class StorageAdapter(Protocol):
         slug: str,
         name: str,
         *,
+        attempt_id: UUID | None = None,
         actor: str,
     ) -> GitHubTeamMapping:
         """Complete pending reservation or refresh same identity. Unique even if inactive."""
