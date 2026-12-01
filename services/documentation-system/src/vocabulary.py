@@ -38,7 +38,9 @@ _TECHNICAL = [
 _TOKEN = regex.compile(
     r"[\p{L}\p{N}][\p{L}\p{N}\p{M}]*(?:(?:[-'’]|(?<=\d)[.,](?=\d))[\p{L}\p{N}][\p{L}\p{N}\p{M}]*)*"
 )
-_NUMBER = regex.compile(r"(?:\p{N}\p{M}*)+(?:[.,'’-](?:\p{N}\p{M}*)+)*(?:st|nd|rd|th)?")
+# Numeric_Type also covers ideographs such as 三, which are categorized as letters.
+_NUMERIC_PART = r"(?:[\p{N}\p{Numeric_Type=Numeric}]\p{M}*)+"
+_NUMBER = regex.compile(rf"{_NUMERIC_PART}(?:[.,'’-]{_NUMERIC_PART})*(?:st|nd|rd|th)?")
 # Prevent an unbroken ID or encoded blob spanning chunks from becoming a term.
 _MAX_TERM_CHARS = 256
 _RULE_VERSION = "2"
@@ -104,7 +106,6 @@ def rank_snapshot(
                 # NFKC can turn numeric characters such as Ⅷ into letters.
                 if (
                     len(key) > _MAX_TERM_CHARS
-                    or spelling.isnumeric()
                     or key in excluded
                     or _NUMBER.fullmatch(key)
                     or _NUMBER.fullmatch(spelling.casefold())
