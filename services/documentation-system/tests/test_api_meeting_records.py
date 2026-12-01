@@ -2,6 +2,7 @@ from datetime import timedelta
 from uuid import uuid4
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -11,6 +12,7 @@ from src.api.hashing import generate_key
 from src.api.routers.meeting_records import get_records
 from src.config import Settings
 from src.content import content_hash
+from src.fetch.meeting import HttpMeetingWriter
 from src.meeting_records import MeetingRecords
 from src.storage.in_memory import InMemoryStorageAdapter
 from tests.conftest import build_seed_sources
@@ -236,3 +238,63 @@ def test_peer_posts_between_delivery_read_and_versioned_write(flow, monkeypatch)
     assert reply.status_code == 200
     assert reply.json()["delivery_status"] == "posted"
     assert storage.get_meeting(record.meeting_id).discord_message_id == "peer"
+
+
+def test_malformed_create_receipt_retains_lease_and_prevents_second_create(flow):
+    client, records, _ = flow
+    creates = []
+
+    def connector(request):
+        if request.url.path.endswith("/search"):
+            return httpx.Response(200, json=[])
+        creates.append(request.url.path)
+        return httpx.Response(200, content=b"null")
+
+    with httpx.Client(transport=httpx.MockTransport(connector)) as transport:
+        records.writer = HttpMeetingWriter("http://fixture", "key", client=transport)
+        path = f"/meeting-records/{uuid4()}"
+        client.put(path, headers=AUTH, json=payload().model_dump(mode="json")).raise_for_status()
+        current = client.post(path + "/retry", headers=AUTH).json()
+        assert creates == ["/google/docs"]
+        assert current["persistence_status"] == "create_uncertain"
+
+
+def test_remove_requires_positive_connector_delete_receipt(flow):
+    client, records, _ = flow
+    path = f"/meeting-records/{uuid4()}"
+    client.put(path, headers=AUTH, json=payload().model_dump(mode="json")).raise_for_status()
+    replies = iter([{"status": "inaccessible"}, {"status": "deleted"}])
+
+    def connector(request):
+        if request.method == "DELETE":
+            return httpx.Response(200, json=next(replies))
+        return httpx.Response(200, json=[])
+
+    with httpx.Client(transport=httpx.MockTransport(connector)) as transport:
+        records.writer = HttpMeetingWriter("http://fixture", "key", client=transport)
+        response = client.post(path + "/remove", headers=AUTH).json()
+        assert response["persistence_status"] == "removing"
+        assert set(response["google_deletions"].values()) == {"pending"}
+        assert client.post(path + "/remove", headers=AUTH).json()["persistence_status"] == "removed"
+
+
+@pytest.mark.parametrize("receipt", [[], {"status": []}])
+def test_refetch_keeps_content_when_owner_status_receipt_is_malformed(flow, receipt):
+    client, records, _ = flow
+    record, _ = records.accept(uuid4(), payload(), actor="meeting")
+    records.advance(record.meeting_id)
+    doc_id = records.storage.get_meeting(record.meeting_id).doc_id
+
+    def connector(request):
+        if request.url.path.endswith("/status"):
+            return httpx.Response(200, json=receipt)
+        return httpx.Response(404, json={"detail": {"code": "google_404"}})
+
+    with httpx.Client(transport=httpx.MockTransport(connector)) as transport:
+        writer = HttpMeetingWriter("http://fixture", "key", client=transport)
+        client.app.dependency_overrides[get_fetchers] = lambda: SimpleNamespace(
+            meeting_writer=writer
+        )
+        assert client.post(f"/docs/{doc_id}/refetch", headers=AUTH).status_code == 502
+        assert records.storage.get_meeting(record.meeting_id).persistence_status == "inaccessible"
+        assert records.storage.get_doc_content(doc_id)

@@ -55,7 +55,7 @@ class HttpMeetingWriter:
             "",
             {k: str(v) if k in {"meeting_id", "attempt_id"} else v for k, v in body.items()},
         )
-        file_id = data.get("document_id")
+        file_id = data.get("document_id") if isinstance(data, dict) else None
         import re
 
         if not isinstance(file_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", file_id):
@@ -90,10 +90,13 @@ class HttpMeetingWriter:
             raise WriterError("invalid_fetch_response") from None
 
     def status(self, document_id):
-        state = self._call("GET", f"/{document_id}/status").get("status")
-        if state not in {"exists", "trashed", "deleted", "inaccessible"}:
+        data = self._call("GET", f"/{document_id}/status")
+        state = data.get("status") if isinstance(data, dict) else None
+        if state not in ("exists", "trashed", "deleted", "inaccessible"):
             raise WriterError("invalid_status_response")
         return state
 
     def delete(self, document_id):
-        self._call("DELETE", f"/{document_id}")
+        data = self._call("DELETE", f"/{document_id}")
+        if not isinstance(data, dict) or data.get("status") != "deleted":
+            raise WriterError("delete_unconfirmed", uncertain=True)

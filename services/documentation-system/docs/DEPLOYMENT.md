@@ -880,7 +880,9 @@ continues hourly for terminal records; investigate `reconcile_failed` and
 `removal_pending` by meeting ID. A Google 404 cannot confirm permanent deletion,
 so `delete_unconfirmed` remains pending for admin investigation. Cleanup retries
 pending `google_deletions` IDs even when the owner listing is empty, and the runner
-continues to report cleanup failure until acknowledgement. Historical confirmed
+continues to report cleanup failure until the connector returns its explicit
+`deleted` receipt. A malformed create receipt retains the create lease until
+reconciliation can search for the attempted document. Historical confirmed
 and pending IDs are also purged from the catalog when removal runs; old tombstones
 are repaired by their recurring reconciliation. After seven days in failed state,
 the pending transcript is cleared; the Discord PDF is the
