@@ -86,6 +86,8 @@ def railway_rows(args, start, end):
     )
     try:
         with build_opener(NoRedirect()).open(request, timeout=10) as response:
+            if response.status != 200:
+                raise ReadFailure("read_failed")
             data = response.read(MAX_BYTES + 1)
             if len(data) > MAX_BYTES:
                 raise ReadFailure("saturated")

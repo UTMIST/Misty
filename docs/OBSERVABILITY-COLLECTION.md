@@ -82,7 +82,7 @@ the reader can only detect expiration at its own retention floor.
 
 On saturation, reduce `--window-seconds` and then `--overlap-seconds` until the
 reader can certify a full page. A window with 200 or more source lines, a response
-over 8 MiB, an incomplete HTTP body, a timed-out request, invalid provider tags, repeated transport field names or a damaged transport file
+over 8 MiB, an HTTP status other than 200, an incomplete response body, a timed-out request, invalid provider tags, repeated transport field names or a damaged transport file
 preserves the last committed checkpoint, observations and summary. Errors update
 the source health independently. Overlapping live polls commit their receipts in short
 SQLite transactions after Railway responds. A late read can add evidence while

@@ -50,8 +50,8 @@ def outer(p):
     return dict(timestamp=TS, message=json.dumps(p))
 
 
-def http_response(body, framing=b""):
-    wire = b"HTTP/1.1 200 OK\r\n" + framing + b"\r\n" + body
+def http_response(body, framing=b"", *, status=b"200 OK"):
+    wire = b"HTTP/1.1 " + status + b"\r\n" + framing + b"\r\n" + body
     response = HTTPResponse(SimpleNamespace(makefile=lambda _: io.BytesIO(wire)))
     response.begin()
     return response
@@ -236,6 +236,9 @@ class CollectorTest(unittest.TestCase):
             later = NOW + timedelta(seconds=30)
             self.args.until = iso(later)
             for response in (
+                http_response(
+                    body, b"Content-Range: bytes 0-30/100\r\n", status=b"206 Partial Content"
+                ),
                 http_response(body, b"Content-Length: 100\r\n"),
                 http_response(b"5\r\nab", b"Transfer-Encoding: chunked\r\n"),
             ):
