@@ -224,4 +224,6 @@ The catalog reports when the document itself has been saved.
 The `meeting.speech_flush` span covers all speakers. A final flush timeout keeps
 the words received so far and records `timed_out`, including when the provider
 has already closed its output and its input is still closing at stop. A failed speaker takes
-precedence over a timeout when both happen. The report can still succeed.
+precedence over a timeout when both happen. Queued speech that a provider
+attempt failed to send makes the speaker flush fail, even after a successful
+reconnect. The report still includes any words already finalized.

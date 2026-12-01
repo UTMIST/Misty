@@ -215,6 +215,41 @@ def test_streaming_reopens_after_the_aws_stream_ends_and_offsets_word_times():
     asyncio.run(scenario())
 
 
+def test_stop_reports_failed_speech_when_final_connect_loses_the_only_chunk(monkeypatch):
+    from platform_auth import telemetry
+    from src.sessions import SessionRegistry
+    from tests.test_sessions import _make_deps, _pcm
+
+    class Offline:
+        calls = 0
+
+        async def start_stream_transcription(self, **kwargs):
+            self.calls += 1
+            raise ConnectionError("fixture provider unavailable")
+
+    events = []
+    monkeypatch.setenv("TELEMETRY_ENABLED", "true")
+    monkeypatch.setenv("TELEMETRY_ENV", "local")
+    monkeypatch.setattr(telemetry._emitter, "offer", events.append)
+
+    async def scenario():
+        client = Offline()
+        stream = create_transcription_stream("us-east-1", client=client)
+        session = SessionRegistry(_make_deps([stream])).create("fixture-session", "guild")
+        session.feed("fixture-speaker", "speaker", _pcm(20), ts_ms=0)
+        session.mark_audio_complete()
+        result = await session.stop()
+
+        assert client.calls == 1
+        assert stream._sent_bytes > 0 and stream._delivered_bytes == 0
+        assert result.audio_drain == "confirmed" and result.transcript == ""
+        ends = {e["operation"]: e["result"] for e in events if e["event_name"] == "end"}
+        assert ends["meeting.speech_flush"] == "failed"
+        assert ends["meeting.report"] == "success"
+
+    asyncio.run(scenario())
+
+
 def test_streaming_abort_is_sync_and_stops_the_stream():
     """discard() (abrupt WS drop) is synchronous and must still tear the AWS
     stream down rather than leaking it until its idle timeout."""
@@ -429,8 +464,9 @@ def test_a_transient_session_failure_does_not_disable_the_speaker():
 
         assert client.streams, "the pump gave up after one transient failure"
         delivered = [bytes(c) for c in client.streams[0].input_stream.sent_chunks]
-        assert b"b" * 640 in delivered, "audio after the blip never reached AWS"
+        assert delivered == [b"b" * 640]
         await stream.aclose()
+        assert stream.flush_outcome == "failed"  # The first chunk was lost.
 
     asyncio.run(scenario())
 

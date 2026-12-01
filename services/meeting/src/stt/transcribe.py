@@ -218,6 +218,10 @@ class _StreamingTranscription:
             except Exception as exc:  # noqa: BLE001 -- finalize must not raise
                 self.flush_outcome = "failed"
                 _logger.warning("transcription stream ended with an error: %s", exc)
+        # A failed provider attempt can discard queued PCM before the close
+        # sentinel arrives, even if a subsequent session flushes successfully.
+        if self._delivered_bytes < self._sent_bytes:
+            self.flush_outcome = "failed"
         return list(self._words)
 
     def abort(self) -> None:
