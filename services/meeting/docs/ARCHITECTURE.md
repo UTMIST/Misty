@@ -55,7 +55,7 @@ The original design buffered each speaker's PCM and re-transcribed the whole acc
 
 The current design opens **one persistent Transcribe stream per speaker** on their first frame and feeds it as audio arrives. Consequences, all of them load-bearing:
 
-- **Audio is sent exactly once and never replayed.** Each decoded PCM chunk goes straight to that speaker's stream and is dropped.
+- **Audio is sent exactly once and never replayed.** A connection retry or idle-session rollover carries the current unsent chunk forward. Once a send starts, even a lost acknowledgment cannot replay that chunk.
 - **`/transcript` is a free read.** It returns what the streams have already finalized — no AWS call, no cost, no latency. Poll it as often as you like.
 - **Nothing retains the audio**, because nothing needs to replay it.
 
@@ -205,7 +205,10 @@ checks in the [live verification checklist](../README.md#live-verification).
 `SessionRegistry` injects a `RecordHandoff` from `wiring.py`. Stop finalizes once
 and hands text/metadata to documentation-system before cleanup. The HTTP adapter
 owns a bounded in-memory retry task, protected from HTTP cancellation; it holds
-no audio. It acknowledges durability only after a 200/202 catalog response.
+no audio. The recovery deadline also bounds an in-flight retry. Shutdown cancels
+outstanding deliveries and releases their in-memory payloads. The adapter
+acknowledges durability only when a 200/202 catalog receipt identifies the
+submitted meeting and includes a recognized catalog persistence state.
 After that, Postgres and the catalog's hourly runner own recovery. See the
 [wire contract](API.md#durable-record-context) and
 [accepted crash window](../../../docs/MEETING-RECORDING.md#hand-off-and-retry-closes-the-stop-gap).
@@ -223,7 +226,7 @@ The catalog reports when the document itself has been saved.
 
 The `meeting.speech_flush` span covers all speakers. A final flush timeout keeps
 the words received so far and records `timed_out`, including when the provider
-has already closed its output and its input is still closing at stop. A failed speaker takes
+has already closed its output and its input is still closing at stop. The close deadline also covers queued audio and any audio write already waiting on the provider. A failed speaker takes
 precedence over a timeout when both happen. Queued speech that a provider
 attempt failed to send makes the speaker flush fail, even after a successful
 reconnect. The report still includes any words already finalized.

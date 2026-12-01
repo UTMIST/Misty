@@ -68,6 +68,7 @@ def test_network_failure_returns_pdf_status_and_retries_exact_payload(monkeypatc
     monkeypatch.setattr(telemetry, "_emitter", SimpleNamespace(offer=events.append))
 
     async def scenario():
+        meeting_id = str(uuid4())
         calls = []
         headers = []
         clock = [0]
@@ -82,7 +83,12 @@ def test_network_failure_returns_pdf_status_and_retries_exact_payload(monkeypatc
             if len(calls) == 1:
                 return httpx.Response(503)
             return httpx.Response(
-                202, json={"persistence_status": "pending", "audience_team_ids": []}
+                202,
+                json={
+                    "meeting_id": meeting_id,
+                    "persistence_status": "pending",
+                    "audience_team_ids": [],
+                },
             )
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
@@ -90,7 +96,7 @@ def test_network_failure_returns_pdf_status_and_retries_exact_payload(monkeypatc
                 "http://catalog", "key", 30, client=client, sleep=sleep, monotonic=lambda: clock[0]
             )
             with telemetry.span("meeting.finalize", service="meeting") as root:
-                result = await handoff.submit("id", {"transcript": "private"})
+                result = await handoff.submit(meeting_id, {"transcript": "private"})
             assert result.status == "handoff_pending"
             await asyncio.gather(*handoff.tasks)
             assert len(calls) == 2 and calls[0] == calls[1]
@@ -144,5 +150,91 @@ def test_invalid_start_time_fails_before_paid_work():
         with pytest.raises(ValueError):
             await session.stop(record=context)
         assert not session._stop_requested
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "receipt",
+    [
+        {},
+        {"meeting_id": None},
+        {"meeting_id": str(uuid4())},
+        {"persistence_status": "handoff_pending"},
+    ],
+)
+def test_handoff_requires_receipt_for_submitted_meeting(receipt):
+    async def scenario():
+        meeting_id = str(uuid4())
+        calls = []
+        release = asyncio.Event()
+
+        async def handle(request):
+            calls.append((request.url, request.content))
+            body = {"persistence_status": "saved", "doc_url": "wrong-document", **receipt}
+            if "persistence_status" in receipt:
+                body["meeting_id"] = meeting_id
+            if len(calls) > 1:
+                body = {"meeting_id": meeting_id, "persistence_status": "pending"}
+            return httpx.Response(200, json=body)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            handoff = HttpRecordHandoff(
+                "http://catalog", "key", 30, client=client, sleep=lambda _: release.wait()
+            )
+            requested = meeting_id.upper()
+            result = await handoff.submit(requested, {"transcript": "private"})
+            assert result.status == "handoff_pending" and result.doc_url is None
+            assert requested in handoff.pending
+            release.set()
+            await asyncio.wait_for(asyncio.gather(*handoff.tasks), 1)
+            assert len(calls) == 2 and calls[0] == calls[1]
+            assert not handoff.pending
+
+    asyncio.run(scenario())
+
+
+def test_close_releases_payload_during_initial_delivery():
+    async def scenario():
+        entered = asyncio.Event()
+
+        async def handle(request):
+            entered.set()
+            await asyncio.Future()
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            handoff = HttpRecordHandoff("http://catalog", "key", 30, client=client)
+            caller = asyncio.create_task(handoff.submit(str(uuid4()), {"transcript": "private"}))
+            await entered.wait()
+            await handoff.close()
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+            assert not handoff.tasks
+            assert not handoff.pending
+
+    asyncio.run(scenario())
+
+
+def test_hold_expiry_cancels_stalled_retry(caplog):
+    async def scenario():
+        attempts = 0
+
+        async def handle(request):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                return httpx.Response(503)
+            await asyncio.Future()
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            handoff = HttpRecordHandoff(
+                "http://catalog", "key", 0.05, client=client, sleep=lambda _: asyncio.sleep(0)
+            )
+            result = await handoff.submit(str(uuid4()), {"transcript": "private"})
+            assert result.status == "handoff_pending"
+            _, running = await asyncio.wait(handoff.tasks, timeout=1)
+            assert not running and attempts == 2
+            assert not handoff.pending
+            assert "meeting.record_handoff_failed" in caplog.text
 
     asyncio.run(scenario())

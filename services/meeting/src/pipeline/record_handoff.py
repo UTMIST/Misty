@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import time
+from uuid import UUID
 
 import httpx
 from platform_auth.telemetry import span, trace_headers
@@ -10,6 +11,23 @@ from platform_auth.telemetry import span, trace_headers
 from src.contracts import RecordResult
 
 logger = logging.getLogger("meeting.audit")
+
+
+# States persisted by documentation-system. handoff_pending is local to meeting.
+CATALOG_STATES = frozenset(
+    {
+        "pending",
+        "creating",
+        "create_uncertain",
+        "doc_created",
+        "shared",
+        "saved",
+        "failed",
+        "inaccessible",
+        "removing",
+        "removed",
+    }
+)
 
 
 class HttpRecordHandoff:
@@ -53,8 +71,14 @@ class HttpRecordHandoff:
                 if response.status_code not in {200, 202}:
                     return None
                 body = response.json()
+                receipt_id = body["meeting_id"]
+                if not isinstance(receipt_id, str) or UUID(receipt_id) != UUID(meeting_id):
+                    return None
+                status = body["persistence_status"]
+                if status not in CATALOG_STATES:
+                    return None
                 return RecordResult(
-                    status=body["persistence_status"],
+                    status=status,
                     doc_url=body.get("doc_url"),
                     admin_only=not body.get("audience_team_ids"),
                 )
@@ -97,9 +121,15 @@ class HttpRecordHandoff:
         try:
             while self.monotonic() < until:
                 await self.sleep(min(delay, max(0, until - self.monotonic())))
-                if self.monotonic() >= until:
+                remaining = until - self.monotonic()
+                if remaining <= 0:
                     break
-                if await self._put(meeting_id, payload) is not None:
+                try:
+                    async with asyncio.timeout(remaining):
+                        result = await self._put(meeting_id, payload)
+                except TimeoutError:
+                    break
+                if result is not None:
                     recovery.outcome("confirmed")
                     logger.info("meeting.record_handoff_saved meeting_id=%s", meeting_id)
                     return
@@ -113,3 +143,4 @@ class HttpRecordHandoff:
         for task in list(self.tasks):
             task.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
+        self.pending.clear()
