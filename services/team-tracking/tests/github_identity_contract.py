@@ -55,19 +55,40 @@ def check_github_identity_contract(store):
         == 77
     )
 
-    store.unlink_verified_github(other.id, generation=generation, actor="connector")
-    assert (
+    with pytest.raises(ValueError, match="github_generation_retired"):
         store.set_verified_github(
-            person.id, "123", 88, "switched", generation=generation, actor="connector"
-        ).github_id
-        == 88
-    )
+            person.id, "123", 77, "too-late", generation=generation, actor="delayed-write"
+        )
 
-    # An old timed-out DELETE must not clear a replacement, even after reconnecting
-    # to the same GitHub account. Both adapters run this assertion.
+    store.unlink_verified_github(other.id, generation=generation, actor="connector")
     newer = uuid4()
-    store.set_verified_github(person.id, "123", 88, "switched", generation=newer, actor="connector")
+    store.set_verified_github(
+        person.id, "123", 77, "reconnected", generation=newer, actor="connector"
+    )
+    with pytest.raises(ValueError, match="github_generation_retired"):
+        store.set_verified_github(
+            person.id, "123", 77, "stale", generation=generation, actor="delayed-write"
+        )
     store.unlink_verified_github(person.id, generation=generation, actor="delayed-delete")
     assert store.get_verified_github(person.id).generation == newer
-    store.unlink_verified_github(person.id, generation=newer, actor="connector")
+
+    replacement = uuid4()
+    store.set_verified_github(
+        person.id, "123", 77, "replacement", generation=replacement, actor="connector"
+    )
+    with pytest.raises(ValueError, match="github_generation_retired"):
+        store.set_verified_github(
+            person.id, "123", 77, "stale", generation=newer, actor="delayed-write"
+        )
+    store.unlink_verified_github(person.id, generation=newer, actor="delayed-delete")
+    assert store.get_verified_github(person.id).generation == replacement
+
+    # Cleanup can arrive before the first verification write for a generation.
+    never_written = uuid4()
+    store.unlink_verified_github(person.id, generation=never_written, actor="connector")
+    with pytest.raises(ValueError, match="github_generation_retired"):
+        store.set_verified_github(
+            person.id, "123", 77, "stale", generation=never_written, actor="delayed-write"
+        )
+    store.unlink_verified_github(person.id, generation=replacement, actor="connector")
     assert store.get_verified_github(person.id) is None

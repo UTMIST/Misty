@@ -643,7 +643,7 @@ endpoint is exposed.
 
 ## Verified GitHub linking (#406)
 
-Apply directory migrations 013 and 014 with linking stopped and old workers
+Apply directory migrations 013 through 015 with linking stopped and old workers
 drained; deploy the generation-aware directory and connector together. Attach a connector-owned persistent
 volume, provision its encryption key and GitHub App OAuth credentials, then enable
 linking and register `/github`. Expose only the fixed callback and signed webhook

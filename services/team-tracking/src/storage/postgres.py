@@ -1,5 +1,5 @@
 from contracts.github_identity import VerifiedGitHubIdentity
-from src.storage.schema import verified_github_identities
+from src.storage.schema import retired_github_generations, verified_github_identities
 from contracts.github import GitHubTeamMapping
 from src.storage.schema import team_github_mappings
 from collections.abc import Iterator
@@ -1063,6 +1063,14 @@ class PostgresStorageAdapter:
                 ).first()
                 if not person or not person.active or not owner or owner.person_id != person_id:
                     raise ValueError("identity_binding_changed")
+                retired = conn.execute(
+                    select(retired_github_generations.c.generation).where(
+                        retired_github_generations.c.person_id == person_id,
+                        retired_github_generations.c.generation == generation,
+                    )
+                ).first()
+                if retired:
+                    raise ValueError("github_generation_retired")
                 old = conn.execute(
                     select(verified_github_identities)
                     .where(verified_github_identities.c.person_id == person_id)
@@ -1070,6 +1078,8 @@ class PostgresStorageAdapter:
                 ).first()
                 if old and old.github_id is not None and int(old.github_id) != github_id:
                     raise ValueError("unlink_before_switching_accounts")
+                if old and old.generation != generation:
+                    self._retire_github_generation(conn, person_id, old.generation)
                 row = (
                     conn.execute(
                         pg_insert(verified_github_identities)
@@ -1099,8 +1109,23 @@ class PostgresStorageAdapter:
         except IntegrityError:
             raise ValueError("github_account_already_linked") from None
 
+    @staticmethod
+    def _retire_github_generation(conn, person_id, generation):
+        conn.execute(
+            pg_insert(retired_github_generations)
+            .values(person_id=person_id, generation=generation)
+            .on_conflict_do_nothing()
+        )
+
     def unlink_verified_github(self, person_id, *, generation, actor):
         with self._engine.begin() as conn:
+            # Use the same lock as verification, including when no identity exists yet.
+            person = conn.execute(
+                select(people.c.id).where(people.c.id == person_id).with_for_update()
+            ).first()
+            if person is None:
+                return
+            self._retire_github_generation(conn, person_id, generation)
             conn.execute(
                 update(verified_github_identities)
                 .where(verified_github_identities.c.person_id == person_id)

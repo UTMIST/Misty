@@ -32,7 +32,10 @@ Directory PUT is strict `{discord_id,github_id,login,generation}`. `generation` 
 connector-issued UUID for this authorization. GET includes it; DELETE requires
 `?generation=<uuid>` and clears only that generation. A delayed DELETE for an
 older link returns 204 without changing its replacement. Missing or malformed
-generations are 422, before storage is touched. The directory verifies
+generations are 422, before storage is touched. Unlink and replacement permanently
+retire the old generation. Cleanup can also retire a generation before its first
+verification write arrives. A delayed PUT for a retired generation receives 409.
+The directory verifies
 that the active person still owns the current Discord identifier. Duplicate
 numeric accounts across people conflict, even after a login rename; an existing
 verified ID can only change after explicit unlink. Reconnect may update a login
@@ -55,10 +58,9 @@ The verification scope must not be granted to the ordinary bot/model consumer.
 ## Deployment and credential store decision
 
 The account-linking branch includes the managed-team branch. Apply directory
-migration 012 (team mappings), then 013 (verified identities) and 014 (generation
-fences) before enabling
-connectors and configuring the bot. The linear migration history contains no
-duplicate revision IDs.
+migrations 012 through 015 before enabling connectors and configuring the bot.
+Migration 015 remembers retired generations and backfills identities that were
+already unlinked.
 
 The chosen store is SQLite owned exclusively by connectors on its own volume,
 with Fernet authenticated encryption of each JSON record (tokens and PKCE state).
@@ -154,10 +156,10 @@ be enabled. Playground reset clears its simulated links; no GitHub settings or
 credentials are needed for it.
 
 For upgrades, stop linking and all old connector workers first, back up the
-vault/directory, apply migration 014, and deploy the generation-aware directory
+vault/directory, apply migrations 014 and 015, and deploy the generation-aware directory
 and connector together before resuming. The migration gives existing rows the
 all-zero legacy UUID; legacy vault rows use that same fence until a new OAuth
 confirmation writes a fresh UUID. Legacy unconfirmed completion codes are
-invalidated on use; those members must start OAuth again. Never run the old unconditional-delete client
-alongside this version. Rolling back 014 removes the fence: disable linking and
-drain workers before downgrading, then revoke/reconcile links before re-enabling.
+invalidated on use. Those members must start OAuth again. Disable linking and
+drain workers before downgrading 015, which removes retired-generation history.
+Revoke or reconcile affected links before re-enabling.
