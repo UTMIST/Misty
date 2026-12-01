@@ -72,7 +72,10 @@ export async function previewMeetingDelivery(scenario) {
       },
     },
     makeRecorder: () => ({ start: async () => {}, stop: async () => {} }),
-    poster: async () => messages.push({ content: '[Simulated existing PDF attachment]' }),
+    poster: async () => {
+      messages.push({ content: '[Simulated existing PDF attachment]' });
+      return { status: 'posted' };
+    },
     notify: async ({ content }) => messages.push({ content }),
     deliverRecord: delivery.deliver,
   });

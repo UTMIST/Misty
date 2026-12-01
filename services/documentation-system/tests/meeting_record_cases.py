@@ -1036,8 +1036,10 @@ class MeetingRecordCases:
         )
         assert len(writer.created) == 1
 
-    def test_uncertain_create_is_found_after_lease_without_duplicate(self, flow):
+    @pytest.mark.parametrize("max_attempts", [1, 8])
+    def test_uncertain_create_is_found_after_lease_without_duplicate(self, flow, max_attempts):
         records, writer, clock, original = flow
+        records.settings.meeting_record_max_attempts = max_attempts
         writer.fail = "create"
         records.advance(original.meeting_id)
         r = records.storage.get_meeting(original.meeting_id)
@@ -1048,6 +1050,60 @@ class MeetingRecordCases:
         clock[0] += timedelta(minutes=11)
         records.advance(r.meeting_id)
         assert records.storage.get_meeting(r.meeting_id).persistence_status == "saved"
+        assert len(writer.created) == 1
+
+    def test_last_attempt_resumes_after_canonical_id_commits_without_ack(self, flow, monkeypatch):
+        records, writer, clock, record = flow
+        records.settings.meeting_record_max_attempts = 1
+        change = records.storage.change_meeting
+
+        def lose_ack(record, values, **kwargs):
+            updated = change(record, values, **kwargs)
+            if "google_document_id" in values:
+                raise OSError("database response lost after commit")
+            return updated
+
+        with monkeypatch.context() as patch:
+            patch.setattr(records.storage, "change_meeting", lose_ack)
+            records.advance(record.meeting_id)
+        current = records.storage.get_meeting(record.meeting_id)
+        assert current.google_document_id == "doc0" and current.pending_payload is None
+        clock[0] += timedelta(minutes=11)
+        records.retry_due(1)
+        current = records.storage.get_meeting(record.meeting_id)
+        assert current.persistence_status == "saved"
+        assert current.attempts == len(writer.created) == 1
+
+    @pytest.mark.parametrize("visible", [True, False])
+    @pytest.mark.parametrize("max_attempts", [1, 2])
+    def test_final_create_recovery_waits_for_complete_search(
+        self, flow, monkeypatch, visible, max_attempts
+    ):
+        records, writer, clock, record = flow
+        records.settings.meeting_record_max_attempts = max_attempts
+        writer.fail = "create"
+        records.advance(record.meeting_id)
+        # A restarted worker can also find a claim whose owner never recorded
+        # the timeout. It has exactly the same uncertainty about Drive.
+        current = records.storage.get_meeting(record.meeting_id)
+        records._change(current, persistence_status="creating")
+        if not visible:
+            writer.docs.clear()
+        clock[0] += timedelta(minutes=11)
+
+        def unavailable(_meeting_id):
+            raise WriterError("incomplete_search")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(writer, "search", unavailable)
+            records.retry_due(1)
+        current = records.storage.get_meeting(record.meeting_id)
+        assert current.persistence_status == "create_uncertain" and current.attempts == max_attempts
+        clock[0] += timedelta(minutes=11)
+        records.retry_due(1)
+        current = records.storage.get_meeting(record.meeting_id)
+        assert current.persistence_status == ("saved" if visible else "failed")
+        assert current.attempts == max_attempts
         assert len(writer.created) == 1
 
     def test_late_creation_cannot_replace_saved_canonical(self, flow):

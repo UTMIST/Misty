@@ -246,36 +246,50 @@ class MeetingRecords:
                 with self._worker_span("catalog.advance", r):
                     self._index(r)
             return
-        if r.attempts >= self.settings.meeting_record_max_attempts and not explicit:
+        at_limit = r.attempts >= self.settings.meeting_record_max_attempts and not explicit
+        # Finish an interrupted final attempt from its durable checkpoint.
+        # The attempt limit still forbids issuing another Drive create.
+        recover_only = at_limit and r.persistence_status in {
+            "creating",
+            "create_uncertain",
+            "doc_created",
+            "shared",
+        }
+        if at_limit and not recover_only:
             with self._worker_span("catalog.advance", r) as call:
                 updated = self._change(
                     r, persistence_status="failed", last_error="attempt_limit", failed_at=self.now()
                 )
                 call.outcome("save_failed" if updated else "unknown")
             return
+        recovering_create = r.persistence_status in {"creating", "create_uncertain"}
         r = self._change(
             r,
             create_attempt_id=uuid4(),
             create_lease_until=now + timedelta(seconds=self.settings.meeting_doc_create_lease_s),
             persistence_status="creating" if not r.google_document_id else "doc_created",
-            attempts=r.attempts + 1,
+            attempts=r.attempts if recover_only else r.attempts + 1,
             next_reconcile_at=now + timedelta(hours=1),
         )
         if r is None:
             return
         with self._worker_span("catalog.advance", r) as call:
-            self._advance_claimed(r, call)
+            self._advance_claimed(
+                r, call, recover_only=recover_only, recovering_create=recovering_create
+            )
 
-    def _advance_claimed(self, r, call):
+    def _advance_claimed(self, r, call, *, recover_only, recovering_create):
         meeting_id = r.meeting_id
         call.outcome("unknown")  # A competing lease can fence this worker.
         creating = not r.google_document_id
+        search_pending = recovering_create and creating
         cataloged = False
         try:
             if creating:
                 matches = self._writer_call(
                     "catalog.writer_search", self.writer.search, r.meeting_id
                 )
+                search_pending = False
                 if not self._owns(r):
                     return
                 matches = [f for f in matches if f.document_id not in r.google_deletions]
@@ -285,6 +299,8 @@ class MeetingRecords:
                 )
                 if candidates:
                     r = self._adopt(r, candidates[0].document_id)
+                elif recover_only:
+                    raise WriterError("attempt_limit")
                 elif matches:
                     raise WriterError("trashed_matches_require_admin")
                 elif not r.pending_payload:
@@ -342,13 +358,23 @@ class MeetingRecords:
             if exc.code == "unexpected_acl" and r.google_document_id:
                 self.remove(r.meeting_id, actor="security:unexpected_acl")
             else:
-                self._failure(r, exc, call, creating=creating)
+                self._failure(
+                    r,
+                    WriterError(exc.code, uncertain=True) if search_pending else exc,
+                    call,
+                    creating=creating,
+                )
         except Exception:
             if not cataloged:
                 call.outcome("failed")
             # Includes catalog/directory failures. The ID and pending state are
             # already durable. Never include exceptions containing private data.
-            self._failure(r, WriterError("persistence_unavailable"), call, creating=creating)
+            self._failure(
+                r,
+                WriterError("persistence_unavailable", uncertain=creating),
+                call,
+                creating=creating,
+            )
         finally:
             current = self.storage.get_meeting(meeting_id)
             if (

@@ -3,8 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { meetingFilename } from './meetingFilename.js';
 import {
   meetingRecordNotice,
-  PDF_DELIVERY_UNCONFIRMED,
-  PDF_UNAVAILABLE,
+  pdfDeliveryNotices,
+  unconfirmedStopNotice,
 } from '../messages/meeting.js';
 
 // Per-guild live-meeting lifecycle. Pure orchestration: all collaborators
@@ -149,29 +149,7 @@ export function createMeetingSurface({
       // would double-post the minutes.
       if (sessions.get(guildId)?.sessionId !== sessionId) return;
 
-      const result = await stop(guildId, 'capture.stream_lost').catch((err) => {
-        console.error(`meetingSurface: salvage finalize failed for guild ${guildId}:`, err);
-        return { status: 'error' };
-      });
-      if (result?.status === 'stopped' || result?.status === 'start-interrupted') return;
-
-      // stop() has already deregistered the session and closed the stream, so
-      // teardown()'s owner guard would no-op here -- do the two things it would
-      // have done. recorder.stop() is idempotent, and stop() skips it if the
-      // finalize threw first, so this is what keeps us out of the voice channel.
-      tornDown = true;
-      try {
-        if (recorder) await recorder.stop();
-      } catch (err) {
-        console.error(
-          `meetingSurface: error stopping recorder after failed salvage for guild ${guildId}:`,
-          err,
-        );
-      }
-      await notify({
-        channel: textChannel,
-        content: `⚠️ The recording stopped unexpectedly (${reason}) and the minutes could not be recovered.`,
-      }).catch((err) => console.error('meetingSurface: salvage notify failed:', err));
+      await stop(guildId, 'capture.stream_lost');
     };
 
     stream = meetingClient.openStream(sessionId, {
@@ -345,11 +323,20 @@ export function createMeetingSurface({
         draining.delete(guildId);
       }
     }
+    async function closeStream() {
+      try {
+        await stream.close();
+      } catch {
+        console.warn('Could not close the recording stream');
+      }
+    }
     if (session.phase !== 'capturing') {
       try {
         if (session.phase === 'joining') await releaseVoice();
+      } catch {
+        console.warn('Could not cleanly stop the interrupted voice join');
       } finally {
-        await stream.close();
+        await closeStream();
       }
       return { status: 'start-interrupted' };
     }
@@ -375,32 +362,31 @@ export function createMeetingSurface({
       }
     }
 
+    async function pdfProblem(pdfDelivery) {
+      if (reason !== 'capture.stop_requested') {
+        await notify({ channel: textChannel, content: pdfDeliveryNotices[pdfDelivery] }).catch(() =>
+          console.warn('Could not deliver PDF status notice'),
+        );
+      }
+      return { status: 'stopped', pdfDelivery };
+    }
+
     async function deliverPdf(report) {
-      if (report.record && report.pdf_b64 === '') {
+      if (report.pdf_b64 === '') {
         trace?.mark('pdf.error');
-        if (reason !== 'capture.stop_requested') {
-          await notify({ channel: textChannel, content: PDF_UNAVAILABLE }).catch(() =>
-            console.warn('Could not deliver PDF status notice'),
-          );
-        }
-        return { status: 'stopped', pdfDelivery: 'unavailable' };
+        return pdfProblem('unavailable');
       }
       trace?.mark('pdf.posting');
       let pdf;
       try {
         pdf = await poster({ channel: textChannel, report, requesterId, name, startedAt });
-      } catch (error) {
+      } catch {
         trace?.mark('pdf.error');
-        throw error;
+        return pdfProblem('failed');
       }
-      if (pdf?.status === 'uncertain') {
+      if (pdf?.status !== 'posted') {
         trace?.mark('pdf.uncertain');
-        if (reason !== 'capture.stop_requested') {
-          await notify({ channel: textChannel, content: PDF_DELIVERY_UNCONFIRMED }).catch(() =>
-            console.warn('Could not deliver PDF status notice'),
-          );
-        }
-        return { status: 'stopped', pdfDelivery: 'uncertain' };
+        return pdfProblem('uncertain');
       }
       trace?.mark('pdf.posted');
       return { status: 'stopped' };
@@ -458,16 +444,16 @@ export function createMeetingSurface({
       return pdf.value;
     } catch (err) {
       console.error(`meetingSurface: error stopping meeting for guild ${guildId}:`, err);
+      if (reason !== 'capture.stop_requested') {
+        await notify({ channel: textChannel, content: unconfirmedStopNotice(sessionId) }).catch(
+          () => console.warn('Could not deliver recording status notice'),
+        );
+      }
       return { status: 'error' };
     } finally {
       // Close regardless of outcome so a failed recorder.stop()/finalize
       // never leaves the WS connected to the meeting service.
-      await Promise.resolve(stream.close()).catch((closeErr) => {
-        console.error(
-          `meetingSurface: error closing stream during stop for guild ${guildId}:`,
-          closeErr,
-        );
-      });
+      await closeStream();
     }
   }
 

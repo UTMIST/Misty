@@ -1,4 +1,4 @@
-import { PDF_DELIVERY_UNCONFIRMED, PDF_UNAVAILABLE } from '../../messages/meeting.js';
+import { pdfDeliveryNotices, unconfirmedStopNotice } from '../../messages/meeting.js';
 import { MessageFlags } from 'discord.js';
 import { authMessages } from '../../messages/auth.js';
 import { renderRecordingAnnouncement } from '../../messages/helperActions.js';
@@ -316,17 +316,14 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
         active ? 'The recording already ended — nothing to stop.' : noRecordingMessage(request),
       );
     } else if (result.status === 'error') {
-      await reply(
-        `Something went wrong stopping the recording in ${describeVoiceChannel(active?.voiceChannel)}. Please try again.`,
-      );
+      await reply(unconfirmedStopNotice(active?.sessionId));
     } else if (result.status === 'start-interrupted') {
       await reply('Recording stopped before capture began.');
     } else if (
       result.status === 'stopped' &&
-      ['uncertain', 'unavailable'].includes(result.pdfDelivery)
+      Object.hasOwn(pdfDeliveryNotices, result.pdfDelivery)
     ) {
-      const message =
-        result.pdfDelivery === 'unavailable' ? PDF_UNAVAILABLE : PDF_DELIVERY_UNCONFIRMED;
+      const message = pdfDeliveryNotices[result.pdfDelivery];
       await reply(message, active?.textChannelId === request.textChannel?.id ? message : null);
     } else if (result.status === 'stopped') {
       await reply(

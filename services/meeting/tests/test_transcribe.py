@@ -3,6 +3,7 @@
 import asyncio
 
 import pytest
+from amazon_transcribe.exceptions import BadRequestException, ServiceUnavailableException
 from amazon_transcribe.model import Alternative, Item, Result, Transcript, TranscriptEvent
 
 from src.stt.transcribe import create_transcription_stream
@@ -479,7 +480,11 @@ def test_a_transient_session_failure_does_not_disable_the_speaker(ambiguous_send
         assert client.streams, "the pump gave up after one transient failure"
         delivered = [c for session in client.streams for c in session.input_stream.sent_chunks]
         assert delivered == [b"a" * 640, b"b" * 640]
-        await stream.aclose()
+        client.streams[-1].output_stream.push(_final_event())
+        words = await stream.aclose()
+        # A connect rejection preserves the first chunk for this stream. A
+        # lost send receipt consumes its 20 ms slot in the speaker timeline.
+        assert words[0]["start_ms"] == (120 if ambiguous_send else 100)
         assert stream.flush_outcome == ("failed" if ambiguous_send else "success")
 
     asyncio.run(scenario())
@@ -781,6 +786,58 @@ class _IdlingClient:
         stream = _RaisingStream()
         self.streams.append(stream)
         return stream
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        (ServiceUnavailableException("provider unavailable"), "failed"),
+        (
+            BadRequestException(
+                "Your request timed out because no new audio was received for 15 seconds."
+            ),
+            "success",
+        ),
+    ],
+)
+def test_output_error_after_audio_ack_survives_session_rollover(failure, expected):
+    async def scenario():
+        client = _IdlingClient()
+        stream = create_transcription_stream(region="us-east-1", client=client)
+        stream.start()
+        stream.send(b"first")
+        await drain(stream)
+        client.streams[0].output_stream.raise_next(failure)
+        stream.send(b"later")
+        await drain(stream)
+        current = client.streams[1]
+        current.output_stream.push(_final_event())
+        current.output_stream.finish()
+        words = await stream.aclose()
+        assert [word["text"] for word in words] == ["hello", "world"]
+        assert [s.input_stream.sent_chunks for s in client.streams] == [[b"first"], [b"later"]]
+        assert stream.flush_outcome == expected
+
+    asyncio.run(scenario())
+
+
+def test_idle_rollover_while_collecting_final_results_is_clean():
+    async def scenario():
+        client = _IdlingClient()
+        stream = create_transcription_stream(region="us-east-1", client=client)
+        stream.start()
+        stream.send(b"first")
+        await drain(stream)
+        current = client.streams[0]
+
+        async def end_stream():
+            current.output_stream.raise_next(BadRequestException("no new audio was received"))
+
+        current.input_stream.end_stream = end_stream
+        await stream.aclose()
+        assert stream.flush_outcome == "success"
+
+    asyncio.run(scenario())
 
 
 def test_repeated_aws_idle_timeouts_do_not_disable_a_speaker():

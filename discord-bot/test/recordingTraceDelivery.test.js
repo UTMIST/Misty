@@ -78,7 +78,7 @@ test('a synthetic recording preserves its class and trace through detached stop,
     genId: () => id,
     beginTrace,
     deliverRecord: immediate.deliver,
-    poster: async () => {},
+    poster: async () => ({ status: 'posted' }),
     meetingClient: { ...meeting, openStream: () => ({ endAudio() {}, close() {} }) },
     makeRecorder: () => ({ start: async () => {}, stop: async () => {} }),
   });

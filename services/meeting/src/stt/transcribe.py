@@ -13,6 +13,8 @@ import asyncio
 import contextlib
 import logging
 
+from amazon_transcribe.exceptions import BadRequestException
+
 LANGUAGE_CODE = "en-US"
 MEDIA_ENCODING = "pcm"
 PRONUNCIATION_ITEM_TYPE = "pronunciation"
@@ -95,6 +97,7 @@ class _StreamingTranscription:
         # what send() accepted; ``_delivered_bytes`` what actually reached AWS).
         self._sent_bytes = 0
         self._delivered_bytes = 0
+        self._attempted_bytes = 0
 
     def _resolve_client(self):
         if self._client is None:
@@ -263,16 +266,10 @@ class _StreamingTranscription:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 -- a dead stream must not kill the meeting
-                # A session that ACCEPTED audio and then raised is not a
-                # failure: that is how AWS ends an idle session. Transcribe
-                # surfaces "no new audio was received for 15 seconds" by raising
-                # out of the output stream rather than closing it, and because
-                # this design only ever sends speech (silence is never
-                # buffered), every pause longer than that ends a session exactly
-                # this way. Counting them meant a participant who paused three
-                # times was dropped for the REST of the meeting -- their opening
-                # remarks transcribed and nothing after.
+                # Keep capturing after rollover. An input acknowledgment proves
+                # AWS received these bytes, even if its result stream later failed.
                 if self._delivered_bytes > delivered_before:
+                    self.flush_outcome = "failed"
                     _logger.debug("Transcribe session ended after delivering audio: %s", exc)
                     failures = 0
                     continue
@@ -334,6 +331,11 @@ class _StreamingTranscription:
             self.flush_outcome = "failed"
             _logger.warning("failed to flush final Transcribe results")
 
+    async def _send_chunk(self, stream, chunk):
+        self._attempted_bytes += len(chunk)
+        await stream.input_stream.send_audio_event(audio_chunk=chunk)
+        self._delivered_bytes += len(chunk)
+
     async def _run_session(self, pending: list[bytes]) -> bool:
         """Run ONE AWS streaming session until it ends, feeding it queued audio.
 
@@ -342,10 +344,9 @@ class _StreamingTranscription:
         caller reopens when the speaker next talks.
         """
         client = self._resolve_client()
-        # Offset = audio already DELIVERED to earlier AWS sessions. Not
-        # ``_sent_bytes``, which also counts audio still sitting in the queue
-        # and about to go through THIS session at its own relative time zero.
-        sent_bytes_at_stream_start = self._delivered_bytes
+        # A failed send consumes its slot in the source audio timeline. Queued
+        # or carried chunks still belong to this or a later provider session.
+        offset_ms = self._attempted_bytes // self._bytes_per_ms
         stream = await asyncio.wait_for(
             client.start_stream_transcription(
                 language_code=LANGUAGE_CODE,
@@ -354,18 +355,23 @@ class _StreamingTranscription:
             ),
             SESSION_CONNECT_TIMEOUT_S,
         )
-        offset_ms = sent_bytes_at_stream_start // self._bytes_per_ms
 
         async def consume() -> None:
-            async for event in stream.output_stream:
-                transcript = getattr(event, "transcript", None)
-                if transcript is None:
-                    continue
-                for result in transcript.results or []:
-                    # Partials get revised; only finals may reach the transcript.
-                    if result.is_partial:
+            try:
+                async for event in stream.output_stream:
+                    transcript = getattr(event, "transcript", None)
+                    if transcript is None:
                         continue
-                    self._words.extend(_words_from_result(result, offset_ms))
+                    for result in transcript.results or []:
+                        # Partials get revised; only finals may reach the transcript.
+                        if result.is_partial:
+                            continue
+                        self._words.extend(_words_from_result(result, offset_ms))
+            except BadRequestException as exc:
+                # AWS ends an idle speech-only stream with this specific error.
+                # Treat it as EOF whether /stop or the next packet arrives first.
+                if "no new audio was received" not in str(exc.message).lower():
+                    raise
 
         consume_task = asyncio.ensure_future(consume())
         ended = False
@@ -374,8 +380,7 @@ class _StreamingTranscription:
                 # The single unsent chunk survives connection and rollover errors.
                 # Once a send starts, a lost reply makes replay ambiguous.
                 chunk = pending.pop()
-                await stream.input_stream.send_audio_event(audio_chunk=chunk)
-                self._delivered_bytes += len(chunk)
+                await self._send_chunk(stream, chunk)
 
             while True:
                 get_next = asyncio.ensure_future(self._queue.get())
@@ -413,8 +418,7 @@ class _StreamingTranscription:
                     ended = True
                     await self._flush(stream, consume_task)
                     return True
-                await stream.input_stream.send_audio_event(audio_chunk=chunk)
-                self._delivered_bytes += len(chunk)
+                await self._send_chunk(stream, chunk)
                 continue
         finally:
             if not consume_task.done():

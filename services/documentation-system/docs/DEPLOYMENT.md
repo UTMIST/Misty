@@ -882,7 +882,12 @@ so `delete_unconfirmed` remains pending for admin investigation. Cleanup retries
 pending `google_deletions` IDs even when the owner listing is empty, and the runner
 continues to report cleanup failure until the connector returns its explicit
 `deleted` receipt. A malformed create receipt retains the create lease until
-reconciliation can search for the attempted document. Historical confirmed
+reconciliation can search for the attempted document. At the attempt limit, an expired
+create lease still permits a tag search and adoption. If a recovery search consumes
+the last attempt and fails, the runner keeps the create uncertain and searches again;
+a complete search with no eligible document marks the save failed. No new Doc is
+created by this recovery pass. An already committed canonical ID resumes sharing
+and cataloging even when the worker lost the database acknowledgment. Historical confirmed
 and pending IDs are also purged from the catalog when removal runs; old tombstones
 are repaired by their recurring reconciliation. After seven days in failed state,
 the pending transcript is cleared; the Discord PDF is the

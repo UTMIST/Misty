@@ -73,6 +73,7 @@ function makeFakes({ stopImpl, posterImpl } = {}) {
   const poster = async (args) => {
     posterCalls.push(args);
     if (posterImpl) return posterImpl(args);
+    return { status: 'posted' };
   };
 
   return {
@@ -225,7 +226,7 @@ test('a throwing meetingClient.stop clears the session (subsequent start succeed
   assert.equal(second.status, 'recording');
 });
 
-test('a throwing poster clears the session (subsequent start succeeds) and returns error', async () => {
+test('a throwing poster clears the session and reports a PDF posting failure', async () => {
   const fakes = makeFakes({
     posterImpl: async () => {
       throw new Error('poster failed');
@@ -240,7 +241,7 @@ test('a throwing poster clears the session (subsequent start succeeds) and retur
   await surface.start({ guildId: 'g1', voiceChannel, textChannel });
 
   const result = await surface.stop('g1');
-  assert.deepEqual(result, { status: 'error' });
+  assert.deepEqual(result, { status: 'stopped', pdfDelivery: 'failed' });
 
   const second = await surface.start({ guildId: 'g1', voiceChannel, textChannel });
   assert.equal(second.status, 'recording');
@@ -411,8 +412,7 @@ test('a WS error stops the recorder, not just the stream', async () => {
 
 test('a dropped socket that cannot be salvaged tells the channel, and still leaves the voice channel', async () => {
   // The grace period has expired, the service redeployed, or /stop failed --
-  // whatever the reason, the minutes are genuinely gone and the meeting must
-  // not be left silently dead with the bot parked in the voice channel.
+  // the bot must release voice and tell the original channel.
   const fakes = makeFakes({
     stopImpl: () => {
       throw new Error('404 session gone');
@@ -427,10 +427,25 @@ test('a dropped socket that cannot be salvaged tells the channel, and still leav
   await settle();
 
   assert.equal(fakes.posterCalls.length, 0, 'nothing should have been posted');
-  assert.equal(fakes.notifies.length, 1, 'the channel was never told the minutes were lost');
-  assert.match(fakes.notifies[0].content, /could not be recovered/);
+  assert.equal(fakes.notifies.length, 1, 'the channel was never told about the interruption');
+  assert.match(fakes.notifies[0].content, /unconfirmed/);
   assert.ok(fakes.callOrder.includes('recorder.stop'), `recorder not stopped: ${fakes.callOrder}`);
   assert.equal(surface.status('g1').status, 'not-recording');
+});
+
+test('socket recovery reports an unconfirmed stop when the service accepted it before disconnect', async () => {
+  const accepted = [];
+  const f = makeFakes({
+    stopImpl: async (id) => {
+      accepted.push(id);
+      throw new Error('response lost');
+    },
+  });
+  const surface = createMeetingSurface({ ...f, genId: () => 'receipt-id' });
+  await surface.start({ guildId: 'g', voiceChannel: {}, textChannel: { id: '2' } });
+  await f.openStreamOpts[0].onClose();
+  assert.deepEqual(accepted, ['receipt-id']);
+  assert.match(f.notifies.at(-1).content, /unconfirmed.*receipt-id/i);
 });
 
 test('a clean WS close tears down too', async () => {
@@ -609,6 +624,30 @@ test('an attachment failure still delivers the saved record', async () => {
   assert.equal(fakes.notifies.length, 1); // consent only, no false delivery failure
 });
 
+test('a PDF rejection during socket recovery reports the attachment failure after link delivery', async () => {
+  const f = makeFakes({
+    stopImpl: async () => ({ record: { status: 'saved' }, pdf_b64: 'cGRm' }),
+    posterImpl: async () => {
+      throw new Error('attachment rejected');
+    },
+  });
+  let links = 0;
+  const surface = createMeetingSurface({
+    ...f,
+    deliverRecord: async () => {
+      links++;
+      return { status: 'posted' };
+    },
+  });
+  await surface.start({ guildId: 'g', voiceChannel: {}, textChannel: { id: '2' } });
+  f.notifies.length = 0;
+  await f.openStreamOpts[0].onClose();
+  assert.equal(links, 1);
+  assert.equal(f.stopCalls.length, 1);
+  assert.equal(f.notifies.length, 1);
+  assert.match(f.notifies[0].content, /PDF could not be posted/);
+});
+
 test('an unexpected delivery rejection leaves link delivery unconfirmed and still posts the PDF', async () => {
   const marks = [];
   const fakes = makeFakes({
@@ -648,12 +687,28 @@ test('an empty PDF records a delivery error without sending an attachment', asyn
     textChannel: { id: 't', send: (part) => sends.push(part) },
     save: false,
   });
-  assert.equal((await surface.stop('g')).status, 'error');
+  assert.deepEqual(await surface.stop('g'), { status: 'stopped', pdfDelivery: 'unavailable' });
   assert.deepEqual(sends, []);
   assert.deepEqual(
     marks.filter((mark) => mark.startsWith('pdf.')),
-    ['pdf.posting', 'pdf.error'],
+    ['pdf.error'],
   );
+});
+
+test('stop without an attachment poster receipt leaves PDF delivery unconfirmed', async () => {
+  const fakes = makeFakes({ posterImpl: async () => {} });
+  const marks = [];
+  const surface = createMeetingSurface({
+    ...fakes,
+    beginTrace: () => ({ mark: (mark) => marks.push(mark) }),
+  });
+  await surface.start({ guildId: 'g', voiceChannel: {}, textChannel: {}, save: false });
+  assert.deepEqual(await surface.stop('g'), { status: 'stopped', pdfDelivery: 'uncertain' });
+  assert.deepEqual(
+    marks.filter((mark) => mark.startsWith('pdf.')),
+    ['pdf.posting', 'pdf.uncertain'],
+  );
+  assert.equal(fakes.posterCalls.length, 1);
 });
 
 test('a lost PDF response leaves one attachment and an unconfirmed delivery on explicit or automatic stop', async () => {
@@ -903,6 +958,25 @@ test('status, elapsed time and Q&A follow the actual start of voice capture', as
   assert.deepEqual(surface.status('g'), { status: 'recording', elapsedMs: 0 });
   await surface.stop('g');
   assert.equal(f.posterCalls[0].startedAt, clock);
+});
+
+test('a socket close during a rejected voice teardown still releases the pending join', async () => {
+  const f = makeFakes();
+  const joined = deferred();
+  f.recorder.start = () => joined.promise;
+  f.recorder.stop = async () => {
+    throw new Error('voice already disconnected');
+  };
+  const surface = createMeetingSurface(f);
+  const starting = surface.start({ guildId: 'g', voiceChannel: {}, textChannel: {}, save: false });
+  try {
+    await f.openStreamOpts[0].onClose();
+  } finally {
+    joined.resolve();
+  }
+  assert.equal((await starting).status, 'start-interrupted');
+  assert.equal(f.closeCalls.length, 1);
+  assert.equal(f.stopCalls.length, 0);
 });
 
 test('stop during a voice join releases the recorder and skips finalization', async () => {

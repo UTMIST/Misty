@@ -55,7 +55,7 @@ The original design buffered each speaker's PCM and re-transcribed the whole acc
 
 The current design opens **one persistent Transcribe stream per speaker** on their first frame and feeds it as audio arrives. Consequences, all of them load-bearing:
 
-- **Audio is sent exactly once and never replayed.** A connection retry or idle-session rollover carries the current unsent chunk forward. Once a send starts, even a lost acknowledgment cannot replay that chunk.
+- **Audio is sent exactly once and never replayed.** A connection retry or idle-session rollover carries the current unsent chunk forward. Once a send starts, even a lost acknowledgment cannot replay that chunk. Its duration remains in the speaker timeline so words from the next stream retain their original timestamps.
 - **`/transcript` is a free read.** It returns what the streams have already finalized — no AWS call, no cost, no latency. Poll it as often as you like.
 - **Nothing retains the audio**, because nothing needs to replay it.
 
@@ -230,4 +230,6 @@ the words received so far and records `timed_out`, including when the provider
 has already closed its output and its input is still closing at stop. The close deadline also covers queued audio and any audio write already waiting on the provider. A failed speaker takes
 precedence over a timeout when both happen. Queued speech that a provider
 attempt failed to send makes the speaker flush fail, even after a successful
-reconnect. The report still includes any words already finalized.
+reconnect. A provider error after audio acceptance also marks the flush as failed
+when it interrupts the result stream. The normal AWS inactivity rollover allows
+capture to continue with a successful flush. The report still includes any words already finalized.

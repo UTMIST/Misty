@@ -1,7 +1,13 @@
-export const PDF_UNAVAILABLE = 'Recording stopped. The minutes PDF could not be generated.';
+export const pdfDeliveryNotices = {
+  unavailable: 'Recording stopped. The minutes PDF could not be generated.',
+  failed: 'Recording stopped. The minutes PDF could not be posted.',
+  uncertain:
+    'Recording stopped. Delivery of the minutes PDF is unconfirmed. Check the original recording text channel for the attachment.',
+};
 
-export const PDF_DELIVERY_UNCONFIRMED =
-  'Recording stopped. Delivery of the minutes PDF is unconfirmed. Check the original recording text channel for the attachment.';
+export function unconfirmedStopNotice(sessionId) {
+  return `Recording ended. Recovery of the minutes is unconfirmed. Check the original recording channel or contact a Misty admin.${sessionId ? ` Meeting ID: ${sessionId}.` : ''}`;
+}
 
 function safeTitle(title) {
   return (title || 'Meeting')
@@ -30,13 +36,11 @@ export function meetingLinkMessage(record, { editing = false } = {}) {
 /** Describe persistence and delivery separately, without claiming a partial save succeeded. */
 export function meetingRecordNotice(record, meetingId, delivery, hasPdf = true) {
   const reference = ` Meeting ID: ${meetingId}.`;
+  const keepPdf = hasPdf ? ' If the PDF arrived, keep it.' : '';
   const status = delivery?.persistenceStatus ?? record.status;
   if (['posted', 'receipt_pending', 'refresh_pending'].includes(delivery?.status)) return null;
   if (delivery?.status === 'disabled' || ['removing', 'removed', 'inaccessible'].includes(status)) {
-    return (
-      `⚠️ The Google Doc record is unavailable. ${hasPdf ? 'Keep the PDF and contact' : 'Contact'} a Misty admin.` +
-      reference
-    );
+    return `⚠️ The Google Doc record is unavailable.${keepPdf} Contact a Misty admin.` + reference;
   }
   if (status === 'saved' && delivery?.status === 'failed') {
     return (
@@ -49,18 +53,17 @@ export function meetingRecordNotice(record, meetingId, delivery, hasPdf = true) 
   }
   if (status === 'failed') {
     return (
-      `⚠️ The Google Doc save failed. ${hasPdf ? 'Keep the PDF and contact' : 'Contact'} a Misty admin for recovery.` +
-      reference
+      `⚠️ The Google Doc save failed.${keepPdf} Contact a Misty admin for recovery.` + reference
     );
   }
   if (status === 'handoff_pending') {
     return (
-      `⚠️ The Google Doc save is delayed. Misty will retry the hand-off for up to 30 minutes. ${hasPdf ? 'Keep the PDF and contact' : 'Contact'} a Misty admin if it remains unavailable.` +
+      `⚠️ The Google Doc save is delayed. Misty will retry the hand-off for up to 30 minutes.${keepPdf} Contact a Misty admin if it remains unavailable.` +
       reference
     );
   }
   return (
-    `The Google Doc save is still processing. Its link will post here after saving succeeds.${hasPdf ? ' Keep the PDF.' : ''}` +
+    `The Google Doc save is still processing. Its link will post here after saving succeeds.${keepPdf}` +
     reference
   );
 }

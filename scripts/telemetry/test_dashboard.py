@@ -499,8 +499,12 @@ class DashboardTests(unittest.TestCase):
                 (204, b""),
                 (200, b"{}"),
                 (200, b'{"id":"123"}'),
+                (200, b'{"id":"123","webhook_id":"1","content":"a different alert"}'),
+                (200, "wrong webhook"),
+                (200, "conflicting receipt"),
+                (200, "matched"),
                 (302, b""),
-                (200, b'{"id":"456"}'),
+                (200, "matched"),
             )
         )
 
@@ -510,6 +514,17 @@ class DashboardTests(unittest.TestCase):
                     json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 )
                 status, body = next(responses)
+                if isinstance(body, str):
+                    variant = body
+                    body = json.dumps(
+                        {
+                            "id": "456",
+                            "webhook_id": "2" if variant == "wrong webhook" else "1",
+                            "content": received[-1]["content"],
+                        }
+                    ).encode()
+                    if variant == "conflicting receipt":
+                        body = b'{"id":"789",' + body[1:]
                 self.send_response(status)
                 if status == 302:
                     self.send_header("Location", "/other")
@@ -556,7 +571,7 @@ class DashboardTests(unittest.TestCase):
                         send=deliver,
                     )
 
-                for _ in range(3):
+                for _ in range(7):
                     self.assertEqual(
                         transition("breach"), [("recording", "breach", False)]
                     )
@@ -571,7 +586,7 @@ class DashboardTests(unittest.TestCase):
                 self.assertEqual(
                     transition("healthy"), [("recording", "recovery", True)]
                 )
-        self.assertEqual(len(received), 6)
+        self.assertEqual(len(received), 10)
         self.assertTrue(
             all(
                 r["allowed_mentions"] == {"parse": []}

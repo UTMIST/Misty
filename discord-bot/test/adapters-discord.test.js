@@ -895,6 +895,7 @@ test('/record stop identifies the recorded channel when stopped from that channe
 });
 
 for (const [pdfDelivery, expected] of [
+  ['failed', /PDF could not be posted/],
   ['uncertain', /PDF is unconfirmed/],
   ['unavailable', /PDF could not be generated/],
 ]) {
@@ -995,7 +996,7 @@ async function recordingWithTwoChannels({ save = false } = {}) {
       },
     },
     makeRecorder: () => ({ start: async () => {}, stop: async () => {} }),
-    poster: async () => {},
+    poster: async () => ({ status: 'posted' }),
   });
   const client = fakeClient();
   client.user = { id: BOT_ID };

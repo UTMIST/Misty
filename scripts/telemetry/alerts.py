@@ -12,6 +12,7 @@ from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from collect import ReadFailure, transport_object
 from dashboard_ui import sources
 from recording_view import RUNBOOK
 from recording_coverage import (
@@ -126,6 +127,8 @@ def discord_send(url):
     ):
         raise ValueError("invalid Discord webhook")
 
+    webhook_id = parts.path.split("/")[3]
+
     def deliver(content):
         data = json.dumps(
             {"content": content, "allowed_mentions": {"parse": []}}
@@ -145,12 +148,15 @@ def discord_send(url):
                 body = response.read(65537)
                 if len(body) > 65536 or response.length:
                     return False
-                receipt = json.loads(body)
+                receipt = json.loads(body, object_pairs_hook=transport_object)
                 message_id = receipt.get("id") if isinstance(receipt, dict) else None
-                return isinstance(message_id, str) and bool(
-                    re.fullmatch(r"[1-9][0-9]{0,19}", message_id)
+                return (
+                    isinstance(message_id, str)
+                    and bool(re.fullmatch(r"[1-9][0-9]{0,19}", message_id))
+                    and receipt.get("webhook_id") == webhook_id
+                    and receipt.get("content") == content
                 )
-        except (OSError, HTTPException, ValueError, RecursionError):
+        except (OSError, HTTPException, ValueError, RecursionError, ReadFailure):
             return False
 
     return deliver

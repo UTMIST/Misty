@@ -41,7 +41,7 @@ PDF delivery starts as soon as the meeting service returns the report, even whil
 the saved-link worker is reading channel history or posting a status notice. If Discord loses the PDF send response, the bot records
 `pdf.uncertain`. An explicit stop tells the requester to check the original
 text channel. An automatic stop reports the uncertainty there. If rendering fails, the bot reports that the PDF could not be generated and continues the saved-link workflow. The bot sends
-the PDF once. Confirmation requires a message ID and one attachment matching the upload size. A partial message receipt leaves delivery uncertain. An empty attachment or an explicit Discord rejection records `pdf.error`. The SDK
+the PDF once. Confirmation requires a message ID and one attachment matching the upload size. A partial message receipt or a poster that returns without confirming the upload leaves delivery uncertain. An empty attachment or an explicit Discord rejection records `pdf.error`. A rejected upload reports the PDF posting failure even when saved-link delivery succeeds. The SDK
 can retry an explicit rate limit, but a lost response or server error stops
 that write for PDFs, saved links and recording notices. A fresh send or edit needs a receipt containing the expected link notice before the catalog records it as posted.
 
@@ -54,7 +54,7 @@ a channel notice where possible; durable delivery failure is visible through
 carry identifiers/status only. Restore destination access or catalog key scopes,
 then wait for the next poll or restart the bot to retry immediately. Recovery of
 saved records unknown to this process can take up to an hour during idle backoff.
-Keep the PDF and meeting ID for admin recovery of a persistence failure.
+If the stop response is lost, the bot reports unconfirmed recovery with the meeting ID. Check the original channel for a saved link when catalog recovery runs. Keep any delivered PDF and the meeting ID for admin recovery.
 
 Catalog requests have one ten-second deadline covering response headers and
 the JSON body. A stalled response times out so delivery recovery can continue.
