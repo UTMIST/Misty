@@ -254,7 +254,7 @@ at the next scheduled run. The scheduled run also retries any team left `failed`
 
 ### Restoring individual access after rejected additions
 
-Apply directory migration **012** before upgrading the API and group-sync cron.
+Apply directory migration **013** before upgrading the API and group-sync cron.
 Existing failed rows have no roster evidence. Run the normal sync for the affected
 team or wait for the scheduled pass. See the [individual lookup contract](API.md#get-peopleperson_idsynced-google-teams).
 The directory supports older catalog clients. An older directory ignores the new
@@ -264,7 +264,7 @@ If a catalog refresh already dropped the team grant, refetch the affected source
 document or let the scheduled source refresh revisit it. Verify a confirmed
 member can open and search the document in Misty and an uncovered member cannot.
 Check channel visibility separately. Meetings saved with an empty audience remain
-admin-only. For rollback, restore the old API and cron before downgrading to 011.
+admin-only. For rollback, restore the old API and cron before downgrading to 012.
 
 ### Pending membership changes
 
@@ -380,3 +380,7 @@ Most of these are only worth the work if a compliance requirement forces them.
 Deletes the retired provider's current-state identity rows before removing its registry row.
 Downgrade restores only the registry entry; it does not undo the data cleanup.
 Use a database backup to recover the previous assignments.
+
+## Managed GitHub team mappings (#405)
+
+See [the HTTP contract, adoption policy and recovery guide](GITHUB-TEAMS.md).

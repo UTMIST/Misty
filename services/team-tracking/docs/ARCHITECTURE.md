@@ -348,7 +348,7 @@ Alembic manages the Postgres schema; migrations are written by hand and kept in 
 - **`009_team_google_groups.py`** — creates `team_google_groups`.
 - **`010_pending_group_changes.py`** — persists unconfirmed membership changes. Downgrade refuses to discard pending changes; resolve them first.
 - **`011_remove_retired_provider.py`** — removes the retired provider and its identifiers. Downgrade restores only the provider vocabulary; see the [backup/recovery caveat](DEPLOYMENT.md#registry-cleanup-migration-011).
-- **`012_group_rejected_additions.py`** — records verified omissions for individual access.
+- **`013_group_rejected_additions.py`** — records verified omissions for individual access.
 
 Apply with `uv run alembic upgrade head`; roll back with `uv run alembic downgrade base`.
 
@@ -365,3 +365,7 @@ Explicitly out of scope:
 - No standalone web admin UI — the [Discord bot](../../../discord-bot/README.md#commands) already supports officer edits through this API.
 - No content storage — the directory is identity and structure only.
 - No pagination — list endpoints return all matching rows; add limit/offset if the roster grows past a few hundred.
+
+## Managed GitHub team mappings (#405)
+
+See [the HTTP contract, adoption policy and recovery guide](GITHUB-TEAMS.md).

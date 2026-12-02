@@ -830,3 +830,9 @@ def test_pg_rejected_additions_are_bound_to_the_writing_sync(clean_db):
         )
     assert not fresh.get_team_google_group(team.id).permits_individual_lookup
     assert synced_groups_containing(fresh, groups, confirmed, include_individual=True) == []
+
+
+def test_github_mapping_contract(adapter):
+    from github_mapping_contract import check_github_mapping_contract
+
+    check_github_mapping_contract(adapter)
