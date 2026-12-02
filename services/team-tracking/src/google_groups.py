@@ -70,24 +70,38 @@ def synced_team_for_group(
     return None
 
 
+def _has_unique_owner(storage: StorageAdapter, email: str, person_id: UUID) -> bool:
+    primary = storage.get_person_by_email(email)
+    alternate = storage.get_person_by_identifier("email", email)
+    return {owner.id for owner in (primary, alternate) if owner} == {person_id}
+
+
+def _has_confirmed_primary(storage: StorageAdapter, email: str, confirmed: set[str]) -> bool:
+    if email not in confirmed:
+        return False
+    primary = storage.get_person_by_email(email)
+    alternate = storage.get_person_by_identifier("email", email)
+    return primary is not None and (alternate is None or alternate.id == primary.id)
+
+
 def _confirmed_individual_member(
     storage: StorageAdapter, groups: GroupProvider, group: TeamGoogleGroup, person: Person
 ) -> bool:
     """Recheck the managed roster and current directory membership for a failed group."""
     if not person.active or group.team_id not in current_team_ids(storage, person.id):
         return False
-    listed = groups.list_members(group.group_name).keys()
+    roster = groups.list_members(group.group_name)
     owners = desired_members(storage, group.team_id)
-    if listed - owners.keys() or owners.keys() - listed - set(group.rejected_additions):
+    if roster.managed.keys() - owners.keys() or owners.keys() - roster.addresses - set(
+        group.rejected_additions
+    ):
         return False
     # Primary and verified-alternate addresses occupy separate unique namespaces.
     # A legacy collision can involve a former member or someone on a different team.
-    for email in listed & person_emails(storage, person):
+    for email in roster.managed.keys() & person_emails(storage, person):
         if owners[email] != {person.primary_email}:
             continue
-        primary = storage.get_person_by_email(email)
-        alternate = storage.get_person_by_identifier("email", email)
-        if {owner.id for owner in (primary, alternate) if owner} == {person.id}:
+        if _has_unique_owner(storage, email, person.id):
             # A sync may have invalidated the evidence while Google was responding.
             return storage.get_team_google_group(group.team_id) == group
     return False
@@ -107,7 +121,10 @@ def synced_groups_containing(
         if (
             g.status == "synced"
             and g.group_name
-            and emails & groups.list_members(g.group_name).keys()
+            and any(
+                _has_unique_owner(storage, addr, person.id)
+                for addr in emails & groups.list_members(g.group_name).managed.keys()
+            )
         ):
             found.append(g)
         elif (
@@ -174,7 +191,8 @@ def sync_team(
                 group_name = groups.create_group(
                     email, team.label, f"Managed by Misty team-tracking (team {team.id})"
                 )
-            current = groups.list_members(group_name)
+            roster = groups.list_members(group_name)
+            current = roster.managed
             # Cloud Identity has no operations.get method. A missing addition
             # or still-present removal is unresolved, even if today's desired
             # membership has reversed. An addition cannot be replayed safely:
@@ -211,7 +229,7 @@ def sync_team(
                 for addr in sorted(current.keys() - want - blocked)
             ] + [
                 PendingGroupChange(action="add", email=addr)
-                for addr in sorted(want - current.keys() - blocked)
+                for addr in sorted(want - roster.addresses - blocked)
             ]
             for change in changes:
                 if change.action == "add" and not settings_ready:
@@ -256,16 +274,22 @@ def sync_team(
                 if errors or external_blocked:
                     errors.extend(rejected_adds.values())
                 else:
-                    confirmed = groups.list_members(group_name).keys()
+                    # Only the same person's observed primary membership can cover a rejected alias.
+                    # Verify the entire roster again, including removals, before publishing this mapping.
+                    readback = groups.list_members(group_name)
+                    confirmed = readback.addresses
                     missing = want - confirmed
-                    if confirmed - want or missing - rejected_adds.keys():
+                    if readback.managed.keys() - want or missing - rejected_adds.keys():
                         errors.extend(rejected_adds.values())
                         errors.append("expected Google membership not confirmed on readback")
                     elif missing:
                         covered = all(
                             addr.endswith("@mail.utoronto.ca")
                             and addr not in owners[addr]
-                            and owners[addr] <= confirmed
+                            and all(
+                                _has_confirmed_primary(storage, email, confirmed)
+                                for email in owners[addr]
+                            )
                             for addr in missing
                         )
                         if covered:

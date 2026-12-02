@@ -106,7 +106,7 @@ Each team gets a Google Group so Drive documents and channel access can be grant
 
 **Who is in a team's group.** Every *active* person whose membership is current today (`started_at <= today < ended_at`), with **all** of their addresses: `primary_email` plus every verified `email` identifier. People sign into Drive with whichever Google account they use, so adding every verified address is what makes a share to the group actually work for them. Misty still attempts each verified address. If Google rejects a secondary `@mail.utoronto.ca` mailbox with membership error 4002 or 2028, the group can be used only after a fresh Google read confirms the same member’s primary address, all other required members, and all removals. The sync records a note to use the primary account for Drive. A missing primary blocks team-wide use. Uncertain writes and unexpected Google errors also block individual use of the failed mapping. Parent teams do not inherit their sub-teams' members. A retired team keeps its group and existing Drive shares; reconciliation removes managed MEMBER-only memberships. Owners and managers remain, as described below, so retirement alone is not complete access revocation.
 
-**Reconcile, not replay.** A sync reads the group's current MEMBER-only memberships from Google, computes the desired set from the directory, and adds or removes the difference. Owners and managers are never touched, so the account that created the group, and anyone given Google-side management, stays. Anything else in the group that the directory doesn't list is removed, which is what "membership is the source of truth" means. Because every run converges from current state, a retry is just another run, and a missed event is fixed by the next one.
+**Reconcile, not replay.** A sync adds desired addresses missing from Google's roster and removes only plain MEMBER memberships outside the desired set. OWNER and MANAGER memberships count as present, including when confirming the primary account for a rejected university address. Misty leaves those memberships under Google-side management. Because every run converges from current state, a retry is just another run, and a missed event is fixed by the next one.
 
 **Triggers.**
 
@@ -159,6 +159,42 @@ Workspace dependency is resolved. See the [credentials and rollout runbook](DEPL
 **Independent changes, confirmed completion.** A sync applies removals before additions and attempts every one even when another fails, so a persistently rejected newcomer can't keep a departed member in the group. Any failure makes the whole sync `failed` with every error in `last_error`. Membership create/delete return an Operation; the provider counts a change as made only when the Operation is `done` with no `error`, or an idempotent already-exists/already-gone result confirms it.
 
 **Unconfirmed writes survive retries.** Before each membership call, the sync stores its intent in `team_google_groups.pending_changes` and marks the mapping `failed`. A confirmed completion or rejection clears a new intent. An unfinished Operation, uncertain transport/server failure, or process crash leaves it persisted, including the operation name when available. Cloud Identity's [API surface](https://docs.cloud.google.com/identity/docs/reference/rest) has no operation-polling method, so the next sync checks for the write's effect: an added address appears, or the exact membership resource being removed disappears. Pending additions are never replayed: the original request could outlive a successful retry and a later revocation. A pending removal can retry against its exact resource while the person remains unwanted; a rejected retry preserves the original pending intent. If the person rejoins, sync waits for the removal's effect before adding them again. Unrelated changes continue, but the mapping cannot become `synced` while anything is pending. Once an effect is observed, sync reconciles against the latest directory membership; a delayed addition for a departed person is removed. Pending changes never expire automatically. See [recovery](DEPLOYMENT.md#pending-membership-changes).
+
+Shared audiences require a `synced` mapping. Drive determines access to
+each file from its effective permissions.
+
+```text
+Skip an unknown team or a retired team without an existing group.
+Get or create the managed group and read its current roster. If either fails, finish as failed.
+Track plain MEMBER memberships separately from OWNER and MANAGER addresses.
+
+Desired addresses = primary and verified emails of active people with current
+                    memberships in this active team (empty for a retired team).
+For each desired address, track the primary emails of all people it belongs to.
+
+Resolve pending writes whose effects are visible and honor the remaining retry guards.
+For an active team, configure and verify both external-member settings.
+Attempt permitted removals of plain MEMBER addresses outside the desired set.
+If settings verified, attempt permitted additions of missing desired addresses.
+
+Eligible rejections = additions classified as identity errors (HTTP 400 / 4002
+  or HTTP 403 / 2028) for verified secondary @mail.utoronto.ca addresses
+  that are primary for none of their linked people.
+
+If settings failed, any write remains pending, or an unrelated error occurred, finish as failed.
+If Google blocked an external addition, finish as failed when identity rejections
+  also occurred, otherwise needs_external_members.
+If there are no identity rejections, finish as synced with confirmed changes.
+
+Read a fresh roster including MEMBER, OWNER and MANAGER. If the read fails, finish as failed.
+If any plain MEMBER address is outside the desired set, finish as failed.
+For each missing desired address, require an eligible rejection and every linked
+  person's unambiguous primary address in the fresh roster. If coverage fails, record
+  the confirmed identity rejections for individual lookups when they explain every omission,
+  and finish as failed.
+Finish as synced.
+Add the primary-account sign-in note only if a covered alias is still missing.
+```
 
 #### Individual access after rejected additions
 

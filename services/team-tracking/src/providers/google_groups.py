@@ -11,6 +11,7 @@ from contracts.groups import (
     ExternalMembersDisabled,
     GroupOperationPending,
     GroupProviderError,
+    GroupRoster,
     MembershipIdentityRejected,
 )
 
@@ -215,8 +216,8 @@ class GoogleGroupsProvider:
                 return name
         raise GroupProviderError(f"create group: {email} is already in use by another group")
 
-    def list_members(self, group_name: str) -> dict[str, str]:
-        members: dict[str, str] = {}
+    def list_members(self, group_name: str) -> GroupRoster:
+        roster = GroupRoster(managed={}, elevated=set())
         params = {"view": "BASIC", "pageSize": 1000}
         seen_tokens: set[str] = set()
         while True:
@@ -231,22 +232,23 @@ class GoogleGroupsProvider:
                     roles = {r["name"] for r in member["roles"]}
                     if not roles or roles - {"MEMBER", "OWNER", "MANAGER"}:
                         raise ValueError
+                    email = member["preferredMemberKey"]["id"].strip().lower()
+                    name = member["name"]
+                    if not email or not isinstance(name, str) or not name:
+                        raise ValueError
                     if roles == {"MEMBER"}:
-                        email = member["preferredMemberKey"]["id"].strip().lower()
-                        name = member["name"]
-                        if (
-                            not email
-                            or not isinstance(name, str)
-                            or not name
-                            or members.get(email, name) != name
-                        ):
+                        if email in roster.elevated or roster.managed.get(email, name) != name:
                             raise ValueError
-                        members[email] = name
+                        roster.managed[email] = name
+                    else:
+                        if email in roster.managed:
+                            raise ValueError
+                        roster.elevated.add(email)
             except (KeyError, TypeError, AttributeError, ValueError):
                 raise GroupProviderError("list members: invalid membership entry") from None
             token = body.get("nextPageToken", "")
             if token == "":
-                return members
+                return roster
             if not isinstance(token, str) or token in seen_tokens:
                 raise GroupProviderError("list members: invalid pagination token")
             seen_tokens.add(token)
