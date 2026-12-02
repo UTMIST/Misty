@@ -108,6 +108,18 @@ def railway_rows(args, start, end):
         if len(rows) >= LIMIT:
             raise ReadFailure("saturated")
         for row in rows:
+            # A missing selected field can conceal the entire event. Retry this
+            # window before treating the row as an ordinary application log.
+            attributes = row["attributes"]
+            if not isinstance(row["message"], str) or not isinstance(attributes, list):
+                raise ReadFailure("read_failed")
+            if any(
+                not isinstance(attr, dict)
+                or not isinstance(attr.get("key"), str)
+                or "value" not in attr
+                for attr in attributes
+            ):
+                raise ReadFailure("read_failed")
             tags = row["tags"]
             if (
                 tags["serviceId"] != args.service_id
