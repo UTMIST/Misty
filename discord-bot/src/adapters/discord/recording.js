@@ -1,3 +1,4 @@
+import { pdfDeliveryNotices, unconfirmedStopNotice } from '../../messages/meeting.js';
 import { MessageFlags } from 'discord.js';
 import { authMessages } from '../../messages/auth.js';
 import { renderRecordingAnnouncement } from '../../messages/helperActions.js';
@@ -130,6 +131,10 @@ export async function handleRecordInteraction(interaction, appContext, recordCom
 
 export async function runRecordAction(request, appContext, recordCommand, botId) {
   const subcommand = request.subcommand;
+  const noteStartRejected = (outcome) => {
+    if (subcommand === 'start')
+      appContext.meetingSurface?.noteStartRejected?.(request.save ?? true, outcome);
+  };
   let payload;
   const reply = (content, publicContent) => {
     payload = {
@@ -140,6 +145,7 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
   };
 
   if (!request.guildId) {
+    noteStartRejected();
     await reply('/record can only be used in a server channel.');
     return payload;
   }
@@ -162,6 +168,7 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
     try {
       principal = await resolvePrincipal(appContext.directory, request.requesterId);
     } catch (e) {
+      noteStartRejected('capture.start_failed');
       if (e instanceof DirectoryUnavailable) {
         await reply(authMessages.unavailable().content);
         return payload;
@@ -173,6 +180,7 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
     }
     const decision = authorize(policy, principal);
     if (!decision.ok) {
+      noteStartRejected();
       await reply(authMessages.denied(decision.reason).content);
       return payload;
     }
@@ -181,6 +189,7 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
   if (subcommand === 'start') {
     const voiceChannel = request.voiceChannel;
     if (!voiceChannel) {
+      noteStartRejected();
       await reply(
         'Join a voice channel first. Misty joins the voice channel you are in when recording starts.',
       );
@@ -189,7 +198,12 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
 
     const active = activeRecording(appContext.meetingSurface, request.guildId);
     if (active) {
-      await reply(busyRecordingMessage(request, active, resolvedBotId));
+      noteStartRejected();
+      await reply(
+        appContext.meetingSurface.status?.(request.guildId)?.status === 'starting'
+          ? 'A recording is already starting in this server.'
+          : busyRecordingMessage(request, active, resolvedBotId),
+      );
       return payload;
     }
 
@@ -216,6 +230,14 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
       if (activeAfterRace)
         await reply(busyRecordingMessage(request, activeAfterRace, resolvedBotId));
       else await reply('Misty is already recording, so no new recording was started.');
+    } else if (result.status === 'stopping') {
+      await reply('Misty is finishing the previous voice capture. Try starting again in a moment.');
+    } else if (result.status === 'start-interrupted') {
+      await reply('The recording session ended before Misty finished starting it.');
+    } else if (result.status === 'notice-unconfirmed') {
+      await reply(
+        "Recording did not start because Misty couldn't confirm the consent notice in this text channel. Check that Misty can send messages here before trying again.",
+      );
     } else if (result.status === 'error') {
       // The join failed (missing Connect permission, full channel, timeout).
       // Without this branch the failure fell through to "🔴 Recording…" --
@@ -239,6 +261,8 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
     const result = appContext.meetingSurface.status(request.guildId);
     if (result.status === 'not-recording')
       await reply(noRecordingMessage(request), 'No recording is currently in progress.');
+    else if (result.status === 'starting')
+      await reply('Misty is preparing to record. Voice capture has not started.');
     else {
       const active = activeRecording(appContext.meetingSurface, request.guildId);
       if (active)
@@ -292,9 +316,15 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
         active ? 'The recording already ended — nothing to stop.' : noRecordingMessage(request),
       );
     } else if (result.status === 'error') {
-      await reply(
-        `Something went wrong stopping the recording in ${describeVoiceChannel(active?.voiceChannel)}. Please try again.`,
-      );
+      await reply(unconfirmedStopNotice(active?.sessionId));
+    } else if (result.status === 'start-interrupted') {
+      await reply('Recording stopped before capture began.');
+    } else if (
+      result.status === 'stopped' &&
+      Object.hasOwn(pdfDeliveryNotices, result.pdfDelivery)
+    ) {
+      const message = pdfDeliveryNotices[result.pdfDelivery];
+      await reply(message, active?.textChannelId === request.textChannel?.id ? message : null);
     } else if (result.status === 'stopped') {
       await reply(
         `⏳ Misty stopped recording in ${describeVoiceChannel(active?.voiceChannel)}. Processing — minutes will post shortly.`,

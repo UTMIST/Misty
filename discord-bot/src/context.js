@@ -101,12 +101,7 @@ export function createAppContext(config, { poster, notify, postMeetingLink } = {
   } else {
     // No meeting service configured — /record degrades gracefully instead of
     // crashing the bot at startup.
-    meetingSurface = {
-      start: () => ({ status: 'unconfigured' }),
-      status: () => ({ status: 'not-recording' }),
-      stop: async () => ({ status: 'not-recording' }),
-      qna: async () => ({ status: 'unconfigured' }),
-    };
+    meetingSurface = createMeetingSurface({ beginTrace });
   }
 
   const appContext = {

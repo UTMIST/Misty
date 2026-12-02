@@ -110,7 +110,7 @@ Worth stating plainly, because it's a recording service:
 - **Audio is never persisted, never mixed, and never returned.** It streams to AWS as transcription input and is dropped.
 - **No audio or report artifacts are written to disk.** The session filesystem test uses fake collaborators; the real PDF renderer reads bundled fonts and the logo while rendering.
 - **`/stop` deregisters the live session.** Callers must retain the PDF response. With `record` context, finalized text/metadata is handed to documentation-system or held temporarily in memory for retry after the reply; accepted records persist there. See [durable record hand-off](#durable-record-hand-off).
-- An abrupt disconnect **holds** the session for `DISCONNECT_GRACE_S` (default 60 s), allowing prompt `/stop` recovery attempts. Starting stop does not cancel grace teardown: a session still registered at expiry is discarded, which can interrupt an unfinished transcript flush. See the [disconnect contract](API.md#disconnect).
+- An abrupt disconnect **holds** the session for `DISCONNECT_GRACE_S` (default 60 s), allowing prompt `/stop` recovery attempts. A stop accepted before teardown owns the remaining speech flush and cleanup. See the [disconnect contract](API.md#disconnect).
 
 ## Troubleshooting
 

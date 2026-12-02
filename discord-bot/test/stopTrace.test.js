@@ -84,6 +84,17 @@ test('stop preserves server drain evidence on the response span and leaves unkno
   }
 });
 
+test('a null stop response records a failed finalization', async () => {
+  const marks = [];
+  const client = createMeetingClient({
+    baseUrl: 'http://meeting',
+    beginTrace: () => ({ mark: (name) => marks.push(name) }),
+    fetchImpl: async () => ({ ok: true, json: async () => null }),
+  });
+  await assert.rejects(client.stop('s'), /malformed meeting service response/);
+  assert.deepEqual(marks, ['stop.request', 'stop.error']);
+});
+
 test('a broken trace sink leaves stop and its returned report usable', async () => {
   const report = { audio_drain: 'confirmed', pdf_b64: 'fake' };
   const client = createMeetingClient({

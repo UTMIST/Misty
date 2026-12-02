@@ -55,6 +55,9 @@ test('playground runs stop, auto-stop, retry and failure scenarios without exter
       assert.equal(response.statusCode, 200);
       const result = response.json();
       assert.equal(result.simulated, true);
+      assert.ok(
+        result.messages.some((message) => message.content.includes('Simulated existing PDF')),
+      );
       assert.equal(result.operations.filter((op) => op.startsWith('Finalize once')).length, 1);
       const links = result.messages.filter((message) => message.id === 'notification-1');
       if (['explicit', 'automatic', 'retry', 'admin-only'].includes(scenario)) {

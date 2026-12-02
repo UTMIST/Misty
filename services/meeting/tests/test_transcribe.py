@@ -2,6 +2,8 @@
 
 import asyncio
 
+import pytest
+from amazon_transcribe.exceptions import BadRequestException, ServiceUnavailableException
 from amazon_transcribe.model import Alternative, Item, Result, Transcript, TranscriptEvent
 
 from src.stt.transcribe import create_transcription_stream
@@ -214,6 +216,41 @@ def test_streaming_reopens_after_the_aws_stream_ends_and_offsets_word_times():
     asyncio.run(scenario())
 
 
+def test_stop_reports_failed_speech_when_final_connect_loses_the_only_chunk(monkeypatch):
+    from platform_auth import telemetry
+    from src.sessions import SessionRegistry
+    from tests.test_sessions import _make_deps, _pcm
+
+    class Offline:
+        calls = 0
+
+        async def start_stream_transcription(self, **kwargs):
+            self.calls += 1
+            raise ConnectionError("fixture provider unavailable")
+
+    events = []
+    monkeypatch.setenv("TELEMETRY_ENABLED", "true")
+    monkeypatch.setenv("TELEMETRY_ENV", "local")
+    monkeypatch.setattr(telemetry._emitter, "offer", events.append)
+
+    async def scenario():
+        client = Offline()
+        stream = create_transcription_stream("us-east-1", client=client)
+        session = SessionRegistry(_make_deps([stream])).create("fixture-session", "guild")
+        session.feed("fixture-speaker", "speaker", _pcm(20), ts_ms=0)
+        session.mark_audio_complete()
+        result = await session.stop()
+
+        assert client.calls == 3
+        assert stream._sent_bytes > 0 and stream._delivered_bytes == 0
+        assert result.audio_drain == "confirmed" and result.transcript == ""
+        ends = {e["operation"]: e["result"] for e in events if e["event_name"] == "end"}
+        assert ends["meeting.speech_flush"] == "failed"
+        assert ends["meeting.report"] == "success"
+
+    asyncio.run(scenario())
+
+
 def test_streaming_abort_is_sync_and_stops_the_stream():
     """discard() (abrupt WS drop) is synchronous and must still tear the AWS
     stream down rather than leaking it until its idle timeout."""
@@ -359,7 +396,8 @@ def test_abort_before_the_pump_spawns_does_not_leak_a_task():
     asyncio.run(scenario())
 
 
-def test_session_ending_alongside_new_audio_restarts_instead_of_dying():
+@pytest.mark.parametrize("idle_error", [False, True])
+def test_session_ending_alongside_new_audio_restarts_instead_of_dying(idle_error):
     """`asyncio.wait(FIRST_COMPLETED)` can return with BOTH the queue read and
     the output-stream consumer done. If the queue is checked first, the pump
     sends into a session AWS has already closed -- which raises, trips the
@@ -371,14 +409,17 @@ def test_session_ending_alongside_new_audio_restarts_instead_of_dying():
     must restart and keep transcribing."""
 
     async def scenario():
-        client = _LiveClient()
+        client = _IdlingClient() if idle_error else _LiveClient()
         stream = create_transcription_stream(region="us-east-1", client=client)
         stream.start()
         stream.send(b"a" * 640)
         await drain(stream)
 
         # AWS ends the session in the same turn that more audio arrives.
-        client.streams[0].output_stream.finish()
+        if idle_error:
+            client.streams[0].output_stream.raise_next(RuntimeError("idle timeout"))
+        else:
+            client.streams[0].output_stream.finish()
         stream.send(b"b" * 640)
         await drain(stream)
 
@@ -394,12 +435,15 @@ def test_session_ending_alongside_new_audio_restarts_instead_of_dying():
         assert later == [b"b" * 640, b"c" * 640], (
             f"audio after the restart never reached AWS: {[c[:1] for c in later]}"
         )
+        if idle_error:
+            client.streams[1].output_stream.finish()
         await stream.aclose()
 
     asyncio.run(scenario())
 
 
-def test_a_transient_session_failure_does_not_disable_the_speaker():
+@pytest.mark.parametrize("ambiguous_send", [False, True])
+def test_a_transient_session_failure_does_not_disable_the_speaker(ambiguous_send):
     """One failed session must not be terminal. Previously any exception --
     including a single transient AWS error -- sent the pump into a drain-and-
     discard loop for the remainder of the meeting."""
@@ -411,9 +455,16 @@ def test_a_transient_session_failure_does_not_disable_the_speaker():
 
         async def start_stream_transcription(self, **kwargs):
             self.calls += 1
-            if self.calls == 1:
+            if self.calls == 1 and not ambiguous_send:
                 raise RuntimeError("transient AWS blip")
             stream = _LiveStream()
+            if self.calls == 1:
+
+                async def lost_ack(audio_chunk):
+                    stream.input_stream.sent_chunks.append(audio_chunk)
+                    raise ConnectionError("send receipt lost")
+
+                stream.input_stream.send_audio_event = lost_ack
             self.streams.append(stream)
             return stream
 
@@ -427,9 +478,14 @@ def test_a_transient_session_failure_does_not_disable_the_speaker():
         await drain(stream)
 
         assert client.streams, "the pump gave up after one transient failure"
-        delivered = [bytes(c) for c in client.streams[0].input_stream.sent_chunks]
-        assert b"b" * 640 in delivered, "audio after the blip never reached AWS"
-        await stream.aclose()
+        delivered = [c for session in client.streams for c in session.input_stream.sent_chunks]
+        assert delivered == [b"a" * 640, b"b" * 640]
+        client.streams[-1].output_stream.push(_final_event())
+        words = await stream.aclose()
+        # A connect rejection preserves the first chunk for this stream. A
+        # lost send receipt consumes its 20 ms slot in the speaker timeline.
+        assert words[0]["start_ms"] == (120 if ambiguous_send else 100)
+        assert stream.flush_outcome == ("failed" if ambiguous_send else "success")
 
     asyncio.run(scenario())
 
@@ -530,6 +586,84 @@ def test_aclose_gives_up_on_a_stream_that_never_closes():
             {"text": "hello", "start_ms": 100},
             {"text": "world", "start_ms": 512},
         ]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("close_behavior", "outcome"),
+    [
+        ("normal", "success"),
+        ("silent_output", "timed_out"),
+        ("stalled_input", "timed_out"),
+        ("stalled_audio", "timed_out"),
+        ("failure", "failed"),
+        ("idle_close", "timed_out"),
+    ],
+)
+def test_session_reports_final_flush_and_preserves_the_transcript(
+    monkeypatch, close_behavior, outcome
+):
+    from platform_auth import telemetry
+    from src.sessions import SessionRegistry
+    from tests.test_sessions import _make_deps, _pcm
+
+    events = []
+    monkeypatch.setenv("TELEMETRY_ENABLED", "true")
+    monkeypatch.setenv("TELEMETRY_ENV", "local")
+    monkeypatch.setattr(telemetry._emitter, "offer", events.append)
+    monkeypatch.setattr("src.stt.transcribe.FINAL_FLUSH_TIMEOUT_S", 0.03)
+
+    async def scenario():
+        client = _LiveClient()
+        stream = create_transcription_stream("us-east-1", client=client)
+        session = SessionRegistry(_make_deps([stream])).create("fixture-session", "guild")
+        session.feed("fixture-speaker", "speaker", _pcm(20), ts_ms=0)
+        await drain(stream)
+        client.streams[0].output_stream.push(_final_event())
+        await drain(stream)
+
+        idle_cleanup = asyncio.Event()
+        release_cleanup = asyncio.Event()
+
+        async def interrupted_close():
+            if close_behavior == "idle_close":
+                idle_cleanup.set()
+                await release_cleanup.wait()
+            if close_behavior == "stalled_input":
+                await asyncio.Future()
+            if close_behavior == "failure":
+                raise RuntimeError("fixture provider failure")
+            # For silent_output, input closure succeeds without a final output.
+
+        if close_behavior != "normal":
+            client.streams[0].input_stream.end_stream = interrupted_close
+        if close_behavior == "stalled_audio":
+            sending = asyncio.Event()
+
+            async def stalled_send(**kwargs):
+                sending.set()
+                await asyncio.Future()
+
+            client.streams[0].input_stream.send_audio_event = stalled_send
+            session.feed("fixture-speaker", "speaker", _pcm(20), ts_ms=20)
+            await asyncio.wait_for(sending.wait(), 1)
+        if close_behavior == "idle_close":
+            # The provider finished its output before /stop, and the pump is
+            # already blocked closing this idle input when the sentinel arrives.
+            client.streams[0].output_stream.finish()
+            await asyncio.wait_for(idle_cleanup.wait(), 1)
+        session.mark_audio_complete()
+        try:
+            result = await asyncio.wait_for(session.stop(), timeout=1)
+        finally:
+            release_cleanup.set()
+        assert "hello world" in result.transcript
+        assert result.audio_drain == "confirmed"
+        ends = {e["operation"]: e["result"] for e in events if e["event_name"] == "end"}
+        assert ends["meeting.speech_flush"] == outcome
+        assert ends["meeting.report"] == "success"
+        assert "hello" not in str(events) and "fixture-speaker" not in str(events)
 
     asyncio.run(scenario())
 
@@ -652,6 +786,58 @@ class _IdlingClient:
         stream = _RaisingStream()
         self.streams.append(stream)
         return stream
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        (ServiceUnavailableException("provider unavailable"), "failed"),
+        (
+            BadRequestException(
+                "Your request timed out because no new audio was received for 15 seconds."
+            ),
+            "success",
+        ),
+    ],
+)
+def test_output_error_after_audio_ack_survives_session_rollover(failure, expected):
+    async def scenario():
+        client = _IdlingClient()
+        stream = create_transcription_stream(region="us-east-1", client=client)
+        stream.start()
+        stream.send(b"first")
+        await drain(stream)
+        client.streams[0].output_stream.raise_next(failure)
+        stream.send(b"later")
+        await drain(stream)
+        current = client.streams[1]
+        current.output_stream.push(_final_event())
+        current.output_stream.finish()
+        words = await stream.aclose()
+        assert [word["text"] for word in words] == ["hello", "world"]
+        assert [s.input_stream.sent_chunks for s in client.streams] == [[b"first"], [b"later"]]
+        assert stream.flush_outcome == expected
+
+    asyncio.run(scenario())
+
+
+def test_idle_rollover_while_collecting_final_results_is_clean():
+    async def scenario():
+        client = _IdlingClient()
+        stream = create_transcription_stream(region="us-east-1", client=client)
+        stream.start()
+        stream.send(b"first")
+        await drain(stream)
+        current = client.streams[0]
+
+        async def end_stream():
+            current.output_stream.raise_next(BadRequestException("no new audio was received"))
+
+        current.input_stream.end_stream = end_stream
+        await stream.aclose()
+        assert stream.flush_outcome == "success"
+
+    asyncio.run(scenario())
 
 
 def test_repeated_aws_idle_timeouts_do_not_disable_a_speaker():

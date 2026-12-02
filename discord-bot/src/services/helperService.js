@@ -1,3 +1,5 @@
+import { observeModel } from '../telemetry.js';
+
 const HELPER_MAX_TOKENS = 1024;
 
 // Budget for the rendered transcript (~12k tokens). /chat imposes no server-side
@@ -176,7 +178,9 @@ export function createHelperService({ llmClient, directory }) {
       // newest). Report it as an empty answer, which the caller already handles,
       // rather than sending an empty transcript and getting an opaque LLM error.
       if (!messages.length) return { content: '' };
-      const { content } = await llmClient.chat({ messages, system, maxTokens: HELPER_MAX_TOKENS });
+      const { content } = await observeModel(() =>
+        llmClient.chat({ messages, system, maxTokens: HELPER_MAX_TOKENS }),
+      );
       return { content };
     },
   };

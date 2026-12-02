@@ -1,3 +1,4 @@
+import logging
 from functools import lru_cache
 
 from sqlalchemy import create_engine
@@ -10,9 +11,22 @@ from src.providers.google_groups import GoogleGroupsProvider
 from src.storage.postgres import PostgresStorageAdapter
 
 
+def _omit_sql_debug_rows(record: logging.LogRecord) -> bool:
+    # SQLAlchemy's hide_parameters covers bindings, but DEBUG logs also print result rows.
+    return record.levelno > logging.DEBUG
+
+
 @lru_cache(maxsize=1)
 def _default_engine() -> Engine:
-    return create_engine(get_settings().database_url, future=True, pool_pre_ping=True)
+    engine = create_engine(
+        get_settings().database_url,
+        future=True,
+        pool_pre_ping=True,
+        logging_name="team_tracking_api",
+        hide_parameters=True,
+    )
+    engine.logger.addFilter(_omit_sql_debug_rows)
+    return engine
 
 
 def get_storage() -> StorageAdapter:
