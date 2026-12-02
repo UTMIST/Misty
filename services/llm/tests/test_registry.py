@@ -1,6 +1,7 @@
 from unittest.mock import Mock
 
 import pytest
+from platform_auth.telemetry import CONTRACT
 
 from contracts.embed import ALLOWED_EMBED_MODELS
 from contracts.models import MODELS_BY_PROVIDER, OPENAI_MODELS
@@ -85,3 +86,13 @@ def test_embedding_model_tables_match_the_wire_allowlist():
     assert ALLOWED_EMBED_MODELS == set(expected_ids)
     assert openai_embed._MODEL_IDS == expected_ids
     assert openai_embed._MODEL_DIMENSIONS == dict.fromkeys(expected_ids, 1536)
+
+
+def test_metering_catalog_covers_each_registered_model():
+    catalog = CONTRACT["provider_models"]
+    assert {provider: set(models) for provider, models in catalog["provider.chat"].items()} == (
+        MODELS_BY_PROVIDER
+    )
+    assert {provider: set(models) for provider, models in catalog["provider.embed"].items()} == {
+        "openai": ALLOWED_EMBED_MODELS
+    }

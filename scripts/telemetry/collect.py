@@ -42,6 +42,13 @@ class ReadFailure(Exception):
     """Only fixed error codes may reach the store or stderr."""
 
 
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return fields
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -76,7 +83,7 @@ def railway_rows(args, start, end):
             data = response.read(MAX_BYTES + 1)
         if len(data) > MAX_BYTES:
             raise ReadFailure("saturated")
-        document = json.loads(data)
+        document = json.loads(data, object_pairs_hook=unique_fields)
         if document.get("errors"):
             raise ReadFailure("read_failed")
         rows = document["data"]["environmentLogs"]
@@ -112,7 +119,7 @@ def imported(path):
             if len(line) > 64 * 1024 or total > MAX_BYTES:
                 raise ReadFailure("saturated")
             try:
-                yield json.loads(line)
+                yield json.loads(line, object_pairs_hook=unique_fields)
             except (ValueError, RecursionError) as exc:
                 # Broken transport window could be a truncated response. Retry it intact.
                 raise ReadFailure("read_failed") from exc
@@ -123,7 +130,7 @@ def unpack(row):
     message = row.get("message")
     if isinstance(message, str) and message.lstrip().startswith("{"):
         try:
-            record = json.loads(message)
+            record = json.loads(message, object_pairs_hook=unique_fields)
         except (ValueError, RecursionError):
             return None
         if isinstance(record, dict) and "schema" in record:
@@ -144,7 +151,7 @@ def unpack(row):
             v, str
         ):
             try:
-                v = json.loads(v)
+                v = json.loads(v, object_pairs_hook=unique_fields)
             except (ValueError, RecursionError):
                 return None
         attrs[k] = v

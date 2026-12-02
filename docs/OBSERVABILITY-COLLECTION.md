@@ -116,6 +116,8 @@ payload digest). A second end for one span cannot inflate component totals.
 | Recording outcomes from bot capture, drain, save, PDF and Doc-link marks | Bot maintainer | Attempts per distinct started recording. Count pre-capture denial separately. | Environment, traffic, mode, outcome | Next poll and projection. Recovery can revise the same attempt. |
 | Component throughput and errors from shared span ends | Service maintainer | Completed calls per hour, errors per observed completed call. Each retry has its own span. | Environment, traffic, service, operation, bounded result | Next poll, target 1 minute |
 | Component duration from shared span ends | Service maintainer | Monotonic milliseconds per completed call. Stored totals and maxima admit an arithmetic mean. | Same component dimensions. Restricted detail also holds route and deployment. | Next poll |
+| LLM provider attempts and reported usage | LLM maintainer | Attempts per distinct started span. Usage coverage is starts with all expected token counts divided by observed starts. | Environment, traffic, chat or embedding, provider, logical model, result | Next poll after each observation |
+| Speech stream attempts and submitted audio | Meeting maintainer | Distinct opened or attempted streams. Sum reported PCM milliseconds once per span end. | Environment, traffic, provider, model, result | Start on stream open attempt, usage on stream end, then next poll |
 | Finalization discard reasons from meeting.finalize end | Meeting maintainer | Observed handler counters per finalized session. Preserve each reason's original frame/message/finalization unit. | Environment, traffic, fixed reason | Next poll after stop |
 | Answer, search and login lifecycle from workflow spans | Workflow maintainer | Distinct observed admissions/ends per workflow, downstream attempts per span | Environment, traffic, operation, bounded result/mark | Next poll |
 | Discovery and refresh from runner spans | Catalog maintainer | Run outcomes per ended run, attempted and failed item counts per run | Environment, traffic, runner, bounded measure | Next poll after run |
@@ -126,6 +128,44 @@ payload digest). A second end for one span cannot inflate component totals.
 once. It stores hours in UTC and has no trace IDs. `sources.checkpoint` and
 `last_success` are the latest committed coverage times. `observed_at` is the last
 poll attempt. An unseen source is unknown. A failed read retains last success.
+
+For LLM usage, update the reader to the contract containing `provider.chat` and
+`provider.embed` before enabling emission on the `llm` source. Earlier readers
+reject these events. Inspect the provider span's parent chain
+to identify the calling feature. Preserve unassigned usage if the chain is missing.
+The private SQLite view `provider_attempt_usage` returns one row per undisputed
+start, keyed by trace and span, with UTC `started_at` for period selection.
+A conflicting end leaves the result and units unknown if its service, operation,
+provider, model, traffic, deployment, process, parent or linked span differs from the start.
+Sequenced ends must follow their start in the same producer process. Older
+producers can omit sequence and process-start metadata on both records.
+If distinct end receipts compete for the same span, the collector keeps the first
+event for diagnostics and withholds the result and units from the usage view.
+If distinct starts compete, the collector excludes the span from the usage view
+because its model, caller and reporting period may all be ambiguous. The private
+`disputed_provider_starts` table counts these excluded starts. Both kinds of
+dispute persist across replays until retention removes the event. Reusing an
+event ID with a different payload also disputes its retained provider receipt,
+even when the second payload names a different attempt. Rejected receipt identities
+are retained under the same event-time cutoff to detect overlapping conflicts across
+polls and restarts.
+Missing units are SQL NULL. An end without a retained start is outside this cohort.
+Each `provider.chat` end can report `input_tokens` and `output_tokens`; each
+`provider.embed` end can report `input_tokens`. Sum each known unit once per
+span, including units on failed attempts. Calculate coverage using starts as
+the denominator and match ends by trace and span IDs, even when the end arrives
+in a later poll. A recorded zero contributes to coverage. A missing count leaves
+that unit unknown. The existing hourly component summary counts ends and does
+not supply a usage-coverage denominator. [LLM adapter behavior](../services/llm/docs/ARCHITECTURE.md#provider-usage-observations)
+
+Enable speech observations with a reader that accepts `meeting.capture` and
+`provider.speech` from the `meeting` source. To join the bot recording marks, enable
+`RECORDING_TRACE_ENABLED` on the recording bot and shared telemetry on meeting.
+Without a bot parent, meeting still groups its streams under a local capture.
+A live bot session keeps the capture root as the parent of its manual or disconnect-triggered stop.
+Group attempts by their recording parent to investigate concurrent speakers and reopens. Use `submitted_audio_ms`
+to quantify what the SDK accepted from the app. Provider-billed seconds and
+invoice amounts are separate measurements. [Speech usage per stream](../services/meeting/docs/ARCHITECTURE.md#speech-usage-per-stream)
 
 ## Offline replay
 

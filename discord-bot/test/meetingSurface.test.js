@@ -685,3 +685,65 @@ test('save:false recordings continue to follow channel moves', async () => {
   assert.equal(fakes.stopCalls.length, 0);
   await surface.stop('1');
 });
+
+test('the audio socket receives the same recording span that marks capture start', async () => {
+  const fakes = makeFakes();
+  const marks = [];
+  const trace = {
+    traceparent: '00-' + '3'.repeat(32) + '-' + '4'.repeat(16) + '-01',
+    mark(value) {
+      marks.push(value);
+    },
+  };
+  const ids = [];
+  const surface = createMeetingSurface({
+    ...fakes,
+    genId: () => 'fixture-session',
+    beginTrace(id) {
+      ids.push(id);
+      return trace;
+    },
+  });
+  const status = await surface.start({
+    guildId: 'fixture-guild',
+    voiceChannel: { id: 'voice' },
+    textChannel: { id: 'text' },
+  });
+  assert.equal(status.status, 'recording');
+  assert.deepEqual(ids, ['fixture-session']);
+  assert.equal(fakes.openStreamCalls[0].opts.trace, trace);
+  assert.deepEqual(marks, ['record.saved_requested', 'capture.started']);
+});
+
+test('manual and disconnect stops keep the live recording as their span parent', async () => {
+  const { createMeetingClient } = await import('../src/meeting/meetingClient.js');
+  const { createStopTracer } = await import('../src/meeting/stopTrace.js');
+  for (const manual of [true, false]) {
+    const fakes = makeFakes();
+    const records = [];
+    const beginTrace = createStopTracer({
+      write(line, done) {
+        records.push(JSON.parse(line));
+        done();
+      },
+    });
+    const client = createMeetingClient({
+      baseUrl: 'https://meeting.invalid',
+      apiKey: 'fixture',
+      beginTrace,
+      fetchImpl: async () => ({ ok: true, json: async () => ({ audio_drain: 'confirmed' }) }),
+    });
+    const surface = createMeetingSurface({
+      ...fakes,
+      meetingClient: { ...fakes.meetingClient, stop: client.stop },
+      beginTrace,
+    });
+    await surface.start({ guildId: 'guild', voiceChannel: { id: 'voice' }, textChannel: {} });
+    if (manual) await surface.stop('guild');
+    else await fakes.openStreamOpts[0].onClose();
+    const started = records.find((row) => row.event_name === 'capture.started');
+    const stopping = records.find((row) => row.event_name === 'stop.request');
+    assert.equal(stopping.trace_id, started.trace_id);
+    assert.equal(stopping.parent_span_id, started.span_id);
+  }
+});

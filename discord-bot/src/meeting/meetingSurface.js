@@ -14,6 +14,7 @@ export function createMeetingSurface({
   // says nothing is recording, and nobody knows the meeting was lost.
   notify = async () => {},
   deliverRecord,
+  beginTrace,
   now = Date.now,
   genId = randomUUID,
 }) {
@@ -23,12 +24,27 @@ export function createMeetingSurface({
   // stored on the session (not read off the stopping interaction) so the
   // minutes always @-mention the person who asked for them -- including when
   // the recording ends via auto-stop, where there's no interaction at all.
-  async function start({ guildId, voiceChannel, textChannel, requesterId, name, save = true }) {
-    if (sessions.has(guildId)) {
-      return { status: 'already-recording' };
-    }
+  async function start(request) {
+    if (sessions.has(request.guildId)) return { status: 'already-recording' };
 
     const sessionId = genId();
+    const trace = beginTrace?.(sessionId);
+    const { save = true } = request;
+    trace?.mark(save ? 'record.saved_requested' : 'record.pdf_requested');
+    let result;
+    try {
+      result = await startCapture(request, sessionId, trace);
+    } finally {
+      trace?.mark(result?.status === 'recording' ? 'capture.started' : 'capture.start_failed');
+    }
+    return result;
+  }
+
+  async function startCapture(
+    { guildId, voiceChannel, textChannel, requesterId, name, save = true },
+    sessionId,
+    trace,
+  ) {
     // Both are read by teardown, which openStream can invoke before either has
     // been assigned -- hence `let ... = null` rather than a const below.
     let recorder = null;
@@ -127,6 +143,7 @@ export function createMeetingSurface({
     };
 
     stream = meetingClient.openStream(sessionId, {
+      trace,
       guildId,
       onError: () => salvage('connection error'),
       // A clean close counts too: an auth rejection, a duplicate session, or a
@@ -182,6 +199,7 @@ export function createMeetingSurface({
     // actually find the session and tear it down (it keys off sessionId).
     sessions.set(guildId, {
       sessionId,
+      trace,
       stream,
       recorder,
       textChannel,
@@ -301,10 +319,11 @@ export function createMeetingSurface({
             participants: [...session.participants.values()],
           }
         : undefined;
-      const report = await meetingClient.stop(sessionId, {
-        title: name,
-        ...(record ? { record } : {}),
-      });
+      const report = await meetingClient.stop(
+        sessionId,
+        { title: name, ...(record ? { record } : {}) },
+        session.trace,
+      );
       if (report.record) {
         // Independent of the PDF: a failed attachment must not suppress the
         // durable link, and a failed delivery must not fail finalization.

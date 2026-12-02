@@ -6,6 +6,7 @@ The `openai` SDK is imported lazily on the first embedding request.
 
 import math
 import threading
+from contextlib import ExitStack
 
 from src.providers.base import (
     EmbeddingRequest,
@@ -18,6 +19,10 @@ from src.providers.base import (
     ProviderUnsupportedModel,
     validate_vector,
 )
+
+from src.providers.raw_responses import openai_raw_create
+
+from .openai_attempts import track_openai
 
 _MODEL_IDS = {
     "openai-embed-3-small": "text-embedding-3-small",
@@ -102,68 +107,79 @@ class OpenAIEmbeddingProvider:
         except ImportError as exc:
             raise ProviderUnavailable("the openai package is not installed") from exc
 
-        try:
-            client = self._get_client()
-            raw_response = client.embeddings.with_raw_response.create(
-                model=model_id, input=request.inputs, dimensions=dimensions
-            )
-            payload = raw_response.http_response.json(object_pairs_hook=_unique_object)
-            if isinstance(payload, dict) and isinstance(payload.get("data"), list):
-                for i, item in enumerate(payload["data"]):
-                    if isinstance(item, dict) and isinstance(item.get("embedding"), list):
-                        validate_vector(item["embedding"], i, dimensions)
-            response = raw_response.parse()
-        except RateLimitError as exc:
-            raise ProviderRateLimited("OpenAI embedding rate limited") from exc
-        except (APITimeoutError, APIConnectionError) as exc:
-            raise ProviderTimeout("OpenAI embedding timeout") from exc
-        except APIStatusError as exc:
-            raise ProviderUnavailable("OpenAI embedding request failed") from exc
-        except ProviderError:
-            # Already typed and already correct (e.g. ProviderNotConfigured from
-            # _get_client). Must precede the catch-all or it gets reclassified.
-            raise
-        except Exception as exc:  # auth/config faults must not escape as a 500
-            raise ProviderUnavailable(f"openai embedding failed: {type(exc).__name__}") from exc
+        # Start accounting after client setup and close it after normalized failures.
+        with ExitStack() as scope:
+            try:
+                client = self._get_client()
+                create = client.embeddings.with_raw_response.create
+                attempt = scope.enter_context(track_openai(client, "provider.embed", model))
+                raw_response = openai_raw_create(
+                    create,
+                    attempt,
+                    "prompt_tokens",
+                    model=model_id,
+                    input=request.inputs,
+                    dimensions=dimensions,
+                )
+                payload = raw_response.http_response.json(object_pairs_hook=_unique_object)
+                usage = payload.get("usage") if isinstance(payload, dict) else None
+                if isinstance(usage, dict):
+                    attempt.usage(usage.get("prompt_tokens"))
+                if isinstance(payload, dict) and isinstance(payload.get("data"), list):
+                    for i, item in enumerate(payload["data"]):
+                        if isinstance(item, dict) and isinstance(item.get("embedding"), list):
+                            validate_vector(item["embedding"], i, dimensions)
+                response = raw_response.parse()
+            except RateLimitError as exc:
+                raise ProviderRateLimited("OpenAI embedding rate limited") from exc
+            except (APITimeoutError, APIConnectionError) as exc:
+                raise ProviderTimeout("OpenAI embedding timeout") from exc
+            except APIStatusError as exc:
+                raise ProviderUnavailable("OpenAI embedding request failed") from exc
+            except ProviderError:
+                # Already typed and already correct (e.g. ProviderNotConfigured from
+                # _get_client). Must precede the catch-all or it gets reclassified.
+                raise
+            except Exception as exc:  # auth/config faults must not escape as a 500
+                raise ProviderUnavailable(f"openai embedding failed: {type(exc).__name__}") from exc
 
-        # Sort by index rather than trusting response order, then check the index
-        # set is exactly 0..n-1. A count-only check accepts indices like [0, 0, 2],
-        # where every width matches and the router relabels positionally — input 1
-        # would be stored holding input 0's vector, under a 200.
-        data = getattr(response, "data", None)
-        if not isinstance(data, list):
-            # sorted(None) raises a raw TypeError past the router's ladder.
-            raise ProviderUnavailable(
-                f"unexpected OpenAI response shape: data is {type(data).__name__}"
-            )
-        response_model = getattr(response, "model", None)
-        if not isinstance(response_model, str) or response_model != model_id:
-            raise ProviderUnavailable("OpenAI returned unexpected embedding model")
-        if any(type(getattr(item, "index", None)) is not int for item in data):
-            raise ProviderUnavailable("OpenAI returned invalid embedding indices")
-        items = sorted(data, key=lambda d: d.index)
-        indices = [item.index for item in items]
-        if indices != list(range(len(request.inputs))):
-            # Subsumes a plain count check: a wrong length cannot equal range(n).
-            raise ProviderUnavailable("OpenAI returned invalid embedding indices")
-        vectors = [getattr(item, "embedding", None) for item in items]
-        for i, vector in enumerate(vectors):
-            validate_vector(vector, i, dimensions)
+            # Sort by index rather than trusting response order, then check the index
+            # set is exactly 0..n-1. A count-only check accepts indices like [0, 0, 2],
+            # where every width matches and the router relabels positionally — input 1
+            # would be stored holding input 0's vector, under a 200.
+            data = getattr(response, "data", None)
+            if not isinstance(data, list):
+                # sorted(None) raises a raw TypeError past the router's ladder.
+                raise ProviderUnavailable(
+                    f"unexpected OpenAI response shape: data is {type(data).__name__}"
+                )
+            response_model = getattr(response, "model", None)
+            if not isinstance(response_model, str) or response_model != model_id:
+                raise ProviderUnavailable("OpenAI returned unexpected embedding model")
+            if any(type(getattr(item, "index", None)) is not int for item in data):
+                raise ProviderUnavailable("OpenAI returned invalid embedding indices")
+            items = sorted(data, key=lambda d: d.index)
+            indices = [item.index for item in items]
+            if indices != list(range(len(request.inputs))):
+                # Subsumes a plain count check: a wrong length cannot equal range(n).
+                raise ProviderUnavailable("OpenAI returned invalid embedding indices")
+            vectors = [getattr(item, "embedding", None) for item in items]
+            for i, vector in enumerate(vectors):
+                validate_vector(vector, i, dimensions)
 
-        # Usage reporting must never turn a 200 into a 500, so a malformed count
-        # is dropped rather than cast blindly.
-        usage = payload.get("usage") if isinstance(payload, dict) else None
-        raw_tokens = usage.get("prompt_tokens", 0) if isinstance(usage, dict) else 0
-        input_tokens = raw_tokens if type(raw_tokens) is int else 0
-        try:
-            if input_tokens < 0 or not math.isfinite(input_tokens):
+            # Usage reporting must never turn a 200 into a 500, so a malformed count
+            # is dropped rather than cast blindly.
+            raw_tokens = usage.get("prompt_tokens", 0) if isinstance(usage, dict) else 0
+            input_tokens = raw_tokens if type(raw_tokens) is int else 0
+            try:
+                if input_tokens < 0 or not math.isfinite(input_tokens):
+                    input_tokens = 0
+            except OverflowError:
                 input_tokens = 0
-        except OverflowError:
-            input_tokens = 0
 
-        return EmbeddingResult(
-            vectors=vectors,
-            model=model_id,
-            dimensions=dimensions,
-            input_tokens=input_tokens,
-        )
+            return EmbeddingResult(
+                vectors=vectors,
+                model=model_id,
+                dimensions=dimensions,
+                input_tokens=input_tokens,
+            )

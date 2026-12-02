@@ -35,6 +35,7 @@ from src.providers.base import (
     ProviderTimeout,
     ProviderUnavailable,
 )
+from src.providers import sdk_attempts
 from src.providers.raw_responses import validate_converse_response
 from src.providers.tool_blocks import (
     content_list,
@@ -59,6 +60,18 @@ _RATE_LIMIT_CODES = {
     "TooManyRequestsException",
     "ServiceQuotaExceededException",
 }
+
+
+def _rate_limited(response, status=None):
+    if not isinstance(response, dict):
+        return status == 429
+    error = response.get("Error")
+    code = error.get("Code") if isinstance(error, dict) else None
+    metadata = response.get("ResponseMetadata")
+    if status is None and isinstance(metadata, dict):
+        status = metadata.get("HTTPStatusCode")
+    return status == 429 or (isinstance(code, str) and code in _RATE_LIMIT_CODES)
+
 
 # Genuine timeout/connection failures (map to 504). Other BotoCoreError subtypes
 # — NoCredentialsError, ParamValidationError, etc. — are config faults, not timeouts.
@@ -150,13 +163,38 @@ class BedrockConverseProvider:
         self._default_model = default_model
         self._timeout_s = timeout_s
         if isinstance(self._client, BaseClient):
+            for event, callback in (
+                ("before-send", self._before_send),
+                ("response-received", self._response_received),
+            ):
+                self._client.meta.events.register(
+                    f"{event}.bedrock-runtime.Converse",
+                    callback,
+                    unique_id=f"meter-{event}-{id(self)}",
+                )
             self._client.meta.events.register(
                 "before-parse.bedrock-runtime.Converse",
                 self._before_parse,
                 unique_id=f"llm-tool-response-{id(self)}",
             )
 
+    def _before_send(self, **kwargs):
+        if series := sdk_attempts.current(self, "bedrock-converse"):
+            series.start()
+
+    def _response_received(self, response_dict, parsed_response, exception, **kwargs):
+        series = sdk_attempts.current(self, "bedrock-converse")
+        if not series:
+            return
+        if exception:
+            series.finish("timed_out" if isinstance(exception, _TIMEOUT_ERRORS) else "failed")
+        elif response_dict and response_dict["status_code"] >= 300:
+            limited = _rate_limited(parsed_response, response_dict["status_code"])
+            series.finish("rate_limited" if limited else "failed")
+
     def _before_parse(self, operation_model, response_dict, **kwargs) -> None:
+        if series := sdk_attempts.current(self, "bedrock-converse"):
+            series.wire_usage(response_dict.get("body"), "inputTokens", "outputTokens")
         if _ACTIVE_TOOL_PROVIDER.get() is self:
             try:
                 validate_converse_response(response_dict, operation_model)
@@ -170,9 +208,13 @@ class BedrockConverseProvider:
             raise ProviderUnavailable(f"unsupported model: {model!r}")
 
     def chat(self, request: LLMRequest) -> LLMResult:
-        if tool_mode(request):
-            return self._chat_with_tools(request)
         model = request.model or self._default_model
+        with sdk_attempts.track(self, "bedrock-converse", model):
+            if tool_mode(request):
+                return self._chat_with_tools(request)
+            return self._chat_plain(request, model)
+
+    def _chat_plain(self, request, model):
         bedrock_id = self._model_id(model)
         kwargs: dict = {
             "modelId": bedrock_id,
@@ -192,8 +234,7 @@ class BedrockConverseProvider:
         try:
             response = self._client.converse(**kwargs)
         except ClientError as exc:
-            code = exc.response.get("Error", {}).get("Code", "")
-            if code in _RATE_LIMIT_CODES:
+            if _rate_limited(exc.response):
                 raise ProviderRateLimited(str(exc)) from exc
             raise ProviderUnavailable(str(exc)) from exc
         except _TIMEOUT_ERRORS as exc:
@@ -259,9 +300,7 @@ class BedrockConverseProvider:
         try:
             response = self._client.converse(**kwargs)
         except ClientError as exc:
-            error = exc.response.get("Error")
-            code = error.get("Code") if isinstance(error, dict) else None
-            if isinstance(code, str) and code in _RATE_LIMIT_CODES:
+            if _rate_limited(exc.response):
                 raise ProviderRateLimited("Bedrock rate limited") from None
             raise ProviderUnavailable("Bedrock request failed") from None
         except _TIMEOUT_ERRORS:

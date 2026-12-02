@@ -126,8 +126,8 @@ class _SpeakerBuffer:
     def __init__(self, display_name: str, stream, decoder):
         self.display_name = display_name
         # This speaker's PERSISTENT Transcribe stream. Audio is pushed into it
-        # as it arrives and is never replayed: each second of speech is billed
-        # once, and polling the rolling transcript is free.
+        # as it arrives. Polling the rolling transcript reads finalized words
+        # from memory without sending audio to the provider again.
         #
         # The previous design re-ran a fresh transcription over the speaker's
         # whole accumulated buffer on every transcript_view() AND at stop(), so

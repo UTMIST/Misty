@@ -4,6 +4,7 @@ import json
 import logging
 import threading
 import traceback
+from contextlib import ExitStack
 
 from contracts.models import OPENAI_MODELS
 from contracts.tool_validation import validate_reasoning_state
@@ -22,7 +23,7 @@ from src.providers.base import (
     ProviderUnavailable,
     ProviderUnsupportedModel,
 )
-from src.providers.raw_responses import decode_json_object
+from src.providers.raw_responses import decode_json_object, openai_raw_create
 from src.providers.tool_blocks import (
     content_list,
     text_value,
@@ -31,6 +32,8 @@ from src.providers.tool_blocks import (
     validate_response_blocks,
     validate_tool_request,
 )
+
+from .openai_attempts import track_openai
 
 _logger = logging.getLogger(__name__)
 
@@ -266,40 +269,50 @@ class OpenAIChatProvider:
 
         stage = "request"
         upstream_status = None
-        try:
-            response = self._get_client().responses.with_raw_response.create(**kwargs)
-            upstream_status = response.http_response.status_code
-            stage = "response_decode"
-            payload = decode_json_object(response.http_response.content)
-            stage = "response_validation"
-            return _result(
-                payload,
-                expected_model=model,
-                structured=structured,
-                tool_names=tool_names,
-                used_ids=used_ids,
-            )
-        except RateLimitError:
-            raise ProviderRateLimited("OpenAI chat rate limited") from None
-        except (APITimeoutError, APIConnectionError):
-            raise ProviderTimeout("OpenAI chat timeout") from None
-        except ProviderError:
-            raise
-        except Exception as exc:
-            if isinstance(exc, APIStatusError):
-                upstream_status = exc.status_code
-            # Exception text, traceback source lines, and locals can contain
-            # prompts, credentials, tool data, or provider bodies. Log only
-            # code locations and diagnostic metadata, never exc_info or str(exc).
-            locations = " > ".join(
-                f"{frame.f_code.co_name}:{lineno}"
-                for frame, lineno in traceback.walk_tb(exc.__traceback__)
-            )
-            _logger.warning(
-                "OpenAI chat request failed: stage=%s exception=%s upstream_status=%s locations=%s",
-                stage,
-                type(exc).__name__,
-                upstream_status,
-                locations,
-            )
-            raise ProviderUnavailable("OpenAI chat request failed") from None
+        # Start accounting after client setup and close it after normalized failures.
+        with ExitStack() as scope:
+            try:
+                client = self._get_client()
+                create = client.responses.with_raw_response.create
+                attempt = scope.enter_context(track_openai(client, "provider.chat", model))
+                response = openai_raw_create(
+                    create, attempt, "input_tokens", "output_tokens", **kwargs
+                )
+                upstream_status = response.http_response.status_code
+                stage = "response_decode"
+                payload = decode_json_object(response.http_response.content)
+                usage = payload.get("usage")
+                if isinstance(usage, dict):
+                    attempt.usage(usage.get("input_tokens"), usage.get("output_tokens"))
+                stage = "response_validation"
+                return _result(
+                    payload,
+                    expected_model=model,
+                    structured=structured,
+                    tool_names=tool_names,
+                    used_ids=used_ids,
+                )
+            except RateLimitError:
+                raise ProviderRateLimited("OpenAI chat rate limited") from None
+            except (APITimeoutError, APIConnectionError):
+                raise ProviderTimeout("OpenAI chat timeout") from None
+            except ProviderError:
+                raise
+            except Exception as exc:
+                if isinstance(exc, APIStatusError):
+                    upstream_status = exc.status_code
+                # Exception text, traceback source lines, and locals can contain
+                # prompts, credentials, tool data, or provider bodies. Log only
+                # code locations and diagnostic metadata, never exc_info or str(exc).
+                locations = " > ".join(
+                    f"{frame.f_code.co_name}:{lineno}"
+                    for frame, lineno in traceback.walk_tb(exc.__traceback__)
+                )
+                _logger.warning(
+                    "OpenAI chat request failed: stage=%s exception=%s upstream_status=%s locations=%s",
+                    stage,
+                    type(exc).__name__,
+                    upstream_status,
+                    locations,
+                )
+                raise ProviderUnavailable("OpenAI chat request failed") from None

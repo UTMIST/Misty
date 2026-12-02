@@ -20,7 +20,9 @@
       "meeting.handoff",
       "meeting.minutes",
       "meeting.pdf",
-      "meeting.handoff_recovery"
+      "meeting.handoff_recovery",
+      "meeting.capture",
+      "provider.speech"
     ],
     "documentation-system": [
       "catalog.accept",
@@ -52,7 +54,10 @@
     ],
     "verification": [],
     "team-tracking": [],
-    "llm": []
+    "llm": [
+      "provider.chat",
+      "provider.embed"
+    ]
   },
   "result": [
     "started",
@@ -131,6 +136,16 @@
       "drop_malformed_ws_frame",
       "drop_feed_raised",
       "drop_speaker_finalize_failed"
+    ],
+    "provider.chat": [
+      "input_tokens",
+      "output_tokens"
+    ],
+    "provider.embed": [
+      "input_tokens"
+    ],
+    "provider.speech": [
+      "submitted_audio_ms"
     ]
   },
   "routes": [
@@ -240,5 +255,32 @@
     "pdf.posted",
     "pdf.error",
     "notice.error"
-  ]
+  ],
+  "provider_models": {
+    "provider.chat": {
+      "openai": [
+        "gpt-6.1-sol",
+        "gpt-6.2-sol"
+      ],
+      "bedrock": [
+        "claude-sonnet-4-6",
+        "claude-opus-4-6"
+      ],
+      "bedrock-converse": [
+        "claude-sonnet-4-6",
+        "claude-opus-4-6"
+      ]
+    },
+    "provider.embed": {
+      "openai": [
+        "openai-embed-3-small",
+        "openai-embed-3-large"
+      ]
+    },
+    "provider.speech": {
+      "aws-transcribe": [
+        "standard-streaming"
+      ]
+    }
+  }
 }

@@ -1,10 +1,29 @@
 """Tests for the AWS Transcribe streaming wrapper, using a fake client (no network)."""
 
 import asyncio
+import json
+from types import SimpleNamespace
+
+import pytest
+from platform_auth import telemetry
 
 from amazon_transcribe.model import Alternative, Item, Result, Transcript, TranscriptEvent
 
 from src.stt.transcribe import create_transcription_stream
+
+
+@pytest.fixture
+def speech_events(monkeypatch):
+    received = []
+    monkeypatch.setenv("TELEMETRY_ENABLED", "true")
+    monkeypatch.setenv("TELEMETRY_ENV", "local")
+
+    def collect(event):
+        if event["operation"] == "provider.speech":
+            received.append(event)
+
+    monkeypatch.setattr(telemetry, "_emitter", SimpleNamespace(offer=collect))
+    return received
 
 
 class _FakeInputStream:
@@ -177,7 +196,7 @@ def test_streaming_sends_audio_once_and_exposes_words_as_they_finalize():
     asyncio.run(scenario())
 
 
-def test_streaming_reopens_after_the_aws_stream_ends_and_offsets_word_times():
+def test_streaming_reopens_after_the_aws_stream_ends_and_offsets_word_times(speech_events):
     """AWS ends a streaming session on its own (idle timeout, or the 4h cap). If
     the speaker talks again afterwards we must transparently open a NEW stream --
     and offset its word times by the audio already sent, because each stream
@@ -186,7 +205,7 @@ def test_streaming_reopens_after_the_aws_stream_ends_and_offsets_word_times():
     async def scenario():
         client = _LiveClient()
         stream = create_transcription_stream(region="us-east-1", client=client)
-        stream.start()
+        await asyncio.to_thread(stream.start, asyncio.get_running_loop())
 
         # 1000ms of audio through the first stream, which then ends by itself.
         stream.send(b"\x00" * (32 * 1000))
@@ -211,10 +230,27 @@ def test_streaming_reopens_after_the_aws_stream_ends_and_offsets_word_times():
             {"text": "world", "start_ms": 1512},
         ]
 
-    asyncio.run(scenario())
+    with telemetry.span("http.request", service="meeting") as parent:
+        asyncio.run(scenario())
+    assert [e["event_name"] for e in speech_events] == ["start", "end", "start", "end"]
+    ends = speech_events[1::2]
+    assert [e["result"] for e in ends] == ["disconnected", "success"]
+    assert [e["measures"] for e in ends] == [
+        {"submitted_audio_ms": 1000},
+        {"submitted_audio_ms": 20},
+    ]
+    assert len({e["span_id"] for e in ends}) == 2
+    assert all(
+        e["parent_span_id"] == parent.ids["span_id"] and e["trace_id"] == parent.ids["trace_id"]
+        for e in ends
+    )
+    assert all(
+        e["provider"] == "aws-transcribe" and e["model"] == "standard-streaming" for e in ends
+    )
+    assert "hello" not in json.dumps(speech_events)
 
 
-def test_streaming_abort_is_sync_and_stops_the_stream():
+def test_streaming_abort_is_sync_and_stops_the_stream(speech_events):
     """discard() (abrupt WS drop) is synchronous and must still tear the AWS
     stream down rather than leaking it until its idle timeout."""
 
@@ -235,10 +271,14 @@ def test_streaming_abort_is_sync_and_stops_the_stream():
             await asyncio.sleep(0)
 
         assert stream.is_running() is False
+        assert not any(t.get_coro().__qualname__ == "Queue.get" for t in asyncio.all_tasks())
         # And it must stay torn down -- no reopen behind our back.
         assert stream.words() == []
 
     asyncio.run(scenario())
+    assert [e["event_name"] for e in speech_events] == ["start", "end"]
+    assert speech_events[-1]["result"] == "cancelled"
+    assert speech_events[-1]["measures"] == {"submitted_audio_ms": 20}
 
 
 def test_streaming_survives_a_failing_stream_and_keeps_earlier_words():
@@ -340,7 +380,7 @@ def test_pending_replay_audio_is_flushed_when_close_follows_a_restart():
     asyncio.run(scenario())
 
 
-def test_abort_before_the_pump_spawns_does_not_leak_a_task():
+def test_abort_before_the_pump_spawns_does_not_leak_a_task(speech_events):
     """``start()`` schedules the pump via ``call_soon_threadsafe``, so there is a
     window where ``_task`` is still None. An ``abort()`` landing in that window
     must not let the pump spawn anyway and park forever on a queue nothing will
@@ -357,6 +397,7 @@ def test_abort_before_the_pump_spawns_does_not_leak_a_task():
         assert stream.is_running() is False, "pump spawned and leaked despite abort()"
 
     asyncio.run(scenario())
+    assert speech_events == []
 
 
 def test_session_ending_alongside_new_audio_restarts_instead_of_dying():
@@ -487,7 +528,8 @@ def test_aclose_surfaces_finals_emitted_only_after_end_stream():
     asyncio.run(scenario())
 
 
-def test_aclose_gives_up_on_a_stream_that_never_closes():
+@pytest.mark.parametrize("input_stalls", [False, True])
+def test_aclose_gives_up_on_a_stream_that_never_closes(speech_events, input_stalls):
     """A service that accepts end_stream() but never closes its output stream
     must not hang finalize -- stop() would block the whole meeting, and the bot
     would time out and lose the minutes. Words already finalized are kept."""
@@ -496,7 +538,9 @@ def test_aclose_gives_up_on_a_stream_that_never_closes():
         def __init__(self):
             self.output_stream = _LiveOutputStream()
             self.input_stream = _FakeInputStream(self.output_stream)
-            # end_stream() succeeds but the output stream is never finished.
+            if input_stalls:
+                self.input_stream.end_stream = asyncio.Event().wait
+            # Otherwise end_stream() succeeds but the output never finishes.
 
     class _C:
         def __init__(self):
@@ -521,7 +565,7 @@ def test_aclose_gives_up_on_a_stream_that_never_closes():
         original = mod.FINAL_FLUSH_TIMEOUT_S
         mod.FINAL_FLUSH_TIMEOUT_S = 0.05  # keep the test fast
         try:
-            words = await asyncio.wait_for(stream.aclose(), 5)
+            words = await asyncio.wait_for(stream.aclose(), 1)
         finally:
             mod.FINAL_FLUSH_TIMEOUT_S = original
 
@@ -532,6 +576,9 @@ def test_aclose_gives_up_on_a_stream_that_never_closes():
         ]
 
     asyncio.run(scenario())
+    assert [e["event_name"] for e in speech_events] == ["start", "end"]
+    assert speech_events[-1]["result"] == "timed_out"
+    assert speech_events[-1]["measures"] == {"submitted_audio_ms": 20}
 
 
 def test_audio_sent_just_before_close_is_not_jumped_by_the_sentinel():
@@ -690,7 +737,7 @@ def test_repeated_aws_idle_timeouts_do_not_disable_a_speaker():
     asyncio.run(scenario())
 
 
-def test_a_session_that_never_delivers_still_counts_as_a_failure():
+def test_a_session_that_never_delivers_still_counts_as_a_failure(speech_events):
     """The give-up path must survive: a stream that fails WITHOUT ever accepting
     audio is genuinely broken, and retrying it forever would spin."""
 
@@ -711,12 +758,17 @@ def test_a_session_that_never_delivers_still_counts_as_a_failure():
             await drain(stream)
         await stream.aclose()
 
+        ends = [e for e in speech_events if e["event_name"] == "end"]
+        assert len(ends) == client.calls
+        assert all(
+            e["result"] == "failed" and e["measures"] == {"submitted_audio_ms": 0} for e in ends
+        )
         assert client.calls <= 4, f"retried {client.calls} times; the give-up bound is gone"
 
     asyncio.run(scenario())
 
 
-def test_a_hanging_connect_does_not_wedge_finalize():
+def test_a_hanging_connect_does_not_wedge_finalize(speech_events):
     """`start_stream_transcription` has no timeout of its own. If AWS accepts
     the socket and never answers, the pump blocks forever, `aclose()`'s
     `await self._task` never returns, and `MeetingSession.stop()` -- which has
@@ -744,3 +796,184 @@ def test_a_hanging_connect_does_not_wedge_finalize():
         assert words == []
 
     asyncio.run(scenario())
+    assert [e["event_name"] for e in speech_events] == ["start", "end"]
+    assert speech_events[-1]["result"] == "timed_out"
+    assert speech_events[-1]["measures"] == {"submitted_audio_ms": 0}
+
+
+@pytest.mark.parametrize(("size", "expected_ms"), [(26, 0), (46, 1)])
+def test_only_successfully_submitted_bytes_enter_stream_duration(speech_events, size, expected_ms):
+    async def scenario():
+        client = _LiveClient()
+        stream = create_transcription_stream(region="us-east-1", client=client, sample_rate=44100)
+        stream.start()
+        # Each chunk is submillisecond; combine both before flooring.
+        stream.send(bytes(size))
+        stream.send(bytes(size))
+        await drain(stream)
+
+        async def fail_send(audio_chunk):
+            raise RuntimeError("send rejected")
+
+        client.streams[0].input_stream.send_audio_event = fail_send
+        stream.send(bytes(88200))
+        await stream.aclose()
+        assert len(client.calls) == 1
+
+    asyncio.run(scenario())
+    assert speech_events[-1]["result"] == "failed"
+    assert speech_events[-1]["measures"] == {"submitted_audio_ms": expected_ms}
+
+
+def test_closing_unused_stream_does_not_open_a_speech_attempt(speech_events):
+    async def scenario():
+        client = _LiveClient()
+        stream = create_transcription_stream(region="us-east-1", client=client)
+        stream.start()
+        assert await stream.aclose() == []
+        assert client.calls == []
+
+    asyncio.run(scenario())
+    assert speech_events == []
+
+
+def test_transcribe_quota_error_marks_only_the_attempt(speech_events, caplog):
+    from amazon_transcribe.exceptions import LimitExceededException
+
+    class Limited:
+        async def start_stream_transcription(self, **kwargs):
+            raise LimitExceededException("private quota message")
+
+    async def scenario():
+        stream = create_transcription_stream(region="us-east-1", client=Limited())
+        stream.start()
+        stream.send(bytes(640))
+        assert await stream.aclose() == []
+
+    asyncio.run(scenario())
+    assert speech_events[-1]["result"] == "rate_limited"
+    assert speech_events[-1]["measures"] == {"submitted_audio_ms": 0}
+    assert "private quota" not in json.dumps(speech_events)
+    assert "LimitExceededException" in caplog.text and "private quota" not in caplog.text
+
+
+@pytest.mark.parametrize("failure_at", ["end_input", "read_output"])
+def test_aclose_finishes_if_provider_raises_during_final_flush(speech_events, failure_at):
+    async def scenario():
+        client = _IdlingClient()
+        stream = create_transcription_stream(region="us-east-1", client=client)
+        stream.start()
+        stream.send(b"a" * 640)
+        await drain(stream)
+        current = client.streams[0]
+        current.output_stream.push(_final_event())
+        await drain(stream)
+        calls = []
+
+        async def end_stream():
+            calls.append(1)
+            failure = RuntimeError("provider disconnected during final flush")
+            if failure_at == "end_input":
+                raise failure
+            current.output_stream.raise_next(failure)
+
+        current.input_stream.end_stream = end_stream
+        words = await asyncio.wait_for(stream.aclose(), timeout=0.5)
+        assert [word["text"] for word in words] == ["hello", "world"]
+        assert calls == [1]
+        assert len(client.streams) == 1
+
+    asyncio.run(scenario())
+    assert speech_events[-1]["result"] == "failed"
+    assert speech_events[-1]["measures"] == {"submitted_audio_ms": 20}
+
+
+def test_output_error_racing_last_chunk_delivers_it_once_on_reopen():
+    class ReopeningClient(_LiveClient):
+        async def start_stream_transcription(self, **kwargs):
+            if not self.streams:
+                first = _RaisingStream()
+                self.streams.append(first)
+                return first
+            return await super().start_stream_transcription(**kwargs)
+
+    async def scenario():
+        client = ReopeningClient()
+        stream = create_transcription_stream(region="us-east-1", client=client)
+        stream.start()
+        stream.send(b"a" * 640)
+        await drain(stream)
+        client.streams[0].output_stream.raise_next(RuntimeError("provider closed stream"))
+        stream.send(b"b" * 640)
+        await asyncio.wait_for(stream.aclose(), timeout=0.5)
+        assert [s.input_stream.sent_chunks for s in client.streams] == [[b"a" * 640], [b"b" * 640]]
+
+    asyncio.run(scenario())
+
+
+def test_stalled_input_cleanup_allows_speech_to_reopen(monkeypatch):
+    async def scenario():
+        client = _LiveClient()
+        stream = create_transcription_stream(region="us-east-1", client=client)
+        stream.start()
+        stream.send(bytes(640))
+        await drain(stream)
+        first = client.streams[0]
+        first.input_stream.end_stream = asyncio.Event().wait
+        first.output_stream.finish()
+        stream.send(b"b" * 640)
+        await asyncio.wait_for(stream.aclose(), 1)
+        assert [s.input_stream.sent_chunks for s in client.streams] == [[bytes(640)], [b"b" * 640]]
+
+    monkeypatch.setattr("src.stt.transcribe.FINAL_FLUSH_TIMEOUT_S", 0.05)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("stall_first", [False, True])
+def test_stalled_audio_submission_allows_close_and_preserves_remaining_audio(
+    monkeypatch, speech_events, stall_first
+):
+    from src.stt import transcribe
+
+    monkeypatch.setattr(transcribe, "AUDIO_SEND_TIMEOUT_S", 0.05)
+    blocked = b"b" * 640
+    tail = b"c" * 640
+
+    class StallOnce(_LiveClient):
+        async def start_stream_transcription(self, **kwargs):
+            stream = await super().start_stream_transcription(**kwargs)
+            if len(self.streams) == 1:
+                send = stream.input_stream.send_audio_event
+
+                async def submit(audio_chunk):
+                    if audio_chunk == blocked:
+                        await asyncio.Event().wait()
+                    await send(audio_chunk)
+
+                stream.input_stream.send_audio_event = submit
+            return stream
+
+    async def scenario():
+        client = StallOnce()
+        stream = create_transcription_stream(region="us-east-1", client=client)
+        stream.start()
+        if not stall_first:
+            stream.send(bytes(640))
+            await drain(stream)
+            client.streams[0].output_stream.push(_final_event())
+            await drain(stream)
+        stream.send(blocked)
+        stream.send(tail)
+        words = await asyncio.wait_for(stream.aclose(), timeout=1)
+        assert [s.input_stream.sent_chunks for s in client.streams] == [
+            [] if stall_first else [bytes(640)],
+            [tail],
+        ]
+        assert [w["text"] for w in words] == ([] if stall_first else ["hello", "world"])
+
+    asyncio.run(scenario())
+    ends = [r for r in speech_events if r["event_name"] == "end"]
+    assert [(r["result"], r["measures"]["submitted_audio_ms"]) for r in ends] == [
+        ("timed_out", 0 if stall_first else 20),
+        ("success", 20),
+    ]

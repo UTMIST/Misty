@@ -37,6 +37,28 @@ def decode_json_object(body: bytes) -> dict:
     return value
 
 
+def openai_raw_create(create, attempt, input_field, output_field=None, **kwargs):
+    """Read billed usage on HTTP errors if the SDK already buffered a small body."""
+    from httpx import ResponseNotRead
+    from openai import APIStatusError
+    from platform_auth.telemetry import enabled
+
+    try:
+        return create(**kwargs)
+    except APIStatusError as error:
+        if not enabled():
+            raise
+        try:
+            body = error.response.content  # .content never reads an unconsumed HTTPX stream.
+            if isinstance(body, bytes) and len(body) <= 16 * 1024:
+                usage = decode_json_object(body).get("usage")
+                if isinstance(usage, dict):
+                    attempt.usage(usage.get(input_field), usage.get(output_field))
+        except (ResponseNotRead, ValueError):
+            pass
+        raise
+
+
 def _validate_shape(value, shape: Shape) -> None:
     kind = shape.type_name
     if kind == "structure" and shape.is_document_type:

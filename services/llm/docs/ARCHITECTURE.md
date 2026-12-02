@@ -53,6 +53,32 @@ Vendor-specific model resolution lives behind the Protocol. Routers never import
 
 Chat provider selection is a `Callable` registry in `src/providers/registry.py` — `LLM_PROVIDER` names a key, the builder constructs the implementation from `Settings`. Adding a chat backend is a new module plus one dict entry.
 
+## Provider usage observations
+
+With collection enabled, the adapter emits a child span for each chat or
+embedding provider attempt. A caller retry and an SDK retry each get a fresh
+span ID. OpenAI HTTP redirects also begin a new attempt. For a retried OpenAI
+send, the previous attempt closes when the next send begins, so its elapsed time
+can include SDK backoff. A retried send with no response headers records a
+generic failure because the hook has no exception detail. The trace and parent IDs tie the attempts to the calling workflow
+when its spans are available. A direct call with no observed feature ancestor
+has unknown feature attribution.
+
+The start identifies the provider and the configured logical model from the
+allowlist. The end carries the outcome, elapsed milliseconds and any valid
+input or output token counts. Embeddings report input tokens only. A reported
+zero is stored as zero. Missing or invalid counts are omitted, even where the
+legacy HTTP response has a numeric fallback. A failed local response validation
+can still leave known provider usage. OpenAI error replies can supply counts in
+a buffered JSON body of up to 16 KiB. Bedrock metering reads the SDK’s buffered
+response within the existing 1 MiB JSON guard. An unavailable or oversized
+buffer leaves units unknown. A start without an end has unknown usage.
+
+Bedrock Converse treats HTTP 429 and modeled throttling codes as rate limits in
+both chat responses and usage observations.
+
+For collection and usage coverage, see the [measurement catalog](../../../docs/OBSERVABILITY-COLLECTION.md#event-contract-and-measurements).
+
 ## Embedding capability
 
 `EmbeddingProvider.embed(EmbeddingRequest) -> EmbeddingResult` is a separate Protocol:
