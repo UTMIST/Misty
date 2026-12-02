@@ -221,8 +221,13 @@ async function stalledSocket() {
   const closed = new Promise((resolve) => {
     requestClosed = resolve;
   });
+  const retryRecord = {
+    meeting_id: 'retry',
+    persistence_status: 'saved',
+    delivery_status: 'pending',
+  };
   const server = createServer((req, res) => {
-    if (req.url.endsWith('/retry')) return res.end('{"ready":true}');
+    if (req.url.endsWith('/retry')) return res.end(JSON.stringify(retryRecord));
     res.once('close', requestClosed);
     res.write('{"ready":');
   });
@@ -237,7 +242,7 @@ async function stalledSocket() {
   try {
     await assert.rejects(client.get('stall'), /timed out/);
     await closed;
-    assert.deepEqual(await client.get('retry'), { ready: true });
+    assert.deepEqual(await client.get('retry'), retryRecord);
   } finally {
     server.closeAllConnections();
     server.close();
