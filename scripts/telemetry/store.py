@@ -70,7 +70,7 @@ def extended_clock(value):
 
 
 def utc(value):
-    if not isinstance(value, str) or not 20 <= len(value) <= 40:
+    if not isinstance(value, str) or not 20 <= len(value) <= 48:
         raise ValueError("invalid timestamp")
     stamp = value.replace("Z", "+00:00")
     try:
@@ -92,6 +92,13 @@ def utc(value):
         parsed = datetime.fromisoformat(f"{day}T{clock}{match['sign']}{offset}")
     if parsed.tzinfo is None:
         raise ValueError("timestamp requires offset")
+    # CPython treats a fractional offset from 00:00:00 as exactly UTC.
+    # Recover that offset before normalizing receipt and sample timestamps.
+    offset = re.search(r"([+-])00(?::?00(?::?00)?)?[.,]([0-9]+)$", value)
+    if offset:
+        micros = int(offset[2][:6].ljust(6, "0"))
+        sign = 1 if offset[1] == "+" else -1
+        parsed = parsed.replace(tzinfo=timezone(timedelta(microseconds=sign * micros)))
     try:
         return parsed.astimezone(timezone.utc)
     except OverflowError as exc:
@@ -100,6 +107,18 @@ def utc(value):
 
 def iso(dt):
     return dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def first_event_time(stamp):
+    # Event keys have millisecond precision. Round an inclusive lower bound up.
+    stamp = stamp.astimezone(timezone.utc)
+    return iso(stamp + timedelta(microseconds=-stamp.microsecond % 1000))
+
+
+def sample_timestamp(stamp):
+    # Preserve the existing key for millisecond observations and their replays.
+    precision = "microseconds" if stamp.microsecond % 1000 else "milliseconds"
+    return stamp.isoformat(timespec=precision).replace("+00:00", "Z")
 
 
 def natural(value):
@@ -201,13 +220,35 @@ CREATE TABLE IF NOT EXISTS summaries(
 """
 
 
-def connect(path, env):
+class StoreMismatch(ValueError):
+    pass
+
+
+def check_collector(db, env, *, allow_empty=False):
+    objects = dict(db.execute("select name,type from sqlite_master"))
+    if not objects and allow_empty:
+        return
+    if any(
+        objects.get(name) != "table"
+        for name in ("meta", "events", "sources", "summaries")
+    ):
+        raise StoreMismatch("expected a collector database")
+    if db.execute("select 1 from meta where key='generated'").fetchone():
+        raise StoreMismatch("expected a collector database, received a snapshot")
+    binding = db.execute("select value from meta where key='environment'").fetchone()
+    if not binding or binding[0] != env:
+        raise StoreMismatch("environment mismatch")
+
+
+def connect(path, env, *, existing=False):
     # Put DB, rollback journals, and private snapshots on an operator-owned volume.
     path = Path(path)
     directory = path.parent.stat()
     if directory.st_uid != os.getuid() or directory.st_mode & 0o077:
         raise ValueError("database directory must be owner-only")
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    fd = os.open(
+        path, os.O_RDWR | os.O_NOFOLLOW | (0 if existing else os.O_CREAT), 0o600
+    )
     try:
         info = os.fstat(fd)
         if (
@@ -220,17 +261,19 @@ def connect(path, env):
         os.close(fd)
     db = sqlite3.connect(path, timeout=10)
     try:
+        check_collector(db, env, allow_empty=not existing)
         db.execute("pragma secure_delete=ON")
         db.execute("pragma journal_mode=DELETE")
-        db.executescript(SCHEMA)
+        # Publish an initialized schema and its environment binding together.
+        db.executescript("begin immediate;\n" + SCHEMA)
         with db:
             bind(db, "environment", env)
             configure_sources(db)
-            # Preserve conflicting start edges for projection and trace inspection.
             db.execute("drop index if exists span_start")
-            db.execute("""create unique index if not exists span_start_observation on
-                events(trace_id,span_id,coalesce(parent_span_id,''),
-                       coalesce(link_trace_id,''),coalesce(link_span_id,''))
+            db.execute("drop index if exists span_start_observation")
+            db.execute("""create unique index if not exists span_opening on events(
+                trace_id,span_id,ts,coalesce(parent_span_id,''),coalesce(link_trace_id,''),
+                coalesce(link_span_id,''),coalesce(json_extract(payload,'$.route'),''))
                 where event_name='start'""")
             old = db.execute(
                 "select sql from sqlite_master where name='span_end_observation'"
@@ -242,7 +285,7 @@ def connect(path, env):
             # measures carry identical evidence.
             db.execute("""create unique index if not exists span_end_observation on
                 events(trace_id,span_id,ts,result,elapsed_ms,coalesce(json_extract(payload,'$.measures'),'{}'),
-                       coalesce(parent_span_id,''),coalesce(link_trace_id,''),coalesce(link_span_id,''))
+                       coalesce(link_trace_id,''),coalesce(link_span_id,''),coalesce(parent_span_id,''))
                 where event_name='end'""")
             if "latency_count" not in {
                 r[1] for r in db.execute("pragma table_info(summaries)")
@@ -275,14 +318,32 @@ def bind(db, key, expected):
         raise ValueError("source binding mismatch")
 
 
+def retained_since(db, now, *, resources=False, advance=False):
+    """Read or advance the retention floor under the writer's transaction."""
+    key = "resource_retained_since" if resources else "retained_since"
+    previous = db.execute(
+        "select max(value) from meta where key in ('retained_since',?)", (key,)
+    ).fetchone()[0]
+    floor = now.astimezone(timezone.utc) - RETENTION
+    if previous:
+        floor = max(floor, utc(previous))
+    if advance:
+        # Fixed precision keeps the two UTC watermarks lexically comparable.
+        db.execute(
+            "insert or replace into meta values(?,?)",
+            (key, floor.isoformat(timespec="microseconds").replace("+00:00", "Z")),
+        )
+    return floor
+
+
 def prune(db, now):
-    cutoff = iso(now - RETENTION)
-    hour = cutoff[:13]
     with db:
         # An expiring end can change the first surviving hour or resolve a
         # disagreement. Recompute only the affected groups that retain evidence.
         if not db.in_transaction:
             db.execute("begin immediate")
+        cutoff = first_event_time(retained_since(db, now, advance=True))
+        hour = cutoff[:13]
         groups = db.execute(
             """select distinct service,traffic,operation,substr(first_kept,1,13) from (
                  select old.service,old.traffic,old.operation,
@@ -305,8 +366,12 @@ def prune(db, now):
             "select 1 from sqlite_master where type='table' and name='railway_samples'"
         ).fetchone():
             db.execute(
-                "delete from railway_samples where observed_at < ?",
-                (cutoff.removesuffix("Z"),),
+                "delete from railway_samples where rtrim(observed_at,'Z') < ?",
+                (
+                    sample_timestamp(
+                        retained_since(db, now, resources=True)
+                    ).removesuffix("Z"),
+                ),
             )
         db.execute("delete from summaries where bucket < ?", (hour + ":00:00.000Z",))
         for key in groups:

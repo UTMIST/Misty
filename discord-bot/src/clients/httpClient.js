@@ -11,7 +11,7 @@ export function createHttpClient({
   headers,
   fetchImpl = fetch,
   timeoutMs,
-  consumeResponse = (response) => response,
+  consumeResponse,
   networkError = () => new Error('network error'),
   parseError = () => new Error('malformed response'),
 }) {
@@ -50,7 +50,12 @@ export function createHttpClient({
                   ? 'denied'
                   : 'failed',
             );
-          return await readResponse(response, (resp) => parseJson(resp, signal));
+          if (!readResponse) return response;
+          try {
+            return await readResponse(response, (resp) => parseJson(resp, signal));
+          } finally {
+            if (response.body && !response.bodyUsed) await discardBody(response);
+          }
         } catch (error) {
           if (signal?.aborted)
             span.outcome(signal.reason?.name === 'TimeoutError' ? 'timeout' : 'cancelled');

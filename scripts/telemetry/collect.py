@@ -27,6 +27,8 @@ from store import (
     insert,
     iso,
     prune,
+    first_event_time,
+    retained_since,
     utc,
     validate,
 )
@@ -88,13 +90,15 @@ def railway_rows(args, start, end):
         with build_opener(NoRedirect()).open(request, timeout=10) as response:
             if response.status != 200:
                 raise ReadFailure("read_failed")
+            length = response.headers.get("Content-Length")
             data = response.read(MAX_BYTES + 1)
-            if len(data) > MAX_BYTES:
-                raise ReadFailure("saturated")
-            # A bounded HTTPResponse.read can return a short body without raising.
-            # length is the number of Content-Length bytes still outstanding.
-            if response.length:
-                raise ReadFailure("read_failed")
+        if len(data) > MAX_BYTES:
+            raise ReadFailure("saturated")
+        # HTTPResponse.read(limit) can return early at EOF without raising.
+        if length is not None and (
+            not re.fullmatch(r"[0-9]+", length) or len(data) != int(length)
+        ):
+            raise ReadFailure("read_failed")
         document = json.loads(data, object_pairs_hook=transport_object)
         if document.get("errors"):
             raise ReadFailure("read_failed")
@@ -162,7 +166,10 @@ def unpack(row):
         duplicate_fields |= len(pairs) != len(obj)
         return obj
 
+    message_event = None
     message = row.get("message")
+    if isinstance(message, dict) and "schema" in message:
+        raise InvalidAttributes
     if isinstance(message, str) and message.lstrip().startswith("{"):
         try:
             record = json.loads(message, object_pairs_hook=object_fields)
@@ -172,15 +179,19 @@ def unpack(row):
         if isinstance(record, dict) and "schema" in record:
             if duplicate_fields:
                 raise InvalidAttributes
-            return record
+            message_event = record
     attributes = row.get("attributes", [])
+    if isinstance(attributes, dict) and (
+        "schema" in attributes or attributes.get("key") == "schema"
+    ):
+        raise InvalidAttributes
     attrs = {}
     if not isinstance(attributes, list) or not any(
         isinstance(a, dict) and a.get("key") == "schema" for a in attributes
     ):
         if damaged_event:
             raise InvalidAttributes
-        return None
+        return message_event
     for a in attributes:
         if (
             not isinstance(a, dict)
@@ -200,6 +211,15 @@ def unpack(row):
             except (ValueError, RecursionError):
                 raise InvalidAttributes from None
         attrs[k] = v
+    if message_event is not None:
+        # Railway may mirror only some fields. Compare JSON values so a
+        # boolean cannot masquerade as an integer, including inside measures.
+        for key, value in attrs.items():
+            if key not in message_event or json.dumps(
+                value, sort_keys=True
+            ) != json.dumps(message_event[key], sort_keys=True):
+                raise InvalidAttributes
+        return message_event
     return attrs
 
 
@@ -287,20 +307,31 @@ def pull(db, args, now):
             if args.command == "railway"
             else imported(args.input)
         )
+        update_observation = True
         update_health = True
         if args.command == "railway":
             # Railway I/O is complete. Serialize only the local commit so a slow
             # physical feed cannot hold the database write lock across its read.
             db.execute("begin immediate")
-            current, health_at = db.execute(
-                "select checkpoint,observed_at from sources where service=? and source_id=?",
+            current, health_at, failed_end = db.execute(
+                "select checkpoint,observed_at,last_failed_end from sources where service=? and source_id=?",
                 (args.service, source_id),
             ).fetchone()
             prior = utc(current) if current else None
             gap = (prior or utc(first)) < floor
-            update_health = (not health_at or observed >= health_at) and (
-                not prior or end >= prior
+            update_observation = not health_at or observed >= health_at
+            # A smaller retry can advance the cursor before it covers the failure.
+            update_health = (
+                (
+                    update_observation
+                    or (failed_end is not None and (not prior or end > prior))
+                )
+                and (not prior or end >= prior)
+                and (not failed_end or iso(end) >= failed_end)
             )
+        # Another writer may have pruned the store while this read was in flight.
+        retained = retained_since(db, now)
+        first_retained_key = first_event_time(retained)
         for row in records:
             if not isinstance(row, dict):
                 raise ReadFailure("read_failed")
@@ -311,6 +342,9 @@ def pull(db, args, now):
             if not start <= received <= end:
                 if args.command == "railway":
                     raise ReadFailure("read_failed")
+                continue
+            if received < retained:
+                counts["expired"] += 1
                 continue
             try:
                 p = unpack(row)
@@ -331,7 +365,12 @@ def pull(db, args, now):
             if not valid or not now - RETENTION <= stamp <= now:
                 counts["rejected"] += 1
                 continue
-            status, lost = insert(db, p, args.service, args.traffic, iso(received))
+            if iso(stamp) < first_retained_key:
+                # The old event is gone, but its in-window transport receipt
+                # still witnesses this physical feed's sequence and drop report.
+                status, lost = "expired", 0
+            else:
+                status, lost = insert(db, p, args.service, args.traffic, iso(received))
             counts[status] += 1
             if (
                 source_id
@@ -354,12 +393,13 @@ def pull(db, args, now):
                 observe_sequence(db, source_id, p, iso(received))
             reported_loss |= p["dropped_before"] > 0
             drops += lost
-        if args.command == "railway":
+        window_start = max(iso(start), first_retained_key)
+        if args.command == "railway" and window_start <= iso(end):
             record_window(
                 db,
                 args.service,
                 source_id,
-                iso(start),
+                window_start,
                 iso(end),
                 reported_loss or counts["rejected"] > 0,
             )
@@ -369,16 +409,18 @@ def pull(db, args, now):
                    last_poll_start=case when ? then ? else last_poll_start end,
                    observed_at=case when ? then ? else observed_at end,
                    last_error=case when ? then ? else last_error end,
+                   last_failed_end=case when ? then null else last_failed_end end,
                    gaps=gaps+?,rejected=rejected+?,drops=drops+? where service=? and source_id=?""",
             (
                 checkpoint,
                 checkpoint,
                 update_health and bool(source_id),
-                iso(start),
-                update_health,
+                window_start if window_start <= iso(end) else None,
+                update_observation,
                 observed,
                 update_health,
                 "window_expired" if gap else None,
+                update_health,
                 int(gap),
                 counts["rejected"],
                 drops,
@@ -390,13 +432,23 @@ def pull(db, args, now):
     except (OSError, ReadFailure, RecursionError) as exc:
         db.rollback()
         error = str(exc) if isinstance(exc, ReadFailure) else "read_failed"
+        failed_end = iso(end) if source_id else None
         with db:
             db.execute(
-                """insert into sources(service,source_id,observed_at,last_error) values(?,?,?,?)
-                       on conflict(service,source_id) do update set observed_at=excluded.observed_at,
-                       last_error=excluded.last_error where (sources.observed_at is null or sources.observed_at<=excluded.observed_at)
-                       and (sources.checkpoint is ? or sources.checkpoint < ?)""",
-                (args.service, source_id, observed, error, last, iso(end)),
+                """insert into sources(service,source_id,observed_at,last_error,last_failed_end) values(?,?,?,?,?)
+                       on conflict(service,source_id) do update set
+                       observed_at=max(coalesce(sources.observed_at,excluded.observed_at),excluded.observed_at),
+                       last_error=case when sources.observed_at>excluded.observed_at and sources.last_failed_end is not null
+                                       then sources.last_error else excluded.last_error end,
+                       last_failed_end=case when sources.last_failed_end>excluded.last_failed_end
+                                            then sources.last_failed_end else excluded.last_failed_end end
+                       where (sources.observed_at is null or sources.observed_at<excluded.observed_at
+                           or (excluded.last_failed_end>coalesce(sources.checkpoint,'')
+                               and excluded.last_failed_end>coalesce(sources.last_failed_end,''))
+                           or (sources.observed_at=excluded.observed_at and
+                               (sources.last_failed_end is null or sources.last_failed_end<=excluded.last_failed_end)))
+                       and (sources.checkpoint is ? or sources.checkpoint<excluded.last_failed_end)""",
+                (args.service, source_id, observed, error, failed_end, last),
             )
         raise ReadFailure(error) from None
     finally:

@@ -271,11 +271,17 @@ def acquire_source_refresh_run(
 @router.delete("/source-access/refresh-runs/{run_id}")
 def release_source_refresh_run(
     run_id: UUID,
+    request: Request,
     storage: StorageAdapter = Depends(get_storage),
     _: AuthedKey = Depends(require_scope("docs:write")),
 ) -> dict[str, UUID]:
     if not storage.release_source_refresh_run(run_id):
         raise HTTPException(status_code=409, detail="source refresh run owner does not match")
+    try:
+        request.app.state.freshness_sampler.offer()
+    except Exception:
+        # Optional telemetry admission cannot reverse a committed release.
+        pass
     return {"run_id": run_id}
 
 

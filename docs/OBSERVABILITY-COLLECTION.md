@@ -82,18 +82,26 @@ the reader can only detect expiration at its own retention floor.
 
 On saturation, reduce `--window-seconds` and then `--overlap-seconds` until the
 reader can certify a full page. A window with 200 or more source lines, a response
-over 8 MiB, an HTTP status other than 200, an incomplete response body, a timed-out request, invalid provider tags, repeated transport field names or a damaged transport file
-preserves the last committed checkpoint, observations and summary. Errors update
+over 8 MiB, a timed-out request, invalid provider tags, repeated transport field names or a damaged transport file
+preserves the last committed checkpoint, observations and summary. The reader
+also treats HTTP partial responses, truncated chunks and a body shorter than
+its declared length as failed reads, even when the received JSON parses. Errors update
 the source health independently. Overlapping live polls commit their receipts in short
 SQLite transactions after Railway responds. A late read can add evidence while
-preserving a newer checkpoint and health result. If a concurrent success covers
-only the first part of a failed read, the checkpoint advances through that part
-and the failure stays visible until a successful retry. A row with a telemetry schema
+preserving a newer checkpoint and observation time. A successful prune records the
+earliest retained timestamp. A delayed poll counts receipts that aged out during
+its read as expired, and its coverage begins at the retained boundary. A failed page remains visible
+until a successful read covers its endpoint, even when overlapping polls finish
+out of order. A row with a telemetry schema
 and malformed attributes counts as rejected and makes its read window partial.
 A Railway row missing its selected message or attribute fields fails the whole poll and retains the previous checkpoint.
-Duplicate JSON fields in a telemetry message also make the window partial. A
+A schema-bearing message supplied as an object or attributes supplied as an object
+instead of a key/value list also count as rejected. Duplicate JSON fields in a
+telemetry message make the window partial. A
 truncated message with a recognizable Misty schema can be recovered from valid
-structured attributes on the same row.
+structured attributes on the same row. When both representations carry a
+schema, the structured fields can be a subset of the message. A conflicting
+field rejects the observation and marks the read window partial.
 Extremely dense windows require a provider-side
 export with an independently verified bounded window or a reader upgrade. A hard
 process crash can lose the undelivered emitter tail. A successful empty poll
@@ -145,10 +153,14 @@ that omit sequence numbers supply no sequence-gap evidence. Unresolved gaps mark
 the interval between their neighboring Railway receipt times as partial.
 A live overlap can narrow or close a gap in either arrival order. File imports
 cannot close a live gap. The raw status field `sequence_gaps` counts unresolved
-ranges for that feed. A gap intersecting the latest poll breaches collection health.
-Historical recording coverage reflects a repair after the next snapshot.
+ranges for that feed. The workflow health view flags retained gaps on the source row. Historical
+coverage reflects a repair after the next snapshot. With the recording alert
+evaluator installed, a gap intersecting the latest poll breaches collection health.
 Older stores begin tracking sequences with their first live poll after upgrade,
-including duplicate receipts from an overlap. The collector expires gap evidence
+including duplicate receipts from an overlap. Upgrading a collector that did
+not track sequences retires its old clean-window certifications. Events,
+checkpoints and recorded partial windows survive. New live reads can certify
+the intervals they cover. The collector expires gap evidence
 and idle process boundaries with the raw retention window.
 
 A replay uses the immutable event ID (or an exact recording
@@ -185,9 +197,13 @@ unknown while preserving any agreed result.
 `events` contains private attempt detail. `summaries` counts shared span ends
 once. It stores hours in UTC and has no trace IDs. `sources.checkpoint` and
 `last_success` are the latest committed coverage times. `observed_at` is the last
-poll attempt. An unseen source is unknown. A failed read retains that feed’s
-last success. `status` and the workflow health page list every participating
-feed, including dependencies outside the default workflow list. File imports
+poll attempt. The CLI marks a checkpoint stale when it is over 180 seconds old
+or more than 60 seconds ahead of the reader clock. An unseen source is unknown.
+A failed read retains that feed’s last success. A smaller successful retry advances the checkpoint while a failure
+beyond that checkpoint stays visible. A successful retry through the failed
+end clears the error.
+`status` and the workflow health page list every participating feed, including
+dependencies outside the default workflow list. File imports
 have an empty `source_id` in CLI output. Successful Railway windows record
 their exact read bounds. Windows containing dropped or rejected observations
 carry a partial-coverage flag. File imports and pre-upgrade checkpoints do

@@ -2,7 +2,7 @@
 
 SOURCES_SCHEMA = """create table if not exists sources(
  service text not null, source_id text not null default '', first_start text, legacy_traffic text,
- checkpoint text,observed_at text,last_success text,last_error text,last_poll_start text,
+ checkpoint text,observed_at text,last_success text,last_error text,last_poll_start text,last_failed_end text,
  gaps integer not null default 0,rejected integer not null default 0,drops integer not null default 0,
  primary key(service,source_id)
 )"""
@@ -18,6 +18,8 @@ def configure_sources(db):
         db.execute("alter table sources add column legacy_traffic text")
     if columns and not legacy and "last_poll_start" not in columns:
         db.execute("alter table sources add column last_poll_start text")
+    if columns and not legacy and "last_failed_end" not in columns:
+        db.execute("alter table sources add column last_failed_end text")
     db.execute("""create table if not exists source_windows(
         service text not null, source_id text not null, partial integer not null,
         start text not null, end text not null, primary key(service,source_id,partial,end)
@@ -31,6 +33,10 @@ def configure_sources(db):
     )
     # A shared emitter assigns a process-wide sequence before writing. Keep
     # two endpoints and unresolved interior holes, independent of traffic class.
+    if not db.execute("pragma table_info(sequence_bounds)").fetchone():
+        # Older clean windows certify the transport read only. The physical
+        # sequence stream cannot be reconstructed from deduplicated events.
+        db.execute("delete from source_windows where partial=0")
     db.execute("""create table if not exists sequence_bounds(
         source_id text, process_id text, boot text, low integer, high integer,
         low_at text, high_at text, last_seen text,
@@ -42,6 +48,13 @@ def configure_sources(db):
     ) without rowid""")
     db.execute("""create view if not exists sequence_gap_windows as
         select source_id,min(low_at,high_at) start,max(low_at,high_at) end from sequence_gaps""")
+    # A snapshot built before a hole opened can outlive its repair. Preserve
+    # the affected interval until its counts have been projected again.
+    db.execute("""create table if not exists sequence_repairs(
+        revision integer primary key autoincrement, start text not null, end text not null)""")
+    db.execute(
+        "create index if not exists sequence_repair_expiry on sequence_repairs(end)"
+    )
     db.execute(
         "create index if not exists sequence_gap_expiry on sequence_gaps(max(low_at,high_at))"
     )
@@ -124,6 +137,10 @@ def observe_sequence(db, source_id, event, received):
         return
     first, last, first_at, last_at = hole
     db.execute(
+        "insert into sequence_repairs(start,end) values(?,?)",
+        (min(first_at, last_at, received), max(first_at, last_at, received)),
+    )
+    db.execute(
         "delete from sequence_gaps where (source_id,process_id,boot,low)=(?,?,?,?)",
         (*stream, first),
     )
@@ -143,6 +160,8 @@ def observe_sequence(db, source_id, event, received):
 
 
 def prune_windows(db, cutoff):
+    db.execute("delete from sequence_repairs where end<?", (cutoff,))
+    db.execute("update sequence_repairs set start=? where start<?", (cutoff, cutoff))
     db.execute("delete from source_windows where end < ?", (cutoff,))
     # A continuously polled service has one long interval. Bound its start
     # as well as removing expired windows so coverage respects raw retention.

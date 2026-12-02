@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from store import RETENTION
+from store import RETENTION, StoreMismatch, sample_timestamp
 from project import (
     ENVIRONMENTS,
     TRAFFIC,
@@ -141,13 +141,20 @@ def report_page(db, raw, env, view, params, role, now, stale):
     if view == "health" and "health" in FEATURES:
         from health import render_health
 
+        def health_bound(stamp):
+            return (
+                sample_timestamp(retention_floor)
+                if stamp == retention_floor
+                else iso(stamp)
+            )
+
         body += render_health(
             db,
             traffic,
-            iso(start),
+            health_bound(start),
             iso(end),
-            iso(previous),
-            iso(now),
+            health_bound(previous),
+            sample_timestamp(now),
             stale,
             source_db=raw,
         )
@@ -157,7 +164,7 @@ def report_page(db, raw, env, view, params, role, now, stale):
         body += render_recording(db, raw, view, params, role, base, period, flags, aged)
     else:
         raise LookupError
-    return body + '<script defer src="/' + env + '/ui.js"></script></main>'
+    return body + f'<script defer src="/{env}/ui.js"></script></main>'
 
 
 def page(body):
@@ -275,7 +282,7 @@ def make_handler(
                     return
                 if view.startswith("attempt/") and found[0] not in DETAIL_ROLES:
                     raise PermissionError
-                query = parse_qs(url.query, max_num_fields=8)
+                query = parse_qs(url.query, keep_blank_values=True, max_num_fields=8)
                 if any(
                     len(v) != 1
                     or k not in {"traffic", "hours", "end", "service", "operation"}
@@ -283,8 +290,10 @@ def make_handler(
                 ):
                     raise ValueError
                 with (
-                    closing(readonly(db_path, environment)) as raw,
-                    closing(readonly(snapshot_path, environment)) as snapshot,
+                    closing(readonly(db_path, environment, kind="collector")) as raw,
+                    closing(
+                        readonly(snapshot_path, environment, kind="snapshot")
+                    ) as snapshot,
                 ):
                     content = report_page(
                         snapshot,
@@ -307,11 +316,9 @@ def make_handler(
                 )
             except LookupError:
                 return self.reply(404, "<main>No matching observation.</main>")
-            except ValueError as exc:
-                if str(exc) == "environment mismatch":
-                    return self.reply(
-                        503, "<main>Environment storage unavailable.</main>"
-                    )
+            except StoreMismatch:
+                return self.reply(503, "<main>Environment storage unavailable.</main>")
+            except ValueError:
                 return self.reply(400, "<main>Invalid filter.</main>")
             except (sqlite3.Error, OSError):
                 return self.reply(
