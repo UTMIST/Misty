@@ -4,7 +4,7 @@ from asyncio import timeout
 
 from platform_auth import AuditLogMiddleware  # noqa: F401
 
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 
 LOGIN_BODY_TIMEOUT_SECONDS = 5
 
@@ -60,7 +60,8 @@ class LoginBodyLimitMiddleware:
                 while True:
                     message = await receive()
                     if message["type"] == "http.disconnect":
-                        return
+                        response = Response(status_code=499)
+                        break
                     chunk = message.get("body", b"")
                     if len(body) + len(chunk) > 4096:
                         response = JSONResponse(

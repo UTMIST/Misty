@@ -1,4 +1,9 @@
+import logging
+import sqlite3
+import traceback
+
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from conftest import build_seed_role_kinds
@@ -146,6 +151,110 @@ def test_get_person_by_email(client):
     resp = client.get("/people/by-email/alex@utmist.ca", headers=AUTH)
     assert resp.status_code == 200
     assert resp.json()["display_name"] == "Alex"
+
+
+def test_body_lookup_uses_primary_email_and_requires_auth(client):
+    client.post(
+        "/people", json={"display_name": "Alex", "primary_email": "alex@example.org"}, headers=AUTH
+    )
+    lookup = "/people/by-email"
+    body = {"email": "Alex@EXAMPLE.ORG"}
+    expected = client.get("/people/by-email/alex@example.org", headers=AUTH).json()
+    assert client.post(lookup, json=body, headers=AUTH).json() == expected
+    assert (
+        client.post(lookup, json={"email": "absent@example.org"}, headers=AUTH).status_code == 404
+    )
+    assert client.post(lookup, json=body).status_code == 401
+    assert client.post(lookup, json=body | {"extra": True}, headers=AUTH).status_code == 422
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"email":"' + "x" * 320 + '@private.example"}',
+        '{"email":{"private@example.org":"wrong-type"}}',
+        '{"email":"valid@example.org","private@example.org":{"private-value":"invalid"}}',
+        '{"email":"private@example.org\\u0000"}',
+        '{"private@example.org":',
+    ],
+)
+def test_invalid_body_lookup_never_echoes_input(client, raw, caplog):
+    response = client.post(
+        "/people/by-email", content=raw, headers={**AUTH, "Content-Type": "application/json"}
+    )
+    assert response.status_code == 422
+    assert response.json() == {
+        "detail": [{"loc": ["body"], "msg": "Invalid email lookup", "type": "value_error"}]
+    }
+    assert "private" not in caplog.text
+
+
+def test_other_people_routes_keep_field_level_validation(client):
+    response = client.get("/people/not-a-uuid", headers=AUTH)
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["path", "person_id"]
+
+
+def test_body_lookup_storage_failure_is_private(client, monkeypatch, caplog, capsys):
+    from src.api.routers.people import lookup_primary_email
+    from contracts.types import PrimaryEmailLookup
+
+    private = "storage-error@example.invalid"
+    storage = client.app.dependency_overrides[get_storage]()
+
+    def fail(email):
+        raise RuntimeError(f"driver rejected bound parameter {email}")
+
+    monkeypatch.setattr(storage, "get_person_by_email", fail)
+    response = client.post("/people/by-email", json={"email": private}, headers=AUTH)
+    assert response.status_code == 503
+    assert response.json() == {"detail": "lookup unavailable"}
+    captured = capsys.readouterr()
+    assert private not in caplog.text + captured.out + captured.err
+
+    with pytest.raises(HTTPException) as raised:
+        lookup_primary_email(PrimaryEmailLookup(email=private), storage)
+    assert raised.value.__context__ is None
+    assert private not in "".join(traceback.format_exception(raised.value))
+
+
+def test_lookup_database_logs_hide_bind_values_and_rows(monkeypatch, tmp_path, caplog):
+    from src.api.deps import _default_engine
+    from src.config import get_settings
+
+    path = tmp_path / "directory.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{path}")
+    monkeypatch.setenv("API_KEY", "test-key")
+    get_settings.cache_clear()
+    _default_engine.cache_clear()
+    try:
+        # A missing table fails after binding the address on the real API engine.
+        with (
+            caplog.at_level(logging.DEBUG, logger="sqlalchemy.engine"),
+            TestClient(create_app()) as c,
+        ):
+            email = "sql-log-test@example.invalid"
+            response = c.post("/people/by-email", headers=AUTH, json={"email": email})
+            assert response.status_code == 503
+            assert email not in response.text
+            with sqlite3.connect(path) as db:
+                db.execute("""create table people(id, display_name, primary_email, active,
+                    access_level, created_at, updated_at, created_by, updated_by)""")
+                db.execute(
+                    """insert into people values(
+                    '00000000000000000000000000000001','Fixture',?,1,'member',
+                    '2026-01-01','2026-01-01','seed','seed')""",
+                    (email,),
+                )
+            found = c.post("/people/by-email", headers=AUTH, json={"email": email})
+            assert found.status_code == 200
+            assert found.json()["primary_email"] == email
+        assert "SELECT people." in caplog.text
+        assert email not in caplog.text
+    finally:
+        _default_engine().dispose()
+        _default_engine.cache_clear()
+        get_settings.cache_clear()
 
 
 def test_get_person_by_email_not_found(client):

@@ -8,6 +8,12 @@ const context = new AsyncLocalStorage();
 const noop = Object.freeze({ traceparent: null, outcome() {}, mark() {}, measure() {} });
 const hex = (n) => randomBytes(n).toString('hex');
 
+export function failureOutcome(error) {
+  if (error?.kind === 'timeout' || error?.name === 'TimeoutError') return 'timeout';
+  if (error?.kind === 'cancelled' || error?.name === 'AbortError') return 'cancelled';
+  return 'failed';
+}
+
 export function createTelemetry({
   config = process.env,
   write = (line, done) => writeFile(1, line, done),
@@ -110,7 +116,7 @@ export function createTelemetry({
     try {
       return await context.run(call, () => run(call));
     } catch (error) {
-      if (result === 'success') result = error?.name === 'AbortError' ? 'cancelled' : 'failed';
+      if (result === 'success') result = failureOutcome(error);
       throw error;
     } finally {
       emit('end', result);
@@ -123,4 +129,12 @@ export const { withSpan } = createTelemetry();
 export function traceHeaders() {
   const parent = context.getStore();
   return parent ? { traceparent: parent.traceparent, 'x-misty-traffic': parent.traffic } : {};
+}
+
+export function observeModel(run) {
+  return withSpan('answer.model', async (span) => {
+    const response = await run();
+    if (response?.stop_reason === 'tool_use') span.mark('tool_round');
+    return response;
+  });
 }

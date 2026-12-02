@@ -1,4 +1,5 @@
 import contextlib
+import logging
 import threading
 from datetime import date
 from uuid import uuid4
@@ -45,6 +46,53 @@ def test_create_and_get_person(adapter):
     assert fetched is not None
     assert fetched.display_name == "Alex"
     assert fetched.primary_email == "alex@utmist.ca"
+
+
+def test_email_lookup_http_privacy_on_postgres(adapter, clean_db, monkeypatch, caplog, capsys):
+    from fastapi.testclient import TestClient
+
+    from src.api.app import create_app
+    from src.api.deps import _default_engine
+    from src.config import get_settings
+
+    canary = f"lookup-{uuid4().hex}@example.invalid"
+    missing = f"absent-{uuid4().hex}@example.invalid"
+    adapter.create_person(PersonCreate(display_name="Fixture", primary_email=canary), actor="seed")
+    monkeypatch.setenv("API_KEY", "test-key")
+    monkeypatch.setenv("PGOPTIONS", "-c lock_timeout=250ms")
+    get_settings.cache_clear()
+    _default_engine.cache_clear()
+    caplog.clear()
+    capsys.readouterr()
+    try:
+        with (
+            caplog.at_level(logging.DEBUG, logger="sqlalchemy.engine"),
+            TestClient(create_app(), headers={"X-API-Key": "test-key"}) as client,
+        ):
+
+            def lookup(**body):
+                return client.post("/people/by-email", json=body)
+
+            found = lookup(email=canary)
+            assert found.status_code == 200 and found.json()["primary_email"] == canary
+            absent = lookup(email=missing)
+            invalid = lookup(email=canary, **{missing: canary})
+            # Another connection holds the table while the real lookup binds the address.
+            with clean_db.begin() as blocker:
+                blocker.execute(text("LOCK TABLE people IN ACCESS EXCLUSIVE MODE"))
+                failed = lookup(email=canary)
+            assert (absent.status_code, invalid.status_code, failed.status_code) == (404, 422, 503)
+            assert failed.json() == {"detail": "lookup unavailable"}
+            assert lookup(email=canary).status_code == 200
+        output = capsys.readouterr()
+        assert "SELECT people." in caplog.text
+        assert "team_tracking.audit" in caplog.text or '"/people/by-email"' in output.out
+        for address in (canary, missing):
+            assert address not in caplog.text + output.out + output.err
+            assert address not in absent.text + invalid.text + failed.text
+    finally:
+        _default_engine().dispose()
+        _default_engine.cache_clear()
 
 
 def test_email_uniqueness_case_insensitive(adapter):

@@ -1,16 +1,28 @@
+from contextlib import asynccontextmanager
+
 from fastapi import Depends, FastAPI, HTTPException
 
 from platform_auth import AuditLogMiddleware
 
 from contracts.storage import StorageAdapter
-from src.api.deps import get_storage
+from src.api.deps import get_storage, open_freshness_storage
+from src.freshness import FreshnessSampler, OpenStorage
 from src.config import verify_production_secrets
 
 
-def create_app() -> FastAPI:
+def create_app(*, freshness_storage: OpenStorage = open_freshness_storage) -> FastAPI:
     verify_production_secrets()
 
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.freshness_sampler = FreshnessSampler(freshness_storage)
+        try:
+            yield
+        finally:
+            app.state.freshness_sampler.close()
+
     app = FastAPI(
+        lifespan=lifespan,
         title="UTMIST documentation-system",
         version="0.1.0",
         description="Catalog of URLs: ingest, browse, and own documents.",
