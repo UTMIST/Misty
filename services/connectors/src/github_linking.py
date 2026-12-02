@@ -74,6 +74,13 @@ class GitHubLinking:
             directory_generations=self._generations(row),
             directory_cleanup_pending=True,
         )
+        if status != "revoked" and (
+            row.get("remote_revocation") == "pending"
+            or row.get("access_token")
+            or row.get("status") == "refreshing"
+        ):
+            # Discarding credentials locally does not establish remote revocation.
+            result["remote_revocation"] = "pending"
         if status != "unlinked" and self._has_verified_claim(row):
             result["github_id"] = row["github_id"]
         elif row.get("github_id"):
@@ -332,9 +339,7 @@ class GitHubLinking:
         with self.vault.transaction() as tx:
             old = tx.get("person:" + person_id) or {"generation": 0}
             terminal = self._terminal(old, "unlinked")
-            remote = (
-                "pending" if old.get("access_token") else old.get("remote_revocation", "complete")
-            )
+            remote = terminal.get("remote_revocation", "complete")
             terminal["remote_revocation"] = remote
             tx.set("person:" + person_id, terminal)
             for key in tx.keys("state:"):

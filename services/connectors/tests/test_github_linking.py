@@ -551,3 +551,33 @@ def test_genuine_revocation_with_expired_token_withdraws_attestation(system, dir
     assert person not in directory.records
     reopened.revoked(77, "expired-revocation")
     assert person not in directory.records
+
+
+@pytest.mark.parametrize("expire_with", ["status", "confirm"])
+def test_expired_confirmation_keeps_revocation_pending_for_later_unlink(
+    system, monkeypatch, expire_with
+):
+    service, provider, directory, now, path, key = system
+    person = str(uuid4())
+    result = service.callback(begin(service, person), "code")
+    now[0] += 301
+    attempted_revocations = []
+    monkeypatch.setattr(provider, "revoke", attempted_revocations.append)
+    if expire_with == "confirm":
+        with pytest.raises(GitHubOAuthError, match="confirmation_expired"):
+            service.confirm(person, "123", result["confirmation_code"])
+    else:
+        assert service.status(person, "123")["status"] == "reauthorization_required"
+
+    with service.vault.transaction() as tx:
+        row = tx.get("person:" + person)
+        assert row["remote_revocation"] == "pending"
+        assert "access_token" not in row and "refresh_token" not in row
+        assert not row["directory_cleanup_pending"]
+
+    reopened = GitHubLinking(GitHubVault(str(path), key), provider, directory, clock=lambda: now[0])
+    expected = {"status": "unlinked", "remote_revocation": "pending"}
+    assert reopened.unlink(person, "123") == expected
+    assert reopened.status(person, "123") == expected
+    assert reopened.unlink(person, "123") == expected
+    assert attempted_revocations == []
