@@ -86,7 +86,7 @@ Two tuning constants govern how words become segments:
 
 The protocol solves it with an explicit signal. After the bot stops recording and has forwarded every captured frame, it sends `{"end_of_audio": true}`. Because the socket delivers **in order**, receiving that frame proves every audio frame before it has already been fed. `stop()` waits for that barrier before finalizing.
 
-The fallback matters as much as the signal: if neither end-of-audio nor a disconnect has been observed, `/stop` proceeds anyway after `AUDIO_DRAIN_TIMEOUT_S` (5 s) and logs a warning. The transcript tail may be short; a missing signal must never hang `/stop`. An observed disconnect marks audio complete and skips this wait.
+The fallback matters as much as the signal: if neither end-of-audio nor a disconnect has been observed, `/stop` proceeds anyway after `AUDIO_DRAIN_TIMEOUT_S` (5 s) and logs a warning. The transcript tail may be short; a missing signal must never hang `/stop`. A disconnect releases this wait and preserves the first observed end reason in the [stop response](API.md#recording-stop-diagnostics).
 
 ## stop() vs discard()
 
@@ -103,7 +103,7 @@ Two teardown paths, and picking the wrong one is expensive:
 
 `discard()` deliberately skips the finalize pipeline: paying for an LLM call plus a PDF render that nobody will read is pure waste.
 
-**A disconnect no longer routes straight to `discard()`.** It used to, and that was a data-loss bug rather than a saving: the transcript is already assembled in memory when the socket dies, so destroying it immediately meant a client whose connection dropped had nothing left to claim — its follow-up `POST /stop` 404'd. Two fully-transcribed production meetings were lost that way in a single morning. A disconnect now **holds** the session for `DISCONNECT_GRACE_S` (default 60 s) and marks end-of-audio. At expiry, `discard()` runs if the session is still registered, even if `/stop` has begun. Starting stop does not cancel the timer, so recovery can still lose an unfinished transcription tail; see the [disconnect contract](API.md#disconnect). Nothing is finalized unless a client requests it.
+**A disconnect no longer routes straight to `discard()`.** It used to, and that was a data-loss bug rather than a saving: the transcript is already assembled in memory when the socket dies, so destroying it immediately meant a client whose connection dropped had nothing left to claim — its follow-up `POST /stop` 404'd. Two fully-transcribed production meetings were lost that way in a single morning. A disconnect now **holds** the session for `DISCONNECT_GRACE_S` (default 60 s) and releases the audio barrier. At expiry, `discard()` runs if the session is still registered, even if `/stop` has begun. Starting stop does not cancel the timer, so recovery can still lose an unfinished transcription tail; see the [disconnect contract](API.md#disconnect). Nothing is finalized unless a client requests it.
 
 The window is short on purpose. A held session keeps its Transcribe streams parked, so this trades a bounded amount of idle AWS state for the ability to recover a meeting; it is not a general-purpose resume mechanism. Reconnecting to a held session is deliberately *not* supported — a second WS connect for a live `session_id` still closes with 1008.
 
@@ -124,6 +124,21 @@ Three things in `stream_meeting` exist because of specific failures:
 - **A second connect for an active `session_id` closes cleanly** with 1008 rather than crashing the handler post-accept, and leaves the existing session untouched.
 
 Malformed binary framing and feed failures drop the frame; unparseable JSON and text matching neither control shape are silently skipped. Only the binary path counts drops (`empty_ws_frame`, `malformed_ws_frame`, `feed_raised`); ignored text has no counter or log. Control values are not fully validated: an unhashable `speaker_id` raises out of the handler and enters disconnect recovery. Send string speaker/name values and preserve nonfatal handling when extending the protocol; see the [wire-contract limitation](API.md#messages-the-server-accepts).
+
+The AWS client uses a yielding input buffer (`src/stt/client.py`). The SDK's
+default buffer immediately raises `BlockingIOError` when empty, and CRT retries
+in a tight loop. Its callbacks can compete for the GIL with audio ingestion,
+building a WebSocket backlog that also delays heartbeat replies. Empty reads
+sleep for 1 ms on the CRT thread before returning the same would-block result;
+ready audio and EOF retain the SDK's behavior. The bounded wait also lets CRT
+service other connections on that thread. Audio is still sent once, with no
+additional buffer or replay.
+
+The SDK does not expose a buffer factory, so the client replaces its private
+serializer before signing or opening HTTP. The HTTP body and audio-event
+writer must share that exact buffer. Keep the offline SDK integration test
+passing when upgrading `amazon-transcribe` or `awscrt`; it exercises request
+signing, ordered audio events, and stream completion without contacting AWS.
 
 ## Why Opus decode is per-speaker and in-process
 

@@ -14,7 +14,9 @@ function prose(source) {
     .replace(/<!--[\s\S]*?-->/g, blank)
     .split("\n")
     .map((line) => {
-      const marker = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+      const item = line.match(/^(\s*)(?:[-*+]|\d+[.)])\s+/);
+      const content = item && !fence ? line.slice(item[0].length) : line;
+      const marker = content.match(/^\s*(`{3,}|~{3,})(.*)$/);
       if (fence) {
         if (
           marker &&
@@ -26,10 +28,10 @@ function prose(source) {
         return blank(line);
       }
       if (marker) {
+        if (item) listIndent = item[0].length;
         fence = marker[1];
         return blank(line);
       }
-      const item = line.match(/^(\s*)(?:[-*+]|\d+[.)])\s+/);
       const indent = line.match(/^\s*/)[0].replace(/\t/g, "    ").length;
       if (item) listIndent = item[0].length;
       else if (line.trim() && indent < listIndent) listIndent = 0;

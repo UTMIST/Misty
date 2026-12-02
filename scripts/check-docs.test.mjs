@@ -57,6 +57,18 @@ test("ignores example links in code and comments, but checks links with code lab
   ]);
 });
 
+test("checks links after fenced examples opened by list markers", (t) => {
+  const root = repo(t, {
+    "README.md":
+      "- ```text\n  [example](skip.md)\n  ```\n[real](first.md)\n" +
+      "1. ~~~\n   [example](skip.md)\n   ~~~\n[real](last.md)\n",
+  });
+  assert.deepEqual(checkRepository(root).errors, [
+    "README.md:4: missing target first.md",
+    "README.md:8: missing target last.md",
+  ]);
+});
+
 test("checks encoded paths, balanced parentheses, images and HTML links offline", (t) => {
   const root = repo(t, {
     "docs/guide.md":
