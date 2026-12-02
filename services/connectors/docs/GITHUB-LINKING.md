@@ -63,6 +63,13 @@ migrations 012 through 015 before enabling connectors and configuring the bot.
 Migration 015 remembers retired generations and backfills identities that were
 already unlinked.
 
+**Merge order for directory migrations.** PR #403 also proposes revision 013.
+On the current staging head (012), merge #413 first to keep the sequence
+013–015. Then update #403 to use revision 016 with `down_revision = "015"`.
+If #403 lands first, merge staging into #413 and renumber this branch's
+migrations to 014–016, starting from #403's 013. Queue the second PR only
+after testing the revised upgrade and rollback chain.
+
 The chosen store is SQLite owned exclusively by connectors on its own volume,
 with Fernet authenticated encryption of each JSON record (tokens and PKCE state).
 The encryption key lives in secret configuration, not the database. Person IDs
