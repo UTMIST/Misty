@@ -78,6 +78,8 @@ references (`### Blocked by` followed by `#40, #42`) and legacy
 inaccessible dependency counts as unresolved. Blocked work uses the `blocked`
 label; there is deliberately no Blocked status column. Removing the last
 blocker makes unassigned Backlog work Ready, except explicitly held work.
+If the reference itself was deleted, the existing `blocked` label tells the
+next run which Backlog issue to promote before clearing the label.
 Assigned or active work is never reset to Ready by a blocker closing.
 
 Only Status, `ready` and `blocked` are reconciled. Priorities, sizes, dates,

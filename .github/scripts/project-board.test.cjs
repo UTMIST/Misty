@@ -141,6 +141,32 @@ test('dry run validates live-shaped data but writes nothing', async () => {
   assert.deepEqual(f.writes, []);
 });
 
+test('removing the final native or body dependency restores Ready on the next reconciliation', async () => {
+  const blocker = issue(1);
+  const native = issue(2, { blockedBy: connection([blocker]) });
+  const body = issue(3, { body: '### Blocked by\n\n#1' });
+  const ordinary = card(issue(4), 'Backlog');
+  const dependentCards = [card(native, 'Ready'), card(body, 'Ready')];
+  const f = fixture({ issues: [blocker, native, body, ordinary.content],
+    items: [card(blocker, 'In progress'), ...dependentCards, ordinary] });
+
+  await reconcile({ ...f, dryRun: false });
+  for (const item of dependentCards) {
+    assert.equal(item.fieldValueByName.name, 'Backlog');
+    assert.deepEqual(item.content.labels.nodes, [{ name: 'blocked' }]);
+  }
+  native.blockedBy = connection([]);
+  body.body = '';
+  await reconcile({ ...f, dryRun: false });
+  for (const item of dependentCards) {
+    assert.equal(item.fieldValueByName.name, 'Ready');
+    assert.deepEqual(item.content.labels.nodes, [{ name: 'ready' }]);
+  }
+  assert.equal(ordinary.fieldValueByName.name, 'Backlog');
+  assert.deepEqual(ordinary.content.labels.nodes, []);
+  assert.deepEqual((await reconcile({ ...f, dryRun: false })).changes, []);
+});
+
 test('closed cards, stale labels, native blockers and reopened archives reconcile without touching priority', async () => {
   const closed = issue(1, { state: 'CLOSED', labels: connection([{ name: 'ready' }]) });
   const reopened = issue(2, { blockedBy: connection([{ state: 'OPEN', repository: { nameWithOwner: 'other/repo' } }]) });

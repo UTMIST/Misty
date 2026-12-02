@@ -43,10 +43,13 @@ function prStatus(pr) {
 
 function issuePlan(issue, current, linked, blockers) {
   let status = current || 'Backlog';
-  const held = labelsOf(issue).has('on hold');
+  const labels = labelsOf(issue);
+  const held = labels.has('on hold');
   const active = linked.filter((pr) => pr.state === 'OPEN');
   const working = active.filter((pr) => !labelsOf(pr).has('on hold'));
   const blocked = blockers.some((blocker) => blocker.state !== 'CLOSED');
+  // The workflow's blocked label survives deletion of the last dependency reference.
+  const hadDependency = blockers.length > 0 || labels.has('blocked');
   const assigned = issue.assignees.totalCount > 0;
   if (issue.state === 'CLOSED') status = 'Done';
   else if (held || (active.length > 0 && working.length === 0)) status = 'Backlog';
@@ -57,7 +60,7 @@ function issuePlan(issue, current, linked, blockers) {
     status = assigned ? 'In progress' : 'Backlog';
   } else if (blocked && status === 'Ready') status = 'Backlog';
   else if (assigned && status === 'Ready') status = 'In progress';
-  else if (!assigned && !blocked && blockers.length && status === 'Backlog') status = 'Ready';
+  else if (!assigned && !blocked && hadDependency && status === 'Backlog') status = 'Ready';
   const available = issue.state === 'OPEN' && !held && !active.length;
   return {
     status,
