@@ -1,7 +1,8 @@
 import sys
 from collections.abc import Sequence
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from hashlib import sha256
+from itertools import chain
 from uuid import UUID
 
 from sqlalchemy import (
@@ -40,6 +41,13 @@ from contracts.types import (
     Source,
     SourceGrant,
 )
+from contracts.vocabulary import (
+    BuildVocabularySnapshot,
+    VocabularyChunk,
+    VocabularyRunBusy,
+    VocabularySnapshot,
+    VocabularySnapshotIncomplete,
+)
 from contracts.visibility import Actor, ActorContext, Channel, DENY, SEE_ALL
 from src.content import content_hash
 from src.google_identity import GOOGLE_ID_PATTERNS, google_file_id
@@ -55,6 +63,7 @@ from src.storage.schema import (
     source_refresh_run,
     sources,
     meeting_records,
+    vocabulary_runs,
 )
 from contracts.meeting import MeetingRecord
 from src.storage.meeting import changed, catalog_values
@@ -110,6 +119,62 @@ class PostgresStorageAdapter:
 
     def __init__(self, engine: Engine) -> None:
         self._engine = engine
+
+    def record_vocabulary_week(
+        self, week: date, model: str, build: BuildVocabularySnapshot
+    ) -> VocabularySnapshot | None:
+        with self._engine.begin() as conn:
+            # Two-key namespace is separate from the single-key catalog locks.
+            if not conn.scalar(select(func.pg_try_advisory_xact_lock(0x4D495354, 447))):
+                raise VocabularyRunBusy
+            previous = conn.execute(
+                select(vocabulary_runs.c.week, vocabulary_runs.c.candidates)
+                .order_by(vocabulary_runs.c.week.desc())
+                .limit(1)
+            ).one_or_none()
+            if previous and previous.week >= week:
+                return None
+            previous_keys = {row["key"] for row in previous.candidates} if previous else set()
+            served = doc_chunks.alias("served")
+            covered = (
+                select(served.c.doc_id)
+                .where(served.c.doc_id == doc_chunks.c.doc_id, served.c.embedding_model == model)
+                .correlate(doc_chunks)
+                .exists()
+            )
+            missing = select(doc_chunks.c.doc_id).where(~covered).exists()
+            chunks = (
+                select(
+                    doc_chunks.c.doc_id,
+                    doc_chunks.c.ordinal,
+                    doc_chunks.c.start_offset,
+                    doc_chunks.c.end_offset,
+                    doc_chunks.c.chunk_text,
+                )
+                .where(doc_chunks.c.embedding_model == model)
+                .union_all(select(*(literal(None) for _ in range(5))).where(missing))
+                .subquery()
+            )
+            # A missing-document marker sorts first. Coverage and streamed rows
+            # come from the same SQL snapshot even during a concurrent cutover.
+            ordered = select(chunks).order_by(
+                chunks.c.doc_id.asc().nulls_first(), chunks.c.start_offset, chunks.c.ordinal
+            )
+            with conn.execute(ordered.execution_options(yield_per=500)) as rows:
+                first = rows.fetchone()
+                if first is not None and first.doc_id is None:
+                    raise VocabularySnapshotIncomplete
+                stream = chain((first,) if first is not None else (), rows)
+                snapshot = build((VocabularyChunk(*row) for row in stream), previous_keys)
+            conn.execute(
+                vocabulary_runs.insert().values(
+                    week=week,
+                    embedding_model=model,
+                    completed_at=func.clock_timestamp(),
+                    **snapshot.model_dump(mode="json"),
+                )
+            )
+        return snapshot
 
     def put_meeting(self, record):
         with self._engine.begin() as conn:

@@ -1,14 +1,14 @@
 """Keep the accepted traffic class when a different worker resumes the recording.
 
-Revision ID: 020
-Revises: 019
+Revision ID: 021
+Revises: 020
 """
 
 from alembic import op
 import sqlalchemy as sa
 
-revision = "020"
-down_revision = "019"
+revision = "021"
+down_revision = "020"
 branch_labels = None
 depends_on = None
 

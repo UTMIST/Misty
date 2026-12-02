@@ -964,3 +964,23 @@ confirmed catalog save follows the storage commit. Indexing has its own
 result, and an ambiguous Google create remains visible after a later retry.
 A worker that loses its reconciliation lease before committing completion
 reports an unknown outcome. The next eligible scan can resume cleanup.
+
+## Weekly transcription vocabulary ranking
+
+The private [vocabulary job](DEPLOYMENT.md#weekly-transcription-vocabulary-candidates)
+scans all stored chunk text for the served embedding model in one database
+snapshot. If any document with stored chunks lacks that model, the job
+leaves the checkpoint open for a retry. If reindexing has yet to replace a set,
+the job ranks the stored set.
+Source offsets join adjacent chunks and remove overlap before tokenization.
+The job matches whole tokens case-insensitively against the pinned dictionaries,
+drops numbers, ordinals and tokens longer than 256 characters, then selects the top
+fifth of distinct remaining terms rounded up, sorted by descending count and ascending
+normalized key. Choose an observed spelling by descending spelling count and then
+lexical order.
+
+A database transaction holds the job lock and commits the fingerprint, rules,
+ranking and membership differences together. A count or rank change alone
+leaves the membership diff empty. Only selected terms are saved, with no copied
+chunks or source excerpts. The catalog's retrieval path and the meeting service
+do not consume this internal table.
