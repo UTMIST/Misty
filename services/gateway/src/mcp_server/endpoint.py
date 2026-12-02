@@ -8,6 +8,7 @@ is used and how it mounts.
 """
 
 from contextlib import AsyncExitStack, asynccontextmanager
+import logging
 
 from fastapi import FastAPI
 from mcp.server.auth.middleware.bearer_auth import BearerAuthBackend, RequireAuthMiddleware
@@ -29,7 +30,22 @@ class _NoTokensYet:
 
 
 def _build_server() -> MCPServer:
-    return MCPServer(name="misty", title="Misty", version="0.1.0")
+    # MCPServer's constructor calls logging.basicConfig, which under Uvicorn
+    # (root logger has no handlers) adds a stderr handler and lowers the root
+    # level to INFO. That turns on httpx's INFO request lines, which include
+    # full upstream URLs such as the email-login directory lookup
+    # /people/by-email/<address>. Restore the root logger so mounting MCP
+    # never changes what the rest of the gateway logs.
+    root = logging.getLogger()
+    level, handlers = root.level, root.handlers[:]
+    try:
+        # subscriptions=False: a stateless server sends no events, and the
+        # default bus would advertise subscriptions and hold a
+        # subscriptions/listen SSE stream open, like the GET stream in _handle.
+        return MCPServer(name="misty", title="Misty", version="0.1.0", subscriptions=False)
+    finally:
+        root.setLevel(level)
+        root.handlers[:] = handlers
 
 
 @asynccontextmanager

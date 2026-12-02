@@ -85,7 +85,8 @@ class HttpDocumentsClient:
         return results
 
     def get_doc(self, person_id: UUID, doc_id: UUID) -> dict | None:
-        resp = self._send("GET", f"/docs/{UUID(str(doc_id))}", person_id)
+        doc_id = UUID(str(doc_id))
+        resp = self._send("GET", f"/docs/{doc_id}", person_id)
         if resp.status_code == 404:
             if self._not_found(resp):
                 return None
@@ -93,8 +94,12 @@ class HttpDocumentsClient:
         if not (200 <= resp.status_code < 300):
             raise DocumentsUnavailable(f"documentation-system returned {resp.status_code}")
         body = self._json(resp)
-        if not isinstance(body, dict) or not isinstance(body.get("id"), str):
+        if not isinstance(body, dict) or not _is_uuid(body.get("id")):
             raise DocumentsUnavailable("invalid documentation-system doc response")
+        if UUID(body["id"]) != doc_id:
+            # Both storage adapters select by the requested UUID, so a different
+            # document means a malformed response or a misrouted endpoint.
+            raise DocumentsUnavailable("documentation-system returned a different doc")
         return body
 
 

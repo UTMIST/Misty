@@ -1,3 +1,4 @@
+import logging
 from uuid import UUID
 
 from fastapi import Depends
@@ -114,6 +115,73 @@ def test_mcp_refuses_the_get_stream_even_with_a_token(mcp_app, monkeypatch):
         assert response.status_code == 405
         assert response.headers["allow"] == "POST"
         assert response.headers["content-type"].startswith("application/json")
+
+
+def test_mcp_advertises_no_subscriptions_and_refuses_listen(mcp_app, monkeypatch):
+    # A stateless server sends no events; the SDK's default bus would otherwise
+    # hold a subscriptions/listen SSE stream open, like the GET stream above.
+    from mcp.server.auth.provider import AccessToken
+
+    async def accept(self, token):
+        return AccessToken(token=token, client_id="test", scopes=[])
+
+    monkeypatch.setattr("src.mcp_server.endpoint._NoTokensYet.verify_token", accept)
+    version = "2026-07-28"  # subscriptions/listen exists only from this version
+    meta = {
+        "io.modelcontextprotocol/protocolVersion": version,
+        "io.modelcontextprotocol/clientCapabilities": {},
+    }
+
+    def call(client, method, params):
+        return client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": method, "params": {**params, "_meta": meta}},
+            headers={
+                **MCP_HEADERS,
+                "Authorization": "Bearer synthetic-good",
+                "MCP-Protocol-Version": version,
+                "Mcp-Method": method,
+            },
+        )
+
+    with TestClient(mcp_app(True)) as client:
+        # Checked first so a regression fails here rather than hanging on the stream.
+        capabilities = call(client, "server/discover", {}).json()["result"]["capabilities"]
+        assert capabilities["tools"]["listChanged"] is False
+        assert capabilities["resources"]["subscribe"] is False
+        listen = call(client, "subscriptions/listen", {"notifications": {"toolsListChanged": True}})
+        assert listen.status_code == 404
+        assert listen.json()["error"]["code"] == -32601
+
+
+def test_mounting_mcp_keeps_submitted_emails_out_of_the_logs(mcp_app):
+    # Under Uvicorn the root logger has no handlers, so the SDK's basicConfig
+    # would take effect, drop the root level to INFO, and let httpx log every
+    # upstream URL, including the email-login lookup /people/by-email/<address>.
+    from src.directory.http_client import HttpDirectoryClient
+
+    root = logging.getLogger()
+    saved_level, saved_handlers = root.level, root.handlers[:]
+    root.handlers[:] = []  # pytest's own capture handlers would make basicConfig a no-op
+    root.setLevel(logging.WARNING)
+    records = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    try:
+        with TestClient(mcp_app(True)):
+            assert root.level == logging.WARNING
+            assert root.handlers == []
+            root.addHandler(Capture())
+            http = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(404)))
+            directory = HttpDirectoryClient("http://directory.test", "dir_synthetic", client=http)
+            assert directory.get_person_by_email("synthetic.person@example.com") is None
+    finally:
+        root.setLevel(saved_level)
+        root.handlers[:] = saved_handlers
+    assert not any("synthetic.person" in message for message in records)
 
 
 def test_mcp_survives_repeated_lifespans(mcp_app):
@@ -299,7 +367,18 @@ def test_malformed_search_response_is_unavailable(body):
         docs.search(PERSON, "q")
 
 
-@pytest.mark.parametrize("body", [b"not json", b"null", b"[]", b'{"title": "no id"}'])
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"not json",
+        b"null",
+        b"[]",
+        b'{"title": "no id"}',
+        b'{"id": ""}',
+        b'{"id": "not-a-uuid"}',
+        b'{"id": "' + str(OTHER).encode() + b'"}',
+    ],
+)
 def test_malformed_doc_response_is_unavailable(body):
     docs, _ = _client(lambda r: httpx.Response(200, content=body))
     with pytest.raises(DocumentsUnavailable):
