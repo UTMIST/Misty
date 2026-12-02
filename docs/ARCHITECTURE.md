@@ -39,7 +39,7 @@ services and the public external gateway, plus the Discord bot as a consumer:
 | [`services/connectors`](../services/connectors) | Outbound content/discovery/writer adapter | Google/GitHub fetch, Google discovery and meeting-Doc operations; per-route scopes, no local DB. See its [API](../services/connectors/docs/API.md). |
 | [`services/gateway`](../services/gateway) | Public external API | Curated `/v1` operations; per-consumer scoped keys in its own database; private HTTP calls to the owning services. |
 
-> **Meeting recording** spans two components (the `meeting` service + a Discord *voice surface* in the bot) with live session state and a dedicated bot voice path. Its cross-cutting design is documented separately in **[MEETING-RECORDING.md](MEETING-RECORDING.md)**.
+> **Meeting recording** spans two components (the `meeting` service + a Discord *voice surface* in the bot) with live session state and a dedicated bot voice path. Its cross-cutting design is documented separately in **[MEETING-RECORDING.md](MEETING-RECORDING.md)**. Spoken answers during a recording are a review proposal in [VOICE-INTERACTION.md](VOICE-INTERACTION.md); nothing in it is implemented.
 
 A proposed chunk-derived custom vocabulary for meeting transcription is described in
 [TRANSCRIBE-VOCABULARY-PLAN.md](TRANSCRIBE-VOCABULARY-PLAN.md).
