@@ -99,6 +99,32 @@ class GitHubLinking:
             if row:
                 self._cleanup_directory(tx, person_id, row)
 
+    def _cleanup_revocation_check(self, tx, person_id, row):
+        generations = row.get("revocation_check")
+        if not generations:
+            return
+        for generation in generations:
+            self.directory.unlink(person_id, generation)
+        # An empty list means attestation was withdrawn and proof is still outstanding.
+        row["revocation_check"] = []
+        tx.set("person:" + person_id, row)
+
+    def _hold_for_revocation_check(self, person_id, row):
+        if "revocation_check" not in row:
+            old_generations = self._generations(row)
+            new_generation = str(uuid4())
+            row.update(
+                revocation_check=old_generations,
+                link_generation=new_generation,
+                directory_generations=[*old_generations, new_generation],
+            )
+            # Persist the check before remote cleanup. Retiring the old UUID fences
+            # delayed directory writes; successful verification uses the new UUID.
+            with self.vault.transaction() as tx:
+                tx.set("person:" + person_id, row)
+        with self.vault.transaction() as tx:
+            self._cleanup_revocation_check(tx, person_id, row)
+
     @serialized
     def start(self, person_id, discord_id):
         self.directory.validate(person_id, discord_id)
@@ -114,6 +140,7 @@ class GitHubLinking:
             if current.get("status") in ("awaiting_confirmation", "refreshing"):
                 current = self._terminal(current, "reauthorization_required")
             self._cleanup_directory(tx, person_id, current)
+            self._cleanup_revocation_check(tx, person_id, current)
             current["generation"] += 1
             tx.set("person:" + person_id, current)
             tx.set(
@@ -143,6 +170,7 @@ class GitHubLinking:
         with self.vault.transaction() as tx:
             old = tx.get("person:" + person_id) or {"generation": 0}
             self._cleanup_directory(tx, person_id, old)
+            self._cleanup_revocation_check(tx, person_id, old)
             if old["generation"] != pending["generation"]:
                 raise GitHubOAuthError("link_binding_changed")
             if old.get("github_id") and old["github_id"] != profile["github_id"]:
@@ -208,6 +236,7 @@ class GitHubLinking:
                 ):
                     failure = "confirmation_invalid"
                 else:
+                    self._cleanup_revocation_check(tx, person_id, row)
                     profile = self.provider.profile(row["access_token"])
                     if profile["github_id"] != row["github_id"]:
                         raise GitHubOAuthError("github_identity_changed")
@@ -221,8 +250,9 @@ class GitHubLinking:
                         "confirmation_digest",
                         "confirmation_expires_at",
                         "confirmation_attempts",
+                        "revocation_check",
                     ):
-                        row.pop(key)
+                        row.pop(key, None)
             tx.set("person:" + person_id, row)
         if failure:
             if failure == "confirmation_expired":
@@ -241,6 +271,8 @@ class GitHubLinking:
         self.directory.validate(person_id, discord_id)
         with self.vault.transaction() as tx:
             row = tx.get("person:" + person_id)
+            if row:
+                self._cleanup_revocation_check(tx, person_id, row)
         if row and (
             row.get("status") == "refreshing"
             or (row.get("status") == "awaiting_confirmation" and self._confirmation_expired(row))
@@ -287,6 +319,9 @@ class GitHubLinking:
         generation = row.get("link_generation", LEGACY_GENERATION)
         self.directory.verify(person_id, discord_id, **profile, generation=generation)
         row.update(profile)
+        if "revocation_check" in row:
+            row.pop("revocation_check")
+            row["directory_generations"] = [generation]
         with self.vault.transaction() as tx:
             tx.set("person:" + person_id, row)
         return {"status": "linked", "github_id": row["github_id"], "login": row["login"]}
@@ -341,8 +376,9 @@ class GitHubLinking:
                 self._retry_directory_cleanup(person_id)
                 continue
             if row["expires_at"] <= self.clock():
-                # Expiry cannot identify the grant from the event. Let status resolve
-                # the current grant instead of rotating its token from a stale event.
+                # Expiry cannot identify the grant from the event. Withdraw the
+                # directory attestation and let status check the current grant.
+                self._hold_for_revocation_check(person_id, row)
                 continue
             # GitHub sends an account ID, not a grant ID. Validate the CURRENT
             # token before applying a delayed/replayed event to a newer grant.
@@ -350,7 +386,8 @@ class GitHubLinking:
                 self.provider.profile(row["access_token"])
             except GitHubOAuthError as error:
                 if str(error) != "reauthorization_required":
-                    raise  # dependency failure is not proof of revocation
+                    self._hold_for_revocation_check(person_id, row)
+                    raise  # Preserve credentials when GitHub is temporarily unavailable.
                 self._retire(person_id, row, "revoked")
         with self.vault.transaction() as tx:
             for key in tx.keys("delivery:"):

@@ -114,11 +114,14 @@ Revocation verifies HMAC-SHA256 on the bounded raw webhook body and requires
 `X-GitHub-Delivery`. Completed delivery IDs are stored as hashes for seven days
 (up to 10,000; a full store returns an error rather than forgetting live entries).
 GitHub's event identifies the account, not a token generation, so the connector
-checks a still-valid access token with `/user` before clearing it. A valid current
+checks a still-valid access token before clearing the grant. A valid current
 grant survives a delayed event. A 401 on an unexpired token clears the grant.
-An expired token is resolved through the normal status check. A webhook does
-not start a refresh, and an outage leaves delivery incomplete for retry. This check also protects against replays beyond the deduplication
-window. Keep the webhook secret private; delivery headers alone are not proof.
+If GitHub cannot be checked or the token has expired, connectors persists an
+outstanding check and retires the old directory generation before acknowledging
+the delivery. A failed directory cleanup stays pending for delivery retry or
+status. Status can refresh and check the current grant, then verify it with a
+fresh directory generation. The webhook never rotates credentials. Keep the
+webhook secret private since delivery headers alone are not proof.
 
 Unlink invalidates pending callbacks by generation before attempting remote token
 revocation. Missing/unverified links must block future membership sync; do not

@@ -349,8 +349,10 @@ def test_delayed_and_replayed_revocation_preserves_new_grant(system, monkeypatch
     with pytest.raises(GitHubOAuthError, match="github_unavailable"):
         service.revoked(77, "retry-me")
     with service.vault.transaction() as tx:
-        assert tx.get("person:" + person)["status"] == "linked"
-    assert person in directory.records
+        row = tx.get("person:" + person)
+        assert row["status"] == "linked" and row["access_token"]
+        assert row["revocation_check"] == []
+    assert person not in directory.records
 
 
 def test_remote_revocation_uncertain_does_not_restore_local_link(system, monkeypatch):
@@ -407,6 +409,7 @@ def test_delayed_revocation_does_not_rotate_expired_current_access_token(system,
     service, provider, directory, now, path, key = system
     person = str(uuid4())
     link(service, person)
+    original_generation = directory.records[person]["generation"]
     now[0] = 2001
     refreshes = []
 
@@ -428,8 +431,19 @@ def test_delayed_revocation_does_not_rotate_expired_current_access_token(system,
     monkeypatch.setattr(provider, "profile", profile)
     service.revoked(77, "old-event")
     assert not refreshes
-    assert service.status(person, "123")["login"] == "renewed"
+    assert person not in directory.records
+    with service.vault.transaction() as tx:
+        row = tx.get("person:" + person)
+        assert row["revocation_check"] == []
+        assert row["link_generation"] != original_generation
+    reopened = GitHubLinking(GitHubVault(str(path), key), provider, directory, clock=lambda: now[0])
+    assert reopened.status(person, "123")["login"] == "renewed"
     assert len(refreshes) == 1
+    assert directory.records[person]["generation"] == row["link_generation"]
+    reopened.revoked(77, "old-event")
+    assert directory.records[person]["generation"] == row["link_generation"]
+    with reopened.vault.transaction() as tx:
+        assert "revocation_check" not in tx.get("person:" + person)
 
 
 def test_revocation_deduplication_survives_restart(system, monkeypatch):
@@ -510,3 +524,30 @@ def test_expired_confirmation_releases_identity_after_lost_directory_response(
     monkeypatch.setattr(directory, "verify", verify)
     assert link(service, second)["github_id"] == 77
     assert first not in directory.records
+
+
+@pytest.mark.parametrize("directory_outage", [False, True])
+def test_genuine_revocation_with_expired_token_withdraws_attestation(system, directory_outage):
+    service, provider, directory, now, path, key = system
+    person = str(uuid4())
+    link(service, person)
+    generation = directory.records[person]["generation"]
+    provider.failure = True
+    now[0] = 2001
+
+    if directory_outage:
+        directory.cleanup_failure = True
+        with pytest.raises(GitHubOAuthError, match="directory_unavailable"):
+            service.revoked(77, "expired-revocation")
+        with service.vault.transaction() as tx:
+            assert tx.get("person:" + person)["revocation_check"] == [generation]
+        directory.cleanup_failure = False
+    else:
+        service.revoked(77, "expired-revocation")
+        assert person not in directory.records
+
+    reopened = GitHubLinking(GitHubVault(str(path), key), provider, directory, clock=lambda: now[0])
+    assert reopened.status(person, "123")["status"] == "reauthorization_required"
+    assert person not in directory.records
+    reopened.revoked(77, "expired-revocation")
+    assert person not in directory.records
