@@ -65,6 +65,8 @@ If neither this signal nor a disconnect has been observed, `/stop` proceeds afte
 
 Invalid JSON and text matching neither control shape are ignored. **Current limitation:** control values are not fully validated. For example, `{"speaker_id": [], "display_name": "x"}` raises `TypeError`, exits the handler, and enters [disconnect recovery](#disconnect). Clients must not rely on malformed control values being nonfatal.
 
+The first-frame auth object may include `"request_ready": true`. After authentication and session registration the server then sends the text frame `session_ready`. A short recording can wait for this receipt before calling HTTP `/stop`; the end-of-audio marker still establishes the audio drain.
+
 **2. Audio — WebSocket binary frames**, one raw Opus packet each:
 
 ```text
@@ -85,7 +87,7 @@ the service uses this value directly to anchor speech on the meeting timeline.
 
 Disconnecting (or erroring) **without** a preceding `POST /stop` **holds** the session for `DISCONNECT_GRACE_S` (default 60 s). Call `/stop` promptly to attempt recovery into minutes and a PDF. Disconnect releases the audio barrier immediately. Without an earlier explicit end marker the stop response reports `disconnected`.
 
-**Starting `/stop` does not cancel the grace timer.** At expiry, the timer checks only whether the session is still registered. If so, `discard()` aborts each speaker's Transcribe stream and deregisters the session, even when finalization is in progress. An unfinished transcript flush can therefore be interrupted; merely starting stop before expiry does not guarantee complete recovery. If the transcript is already assembled, teardown can still deregister the session while report generation or hand-off continues.
+Once the service accepts a stop, its finalizer owns cleanup. A socket disconnect or an expiring disconnect grace period lets the active speech flush and minutes handoff finish.
 
 `discard()` itself skips the finalize pipeline and produces no minutes or PDF. Without a `/stop` request, no artifacts are generated. Set `DISCONNECT_GRACE_S=0` to discard immediately instead.
 
@@ -228,7 +230,7 @@ What it does, in order: wait for the end-of-audio barrier (max 5 s) → close th
 
 `transcript` is one line per segment, formatted `[MM:SS] speaker: text` and sorted by `start_ms` (`pipeline/transcript.py`). Segments at or past one hour use `[HH:MM:SS]` instead — reachable, since `MAX_MEETING_MS` defaults to 4 h. `pipeline/pdf.py` splits on `"] "` so it handles both; don't change the format without changing both.
 
-`pdf_b64` is the base64-encoded minutes PDF. `minutes.title` may be an empty string, in which case the PDF falls back to a generic title.
+`pdf_b64` is the base64-encoded minutes PDF. If rendering fails for a saved recording, it is empty and `record` still reports the text handoff. A PDF-only stop fails when rendering fails. `minutes.title` may be an empty string, in which case the PDF falls back to a generic title.
 
 **Minutes can be incomplete even on a successful response.** Above 120,000
 transcript characters, only the first and last 60,000 characters are sent for
@@ -239,7 +241,7 @@ content after the truncation point; this logs `salvaged truncated minutes JSON`
 but adds no response warning flag. Review the full transcript when completeness
 matters.
 
-**If `llm` is unreachable, `/stop` still returns 200** — `minutes` comes back as `{"summary": "(minutes unavailable: LLM service error)", "decisions": [], "action_items": []}` with a PDF built around it. There is no error status for a failed summarization; check the `summary` string.
+**If `llm` is unreachable, `/stop` still returns 200** — `minutes` comes back as `{"summary": "(minutes unavailable: LLM service error)", "decisions": [], "action_items": []}` with a PDF built around it. There is no error status for a failed summarization; check the `summary` string. A blank model reply also yields a placeholder summary and a PDF. A structured reply with a blank summary keeps its usable decisions and action items.
 
 **No meeting audio is returned, ever.** Audio exists only as transcription input — never mixed, never persisted, never written to disk.
 
@@ -321,7 +323,7 @@ does not interrupt the hand-off.
 `StopResponse` additionally contains `record: null` for legacy/PDF-only calls,
 or `{status, doc_url, admin_only}`. `status` is the catalog persistence state
 (often `pending`, since acceptance is durable before Google work), or
-`handoff_pending` if acceptance failed. In that case the normal PDF still
+`handoff_pending` if acceptance failed. When rendering succeeds, the PDF still
 returns; the finalized text is held in memory and retried with backoff for
 `RECORD_HANDOFF_HOLD_S`. Expiry logs `meeting.record_handoff_failed` with only
 the meeting ID. A process crash before acceptance can lose this in-memory

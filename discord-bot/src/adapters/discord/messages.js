@@ -202,10 +202,11 @@ export function discordMessageParts(payload) {
 }
 
 /** Send channel/DM/reply parts in order; report failure and preserve it for callers. */
-export async function sendDiscordMessage(send, payload) {
+export async function sendDiscordMessage(send, payload, allowFallback = () => true) {
   try {
     for (const part of discordMessageParts(payload)) await send(part);
   } catch (error) {
+    if (!allowFallback(error)) throw error;
     const fallback =
       typeof payload === 'string'
         ? DELIVERY_ERROR

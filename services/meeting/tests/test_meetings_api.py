@@ -2,6 +2,7 @@
 (no real ffmpeg/AWS/network) injected via app.dependency_overrides."""
 
 import asyncio
+from threading import Event
 
 import pytest
 from fastapi.testclient import TestClient
@@ -26,6 +27,7 @@ class FakeSession:
         self._segments = [Segment(speaker="alice", start_ms=0, text="hello")]
         self.raise_on_feed_for: set[str] = set()
         self.audio_end_reason = "unknown"
+        self.audio_confirmed = Event()
         self.drops = {}
 
     def feed(self, speaker_id, display_name, opus_payload, ts_ms):
@@ -49,12 +51,15 @@ class FakeSession:
     def mark_audio_complete(self, *, disconnected=False):
         if self.audio_end_reason == "unknown":
             self.audio_end_reason = "disconnected" if disconnected else "confirmed"
+            if not disconnected:
+                self.audio_confirmed.set()
 
     def note_drop(self, reason, count=1):
         self.drops[reason] = self.drops.get(reason, 0) + count
 
     def discard(self):
         self.discard_called = True
+        return True
 
 
 class FakeRegistry:
@@ -203,6 +208,13 @@ def _frame(speaker_id: str, ts_ms: int, opus_payload: bytes) -> bytes:
     )
 
 
+def _finish_audio(ws, session):
+    # TestClient can cancel the handler on close. Wait until the server has
+    # processed the ordered marker and all preceding frames.
+    ws.send_json({"end_of_audio": True})
+    assert session.audio_confirmed.wait(timeout=3), "server did not process end of audio"
+
+
 def test_ws_stream_rejects_bad_key(client, registry):
     with pytest.raises(Exception):
         with client.websocket_connect("/meetings/s1/stream?key=wrong-key&guild_id=g1"):
@@ -217,6 +229,7 @@ def test_ws_stream_authenticates_and_feeds_decoded_frames(client, registry, cons
         ws.send_text('{"speaker_id": "alice-id", "display_name": "Alice"}')
         ws.send_bytes(_frame("alice-id", 0, b"opus-frame-1"))
         ws.send_bytes(_frame("bob-id", 100, b"opus-frame-2"))
+        _finish_audio(ws, registry.sessions["ws-session-1"])
 
     assert registry.created_with == [("ws-session-1", "guild-42")]
     session = registry.sessions["ws-session-1"]
@@ -307,6 +320,7 @@ def test_ws_stream_decode_error_drops_frame_but_keeps_session_alive(client, regi
 
         ws.send_bytes(_frame("bad-speaker", 0, b"undecodable"))
         ws.send_bytes(_frame("good-speaker", 100, b"opus-frame-ok"))
+        _finish_audio(ws, session)
 
     session = registry.sessions["decode-err-session"]
     assert session.feed_calls == [("good-speaker", "good-speaker", b"opus-frame-ok", 100)]
@@ -323,7 +337,7 @@ def test_ws_end_of_audio_control_frame_marks_the_session(client, registry, consu
     with client.websocket_connect(f"/meetings/ws-eoa/stream?key={consumer_key}&guild_id=g1") as ws:
         ws.send_text('{"speaker_id": "alice-id", "display_name": "Alice"}')
         ws.send_bytes(_frame("alice-id", 0, b"opus-frame-1"))
-        ws.send_text('{"end_of_audio": true}')
+        _finish_audio(ws, registry.sessions["ws-eoa"])
 
     session = registry.sessions["ws-eoa"]
     assert session.audio_end_reason == "confirmed"
@@ -341,6 +355,7 @@ def test_ws_counts_frames_it_throws_away(client, registry, consumer_key):
     ) as ws:
         ws.send_bytes(b"\x00\x40truncated")  # claims a 64-byte speaker id
         ws.send_bytes(b"")
+        _finish_audio(ws, registry.sessions["ws-drops"])
 
     session = registry.sessions["ws-drops"]
     assert session.drops.get("malformed_ws_frame", 0) >= 1
@@ -590,3 +605,25 @@ def test_scopeless_key_cannot_link_a_stop(client, store, registry, capsys):
         json.loads(line) for line in capsys.readouterr().out.splitlines() if '"duration_ms"' in line
     )
     assert not {"trace_id", "span_id", "parent_span_id", "audio_drain"}.intersection(audit)
+
+
+@pytest.mark.parametrize("option", [True, False, None, "true"])
+def test_stream_confirms_registration_only_when_requested(
+    client, registry, consumer_key, monkeypatch, option
+):
+    from fastapi import WebSocket
+
+    replies = []
+    send = WebSocket.send_text
+
+    async def observe(ws, text):
+        replies.append((text, registry.get("quick") is not None))
+        await send(ws, text)
+
+    monkeypatch.setattr(WebSocket, "send_text", observe)
+    with client.websocket_connect("/meetings/quick/stream") as ws:
+        ws.send_json(
+            {"key": consumer_key} | ({"request_ready": option} if option is not None else {})
+        )
+        ws.send_json({"end_of_audio": True})
+    assert replies == ([("session_ready", True)] if option is True else [])

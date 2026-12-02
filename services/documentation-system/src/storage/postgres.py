@@ -9,6 +9,7 @@ from sqlalchemy import (
     Float,
     Numeric,
     and_,
+    case,
     cast,
     delete,
     exists,
@@ -20,6 +21,7 @@ from sqlalchemy import (
     or_,
     select,
     text,
+    true,
     union_all,
     update,
 )
@@ -75,6 +77,57 @@ from src.storage.meeting import changed, catalog_values
 _HAS_NON_WHITESPACE = (
     "[^" + "".join(c for c in map(chr, range(sys.maxunicode + 1)) if c.isspace()) + "]"
 )
+
+
+def _authorized_index_coverage(authorized, embedding):
+    # Set writes are atomic. Only ordinal zero is needed per authorized doc.
+    served = doc_chunks.alias("serving_index")
+    joined = (
+        authorized.join(sources, sources.c.id == authorized.c.source_id)
+        .outerjoin(doc_content, doc_content.c.doc_id == authorized.c.id)
+        .outerjoin(
+            served,
+            and_(
+                served.c.doc_id == authorized.c.id,
+                served.c.embedding_model == embedding.model,
+                served.c.ordinal == 0,
+            ),
+        )
+    )
+    # An ordinary document proves it has text within the first few characters.
+    # Only a whitespace prefix needs the unrestricted scan, to match str.strip().
+    body = doc_content.c.content_text
+    has_text = case(
+        (func.left(body, 256).regexp_match(_HAS_NON_WHITESPACE), true()),
+        else_=body.regexp_match(_HAS_NON_WHITESPACE),
+    )
+    title_hash = func.encode(
+        func.sha256(func.convert_to(func.coalesce(authorized.c.title, ""), "UTF8")), "hex"
+    )
+    # 0 complete, 1 unverified, 2 incomplete. A known gap wins over uncertainty.
+    doc_status = case(
+        (
+            doc_content.c.doc_id.is_(None),
+            case((or_(sources.c.content_fetch_enabled, served.c.doc_id.is_not(None)), 1), else_=0),
+        ),
+        (served.c.doc_id.is_(None), case((has_text, 2), else_=0)),
+        (
+            or_(
+                served.c.dimensions != embedding.dimensions,
+                served.c.source_content_hash != doc_content.c.content_hash,
+                ~has_text,
+            ),
+            2,
+        ),
+        (served.c.source_title_hash.is_(None), 1),
+        (served.c.source_title_hash != title_hash, 2),
+        else_=0,
+    )
+    return (
+        select(func.coalesce(func.max(doc_status), 0).label("status"))
+        .select_from(joined)
+        .subquery()
+    )
 
 
 def _now() -> datetime:
@@ -526,16 +579,23 @@ class PostgresStorageAdapter:
         )
         return grant_exists
 
-    def search_chunks(self, *, query, embedding, visibility, k, min_cosine) -> list[SearchHit]:
+    def search_chunks(
+        self, *, query, embedding, visibility, k, min_cosine, coverage=None
+    ) -> list[SearchHit]:
         embedding = validate_search(query, embedding, visibility, k, min_cosine)
         # One statement/snapshot for both paths. Materializing the authorized
         # corpus prevents either top-k branch from ranking invisible rows.
+        authorized = (
+            select(docs.c.id, docs.c.title, docs.c.url, docs.c.source_id)
+            .where(docs.c.active.is_(True), self._visibility_clause(visibility))
+            .cte("authorized_docs")
+        )
         eligible = (
             select(
-                docs.c.id.label("doc_id"),
-                docs.c.title,
-                docs.c.url,
-                docs.c.source_id,
+                authorized.c.id.label("doc_id"),
+                authorized.c.title,
+                authorized.c.url,
+                authorized.c.source_id,
                 doc_chunks.c.ordinal,
                 doc_chunks.c.start_offset,
                 doc_chunks.c.end_offset,
@@ -543,10 +603,8 @@ class PostgresStorageAdapter:
                 doc_chunks.c.chunk_text,
                 doc_chunks.c.embedding,
             )
-            .select_from(doc_chunks.join(docs, docs.c.id == doc_chunks.c.doc_id))
+            .select_from(doc_chunks.join(authorized, authorized.c.id == doc_chunks.c.doc_id))
             .where(
-                docs.c.active.is_(True),
-                self._visibility_clause(visibility),
                 doc_chunks.c.embedding_model == embedding.model,
                 doc_chunks.c.dimensions == embedding.dimensions,
             )
@@ -602,9 +660,17 @@ class PostgresStorageAdapter:
         try:
             with self._engine.connect() as conn:
                 merged = union_all(*branches).subquery("candidates")
+                stmt = select(merged)
+                if coverage is not None:
+                    # LEFT JOIN from the one aggregate row also reports a gap
+                    # when both ranking branches returned zero candidates.
+                    state = _authorized_index_coverage(authorized, embedding)
+                    stmt = select(merged, state.c.status).select_from(
+                        state.outerjoin(merged, true())
+                    )
                 rows = (
                     conn.execute(
-                        select(merged).order_by(
+                        stmt.order_by(
                             merged.c.branch,
                             merged.c.branch_score.desc(),
                             merged.c.doc_id,
@@ -617,7 +683,11 @@ class PostgresStorageAdapter:
         except SQLAlchemyError as exc:
             raise RetrievalUnavailable("retrieval storage unavailable") from exc
         ranked = {"vector": [], "keyword": []}
+        if coverage is not None:
+            coverage.status = ("complete", "unverified", "incomplete")[rows[0]["status"]]
         for row in rows:
+            if row["branch"] is None:
+                continue
             ranked[row["branch"]].append(
                 SearchHit(
                     doc_id=row["doc_id"],
@@ -1298,6 +1368,66 @@ class PostgresStorageAdapter:
             stmt = stmt.where(docs.c.id > after)
         with self._engine.connect() as conn:
             return list(conn.execute(stmt).scalars())
+
+    def source_freshness(
+        self, source_ids: Sequence[str], model: str, since: datetime, now: datetime
+    ) -> dict[str, int]:
+        # A model set is replaced atomically and all its chunks share hashes.
+        # Join ordinal zero so a multi-part document contributes exactly once.
+        served = doc_chunks.alias("served")
+        joined = (
+            docs.join(sources, docs.c.source_id == sources.c.id)
+            .outerjoin(doc_content, doc_content.c.doc_id == docs.c.id)
+            .outerjoin(
+                served,
+                and_(
+                    served.c.doc_id == docs.c.id,
+                    served.c.embedding_model == model,
+                    served.c.ordinal == 0,
+                ),
+            )
+        )
+        fetched = doc_content.c.fetched_at
+        synced = docs.c.source_access_synced_at
+        title_hash = func.encode(
+            func.sha256(func.convert_to(func.coalesce(docs.c.title, ""), "UTF8")), "hex"
+        )
+        has_text = doc_content.c.content_text.regexp_match(_HAS_NON_WHITESPACE)
+        conditions = {
+            "content_current": and_(fetched > since, fetched <= now),
+            "content_unknown": or_(fetched.is_(None), fetched > now),
+            "access_current": and_(synced > since, synced <= now),
+            "access_unknown": or_(synced.is_(None), synced > now),
+            "index_current": or_(
+                and_(~has_text, served.c.doc_id.is_(None)),
+                and_(
+                    has_text,
+                    served.c.source_title_hash == title_hash,
+                    served.c.source_content_hash == doc_content.c.content_hash,
+                ),
+            ),
+            "index_unknown": or_(
+                doc_content.c.doc_id.is_(None),
+                and_(
+                    has_text,
+                    served.c.source_content_hash == doc_content.c.content_hash,
+                    served.c.source_title_hash.is_(None),
+                ),
+            ),
+        }
+        stmt = (
+            select(
+                func.count().label("eligible"),
+                *(
+                    func.count().filter(condition).label(name)
+                    for name, condition in conditions.items()
+                ),
+            )
+            .select_from(joined)
+            .where(docs.c.active, sources.c.content_fetch_enabled, docs.c.source_id.in_(source_ids))
+        )
+        with self._engine.connect() as conn:
+            return dict(conn.execute(stmt).mappings().one())
 
     def get_index_coverage(self, models: Sequence[str]) -> IndexCoverage:
         indexable = and_(docs.c.active.is_(True), exists().where(doc_content.c.doc_id == docs.c.id))

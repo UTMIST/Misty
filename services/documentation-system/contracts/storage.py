@@ -3,7 +3,7 @@ from datetime import date, datetime
 from typing import Protocol
 from uuid import UUID
 
-from contracts.retrieval import QueryEmbedding, SearchHit
+from contracts.retrieval import QueryEmbedding, SearchHit, SearchIndexCoverage
 from contracts.types import (
     ApiKey,
     Doc,
@@ -175,6 +175,7 @@ class StorageAdapter(Protocol):
         visibility: RetrievalContext,
         k: int,
         min_cosine: float,
+        coverage: SearchIndexCoverage | None = None,
     ) -> list[SearchHit]:
         """Hybrid RRF search; no default/unfiltered visibility is allowed.
 
@@ -185,6 +186,8 @@ class StorageAdapter(Protocol):
         ASCII alphanumeric query terms. RRF constant 60; ties use doc id and
         ordinal. Return at most k citations, possibly none. Invalid arguments
         raise ValueError before I/O; storage errors raise RetrievalUnavailable.
+        If supplied, fill the request-local index coverage for the same visible
+        corpus, independent of match thresholds or the number of returned hits.
         """
         ...
 
@@ -428,6 +431,15 @@ class StorageAdapter(Protocol):
         chunks: indexing it clears them and records nothing, so it would
         otherwise stay pending forever. Without stale_only, adds
         every active doc with content (a forced full pass).
+        """
+        ...
+
+    def source_freshness(
+        self, source_ids: Sequence[str], model: str, since: datetime, now: datetime
+    ) -> dict[str, int]:
+        """Count active, fetch-enabled source docs at one observation time.
+
+        Blank stored text is index-current exactly when the serving model has no chunks.
         """
         ...
 
