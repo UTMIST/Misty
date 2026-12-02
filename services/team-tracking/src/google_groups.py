@@ -32,17 +32,17 @@ EXTERNAL_MEMBERS_HINT = (
 )
 
 
-def desired_members(storage: StorageAdapter, team_id: UUID) -> dict[str, set[str]]:
-    """Map each desired group address to the primary addresses of its active owners."""
+def desired_members(storage: StorageAdapter, team_id: UUID) -> dict[str, dict[UUID, str]]:
+    """Map each desired address to its active owners and their primary addresses."""
     team = storage.get_team(team_id)
     if team is None or not team.active:
         return {}
-    owners: dict[str, set[str]] = {}
+    owners: dict[str, dict[UUID, str]] = {}
     for m in storage.list_memberships(team_id=team_id, as_of=date.today()):
         person = storage.get_person(m.person_id)
         if person is not None and person.active:
             for email in person_emails(storage, person):
-                owners.setdefault(email, set()).add(person.primary_email)
+                owners.setdefault(email, {})[person.id] = person.primary_email
     return owners
 
 
@@ -70,18 +70,14 @@ def synced_team_for_group(
     return None
 
 
-def _has_unique_owner(storage: StorageAdapter, email: str, person_id: UUID) -> bool:
+def _has_unique_owner(
+    storage: StorageAdapter, email: str, person_id: UUID, *, require_primary: bool = False
+) -> bool:
     primary = storage.get_person_by_email(email)
+    if require_primary and (primary is None or primary.id != person_id):
+        return False
     alternate = storage.get_person_by_identifier("email", email)
     return {owner.id for owner in (primary, alternate) if owner} == {person_id}
-
-
-def _has_confirmed_primary(storage: StorageAdapter, email: str, confirmed: set[str]) -> bool:
-    if email not in confirmed:
-        return False
-    primary = storage.get_person_by_email(email)
-    alternate = storage.get_person_by_identifier("email", email)
-    return primary is not None and (alternate is None or alternate.id == primary.id)
 
 
 def _confirmed_individual_member(
@@ -99,7 +95,7 @@ def _confirmed_individual_member(
     # Primary and verified-alternate addresses occupy separate unique namespaces.
     # A legacy collision can involve a former member or someone on a different team.
     for email in roster.managed.keys() & person_emails(storage, person):
-        if owners[email] != {person.primary_email}:
+        if owners[email] != {person.id: person.primary_email}:
             continue
         if _has_unique_owner(storage, email, person.id):
             # A sync may have invalidated the evidence while Google was responding.
@@ -279,16 +275,23 @@ def sync_team(
                     readback = groups.list_members(group_name)
                     confirmed = readback.addresses
                     missing = want - confirmed
-                    if readback.managed.keys() - want or missing - rejected_adds.keys():
+                    if (
+                        owners != desired_members(storage, team_id)
+                        or readback.managed.keys() - want
+                        or missing - rejected_adds.keys()
+                    ):
                         errors.extend(rejected_adds.values())
                         errors.append("expected Google membership not confirmed on readback")
                     elif missing:
                         covered = all(
                             addr.endswith("@mail.utoronto.ca")
-                            and addr not in owners[addr]
+                            and addr not in owners[addr].values()
                             and all(
-                                _has_confirmed_primary(storage, email, confirmed)
-                                for email in owners[addr]
+                                email in confirmed
+                                and _has_unique_owner(
+                                    storage, email, person_id, require_primary=True
+                                )
+                                for person_id, email in owners[addr].items()
                             )
                             for addr in missing
                         )

@@ -1230,6 +1230,33 @@ def test_rejected_campus_alias_requires_unique_primary_owner(storage, groups):
     assert synced_groups_containing(storage, groups, other, include_individual=True) == []
 
 
+def test_rejected_campus_alias_rechecks_original_member_after_readback(storage, groups):
+    team = _team(storage)
+    person = _member(storage, team, "initial@example.test")
+    outsider = storage.create_person(
+        PersonCreate(display_name="Other", primary_email="other@example.test"), actor="test"
+    )
+    sync_team(storage, groups, team.id, actor="test")
+    storage.add_person_email(person.id, "campus@mail.utoronto.ca", actor="test")
+    provider, _ = _provider(
+        FakeResponse(400, {"error": {"message": "Error(4002): Membership precondition failed."}})
+    )
+
+    def change_during_add(group_name, address):
+        storage.update_person(
+            person.id, PersonUpdate(primary_email="updated@example.test"), actor="test"
+        )
+        storage.update_person(
+            outsider.id, PersonUpdate(primary_email=person.primary_email), actor="test"
+        )
+        provider.add_member(group_name, address)
+
+    groups.add_member = change_during_add
+    state = sync_team(storage, groups, team.id, actor="test")
+    assert state.status == "failed"
+    assert not state.permits_individual_lookup
+
+
 @pytest.mark.parametrize("role", ["OWNER", "MANAGER"])
 def test_rejected_campus_alias_uses_elevated_primary_on_readback(storage, groups, role):
     team = _team(storage)
