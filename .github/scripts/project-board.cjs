@@ -53,7 +53,7 @@ function issuePlan(issue, current, linked, blockers) {
   else if (working.length) {
     // Any requested rework/draft keeps a multi-PR issue in development.
     status = working.some((pr) => prStatus(pr) === 'In progress') ? 'In progress' : 'In review';
-  } else if (status === 'Done' || (status === 'In review' && linked.some((pr) => !pr.merged))) {
+  } else if (status === 'Done' || (status === 'In review' && (!linked.length || linked.some((pr) => !pr.merged)))) {
     status = assigned ? 'In progress' : 'Backlog';
   } else if (blocked && status === 'Ready') status = 'Backlog';
   else if (assigned && status === 'Ready') status = 'In progress';

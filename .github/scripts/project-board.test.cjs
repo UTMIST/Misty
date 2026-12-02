@@ -40,6 +40,12 @@ test('linked PRs move the issue; any unfinished rework wins over another approva
   assert.equal(issuePlan(issue(1), 'In review', [pr(2, { state: 'CLOSED' })], []).status, 'Backlog');
 });
 
+test('removing the final closing link returns review work to its owner or backlog', () => {
+  const assigned = issue(1, { assignees: { totalCount: 1 } });
+  assert.equal(issuePlan(assigned, 'In review', [], []).status, 'In progress');
+  assert.equal(issuePlan(issue(1), 'In review', [], []).status, 'Backlog');
+});
+
 test('closing a PR never closes its issue; reopened work never derives Done from an old merge', () => {
   const merged = pr(2, { state: 'MERGED', merged: true });
   assert.equal(issuePlan(issue(1), 'Done', [merged], []).status, 'Backlog');

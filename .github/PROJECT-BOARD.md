@@ -66,7 +66,7 @@ Native project settings operate independently.
 | Explicit `on hold` on issue, or all its open PRs held | Backlog |
 | Issue closed | Done; remove availability labels |
 | PR merged or closed unmerged | PR → Done; issue closure still belongs to GitHub |
-| Issue reopened or its only review PR abandoned | Leave Done/review; retain an assignee's In progress, otherwise Backlog |
+| Issue reopened, its only review PR abandoned, or its last closing link removed | Leave Done/review; retain an assignee's In progress, otherwise Backlog |
 
 Done on an **unmerged PR** records its disposition, not shipped functionality.
 An approved PR stays In review until merge. A held PR cannot finish its issue.
