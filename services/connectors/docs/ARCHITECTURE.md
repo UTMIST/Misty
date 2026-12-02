@@ -212,3 +212,7 @@ search or share operation locally. The internal request context ends at
 connectors. A transport failure with an uncertain result is marked ambiguous
 so recording recovery can search for the existing document. Event fields
 contain no Google resource IDs, audience, document content or credentials.
+
+## Managed GitHub team mappings (#405)
+
+See [the HTTP contract, adoption policy and recovery guide](../../team-tracking/docs/GITHUB-TEAMS.md).
