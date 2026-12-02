@@ -645,6 +645,26 @@ test('tool-call capacity is shared across rounds and counts unavailable calls', 
   assert.equal(llm.calls.length, 2);
 });
 
+test('a publication check completed past its deadline cannot release an answer', async (t) => {
+  let clock = 0;
+  let stall = false;
+  t.mock.method(performance, 'now', () => clock);
+  const executor = createToolExecutor({
+    registry: registryWith(async () => {}),
+    llmClient: scriptedLlm([{ stop_reason: 'end_turn', content: 'answer' }]),
+    maxDurationMs: 100,
+    authenticate: async () => {
+      // A blocked event loop can settle the check before its timer gets a turn.
+      if (stall) clock = 101;
+      return true;
+    },
+  });
+  const reply = await executor.run(base);
+  assert.equal(reply.outcome, OUTCOME.ANSWER);
+  stall = true;
+  assert.equal(await reply.canPublish(), false);
+});
+
 test('the turn deadline aborts a stalled model request even if it ignores cancellation', async () => {
   let requestSignal;
   const exec = createToolExecutor({
@@ -658,7 +678,7 @@ test('the turn deadline aborts a stalled model request even if it ignores cancel
     maxDurationMs: 50,
   });
   assert.deepEqual(await exec.run(base), { outcome: OUTCOME.EXHAUSTED });
-  assert.equal(requestSignal.aborted, true);
+  assert.equal(requestSignal.reason.name, 'TimeoutError');
 });
 
 for (const limits of [

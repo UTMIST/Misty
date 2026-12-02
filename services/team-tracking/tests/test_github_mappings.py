@@ -22,7 +22,9 @@ class Provider:
             raise GitHubProviderError("not_found")
         return dict(organization_id=123, team_id=team_id, slug=self.name, name=self.name)
 
-    def provision(self, team_id, *, organization_id, attempt_id, reconcile_only):
+    def provision(
+        self, team_id, *, organization_id, attempt_id, reconcile_only, recovery_team_id=None
+    ):
         assert organization_id == 123 and attempt_id is not None
         self.calls += 1
         if not reconcile_only:
@@ -76,6 +78,35 @@ def test_explicit_adoption_rename_retirement_and_no_reactivation(setup):
     assert client.get(path, headers=headers).json()["status"] == "inactive"
     store.update_team(team.id, TeamUpdate(active=True), actor="admin")
     assert client.get(path, headers=headers).json()["status"] == "inactive"
+
+
+@pytest.mark.parametrize("rejection", ["provider_rejection", "wrong_organization", "wrong_team"])
+def test_rejected_adoption_leaves_no_reservation_and_accepts_correction(setup, rejection):
+    client, store, provider, team = setup
+    path = f"/teams/{team.id}/github-team"
+    headers = {"X-API-Key": "test-key"}
+    inspect = provider.inspect
+
+    def wrong_candidate(team_id, *, organization_id):
+        if team_id == 77:
+            return inspect(team_id, organization_id=organization_id)
+        assert team_id == 88 and organization_id == 123
+        if rejection == "provider_rejection":
+            raise GitHubProviderError("organization_mismatch")
+        return {
+            "organization_id": 456 if rejection == "wrong_organization" else 123,
+            "team_id": 99 if rejection == "wrong_team" else team_id,
+            "slug": "wrong",
+            "name": "Wrong",
+        }
+
+    provider.inspect = wrong_candidate
+    body = {"mode": "adopt", "github_team_id": 88, "adoption_reviewed": True}
+    assert client.post(path, headers=headers, json=body).status_code == 409
+    assert store.get_github_mapping(team.id) is None
+    response = client.post(path, headers=headers, json={**body, "github_team_id": 77})
+    assert response.status_code == 200
+    assert response.json()["github_team_id"] == 77 and response.json()["status"] == "active"
 
 
 def test_uncertain_create_cannot_be_retried_but_can_reconcile(setup):
@@ -189,6 +220,7 @@ def test_connector_rejection_leaves_existing_mapping_unchanged(setup):
         (401, "Invalid or missing X-API-Key"),
         (403, "missing scope: github-teams:manage"),
         (409, {"code": "name_conflict", "uncertain": False, "retryable": True}),
+        (409, {"code": "organization_mismatch", "uncertain": False, "retryable": True}),
     ],
 )
 def test_correcting_prewrite_rejection_allows_one_create(setup, status, detail):
@@ -197,13 +229,14 @@ def test_correcting_prewrite_rejection_allows_one_create(setup, status, detail):
     from src.providers.github_teams import HttpGitHubTeamsClient
 
     client, store, _, team = setup
+    wrong_org = isinstance(detail, dict) and detail["code"] == "organization_mismatch"
     allowed = False
     attempts = []
     creates = []
 
     def handle(request):
         body = json.loads(request.content)
-        assert body["organization_id"] == 123
+        assert body["organization_id"] == (456 if wrong_org and not allowed else 123)
         attempts.append(body["attempt_id"])
         if not allowed:
             return httpx.Response(status, json={"detail": detail})
@@ -215,7 +248,7 @@ def test_correcting_prewrite_rejection_allows_one_create(setup, status, detail):
     provider = HttpGitHubTeamsClient(
         url="https://connector.example",
         key="fake",
-        organization_id=123,
+        organization_id=456 if wrong_org else 123,
         client=httpx.Client(transport=httpx.MockTransport(handle)),
     )
     client.app.dependency_overrides[get_github_teams] = lambda: provider
@@ -224,6 +257,54 @@ def test_correcting_prewrite_rejection_allows_one_create(setup, status, detail):
     assert client.post(path, headers=headers, json={"mode": "provision"}).status_code in (409, 502)
     assert store.get_github_mapping(team.id).status == "retryable"
     allowed = True
+    provider.organization_id = 123
     assert client.post(path, headers=headers, json={"mode": "provision"}).status_code == 200
     assert client.post(path, headers=headers, json={"mode": "provision"}).status_code == 409
+    assert store.get_github_mapping(team.id).organization_id == 123
     assert len(creates) == 1 and len(set(attempts)) == 2
+
+
+def test_retirement_during_inspection_cannot_return_active_with_matching_metadata(setup):
+    client, store, provider, team = setup
+    path = f"/teams/{team.id}/github-team"
+    headers = {"X-API-Key": "test-key"}
+    store.reserve_github_mapping(team.id, 123, actor="admin", github_team_id=77)
+    store.finish_github_mapping(team.id, 123, 77, provider.name, provider.name, actor="admin")
+    inspect = provider.inspect
+
+    def inspect_after_retirement(team_id, *, organization_id):
+        store.deactivate_github_mapping(team.id, actor="admin")
+        return inspect(team_id, organization_id=organization_id)
+
+    provider.inspect = inspect_after_retirement
+    result = client.get(path, headers=headers)
+    assert result.status_code == 200
+    assert result.json()["status"] == "inactive"
+
+
+def test_reconcile_passes_numeric_hint_only_for_an_unbound_attempt(setup):
+    client, store, provider, team = setup
+    path = f"/teams/{team.id}/github-team/reconcile"
+    headers = {"X-API-Key": "test-key"}
+    reservation = store.reserve_github_mapping(team.id, 123, actor="admin")
+
+    returned_id = 99
+
+    def recover(team_id, *, organization_id, attempt_id, reconcile_only, recovery_team_id):
+        assert (team_id, organization_id, attempt_id) == (team.id, 123, reservation.attempt_id)
+        assert reconcile_only and recovery_team_id == 77
+        return {
+            "organization_id": 123,
+            "team_id": returned_id,
+            "slug": "renamed",
+            "name": "Renamed",
+        }
+
+    provider.provision = recover
+    assert client.post(path, headers=headers, params={"github_team_id": 77}).status_code == 409
+    assert store.get_github_mapping(team.id) == reservation
+    returned_id = 77
+    response = client.post(path, headers=headers, params={"github_team_id": 77})
+    assert response.status_code == 200
+    assert response.json()["github_team_id"] == 77
+    assert client.post(path, headers=headers, params={"github_team_id": 88}).status_code == 409

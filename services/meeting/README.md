@@ -58,7 +58,7 @@ All settings load from the environment (`src/config.py`, `.env` in dev):
 | `DOCS_API_KEY` | `""` | Consumer key with `meetings:write`; required outside local when `DOCS_BASE_URL` is configured. |
 | `RECORD_HANDOFF_HOLD_S` | `1800` | In-memory retry window after a failed catalog hand-off. |
 | `MAX_MEETING_MS` | `14400000` (4h) | Safety backstop: a session stops accepting audio past this. The normal end is `/record stop` or auto-stop-on-empty; this only bounds a forgotten meeting. 4h is also AWS Transcribe's per-stream cap. |
-| `DISCONNECT_GRACE_S` | `60` | Delay before tearing down a session after an abrupt WebSocket disconnect. Call `/stop` promptly to attempt recovery; starting stop does not cancel the timer. `0` discards immediately. See the [disconnect contract](docs/API.md#disconnect). |
+| `DISCONNECT_GRACE_S` | `60` | Delay before tearing down a session after an abrupt WebSocket disconnect. Call `/stop` within this window to claim the session. `0` discards immediately. See the [disconnect contract](docs/API.md#disconnect). |
 | `LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR`. Applied at boot by `configure_logging`. INFO is the default because the volume is a startup note plus per-meeting summaries, not per-request chatter — the alternative is losing them entirely. |
 
 ## Auth model
@@ -97,7 +97,7 @@ Every **protected** endpoint (HTTP and WS) requires `X-API-Key` + the `meetings`
 
 **`GET /meetings/{id}/transcript` → `TranscriptView`:** `{"segments": [{"speaker", "start_ms", "text"}, ...]}`. Reads whatever each speaker's live Transcribe stream has finalized so far. Polling is **free** — no AWS call, no audio re-sent — so it can be polled as often as you like. It is a cumulative view, not a diff/append stream.
 
-**`POST /meetings/{id}/stop` → `StopResponse`:** `{"transcript", "minutes": {"title", "summary", "decisions": [...], "action_items": [...]}, "pdf_b64", "record"}`. `record` carries durable-save status when requested (see [the contract](docs/API.md#durable-record-context)). `pdf_b64` is the base64-encoded minutes PDF. **No meeting audio is returned** — it exists only as transcription input and is never mixed or persisted.
+**`POST /meetings/{id}/stop` → `StopResponse`:** `{"transcript", "minutes": {"title", "summary", "decisions": [...], "action_items": [...]}, "pdf_b64", "record"}`. `record` carries durable-save status when requested (see [the contract](docs/API.md#durable-record-context)). `pdf_b64` contains the base64-encoded minutes PDF, or an empty string if a saved recording’s PDF could not be rendered. **No meeting audio is returned** — it exists only as transcription input and is never mixed or persisted.
 
 ### WebSocket: `WS /meetings/{id}/stream`
 
@@ -129,7 +129,7 @@ The wire contract the Discord-bot side mirrors.
 
    i.e. a length-prefixed speaker id, then an 8-byte millisecond timestamp, then the raw Opus payload with no further framing. `ts_ms` is nonnegative elapsed time since recording start, including silence, using one shared monotonic clock for all speakers; it is neither Unix time nor accumulated speaking time. Truncated/undersized frames are dropped, not fatal.
 
-**Disconnect:** if the client disconnects (or errors) without a preceding `POST /stop`, the server holds the session for `DISCONNECT_GRACE_S` (default 60 s) and releases the audio barrier. Call `/stop` promptly to attempt recovery. Starting stop does not cancel the grace timer: if the session is still registered at expiry, `session.discard()` aborts its streams and deregisters it, potentially interrupting an unfinished transcript flush. Discard itself produces no artifacts. `DISCONNECT_GRACE_S=0` discards immediately; see the [disconnect contract](docs/API.md#disconnect).
+**Disconnect:** if the client disconnects (or errors) without a preceding `POST /stop`, the server holds the session for `DISCONNECT_GRACE_S` (default 60 s) and releases the audio barrier. Call `/stop` promptly to attempt recovery. An accepted stop owns cleanup until finalization finishes. Discard itself produces no artifacts. `DISCONNECT_GRACE_S=0` discards immediately; see the [disconnect contract](docs/API.md#disconnect).
 
 ## Private deploy (Railway)
 

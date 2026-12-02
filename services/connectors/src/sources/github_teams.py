@@ -34,6 +34,7 @@ class GitHubTeamsProvider:
                     "Accept": "application/vnd.github+json",
                     "X-GitHub-Api-Version": "2022-11-28",
                 },
+                follow_redirects=False,
                 **kwargs,
             ) as r:
                 if r.status_code == 404:
@@ -72,7 +73,7 @@ class GitHubTeamsProvider:
         try:
             if data["organization"]["id"] != self.organization_id:
                 raise GitHubTeamError("organization_mismatch")
-            if data.get("parent"):
+            if data.get("parent") is not None:
                 raise GitHubTeamError("nested_team_unsupported")
             return GitHubTeam(
                 organization_id=self.organization_id,
@@ -91,23 +92,27 @@ class GitHubTeamsProvider:
             if e.code == "not_found":
                 raise GitHubTeamError("inspection_unavailable") from None
             raise
-        model = self._model(self._request("GET", f"/teams/{team_id}"))
+        return self._inspect_team(team_id, organization_id)
+
+    def _inspect_team(self, team_id: int, organization_id: int) -> GitHubTeam:
+        path = f"/organizations/{organization_id}/team/{team_id}"
+        model = self._model(self._request("GET", path))
+        if model.team_id != team_id:
+            raise GitHubTeamError("invalid_provider_response")
         try:
-            children = self._request(
-                "GET", f"/orgs/{self.organization}/teams/{model.slug}/teams", params={"per_page": 1}
-            )
+            children = self._request("GET", f"{path}/teams", params={"per_page": 1})
         except GitHubTeamError as e:
             if e.code == "not_found":
                 raise GitHubTeamError("inspection_unavailable") from None
             raise
+        if not isinstance(children, list):
+            raise GitHubTeamError("invalid_provider_response")
         if children:
             raise GitHubTeamError("nested_team_unsupported")
         # Enterprise team-sync returns current IdP mappings. A 404 can also mean
         # the feature is unavailable; explicit owner review remains mandatory.
         try:
-            sync = self._request(
-                "GET", f"/orgs/{self.organization}/teams/{model.slug}/team-sync/group-mappings"
-            )
+            sync = self._request("GET", f"{path}/team-sync/group-mappings")
         except GitHubTeamError as e:
             if e.code != "not_found":
                 raise
@@ -119,30 +124,37 @@ class GitHubTeamsProvider:
         return model
 
     def provision(
-        self, team_id: UUID, *, organization_id: int, attempt_id: UUID, reconcile_only: bool
+        self,
+        team_id: UUID,
+        *,
+        organization_id: int,
+        attempt_id: UUID,
+        reconcile_only: bool,
+        recovery_team_id: int | None = None,
     ) -> GitHubTeam:
         try:
             self._org(organization_id)
         except GitHubTeamError as e:
-            raise GitHubTeamError(e.code, retryable=True) from None
+            raise GitHubTeamError(e.code, retryable=not reconcile_only) from None
         # The stable slug locates the team; the per-attempt marker proves provenance.
         slug = f"misty-{team_id.hex}"
         marker = f"Misty managed team {team_id} attempt {attempt_id}"
+        if recovery_team_id is not None:
+            if not reconcile_only or recovery_team_id <= 0:
+                raise GitHubTeamError("creation_unresolved")
+            return self._recover(recovery_team_id, organization_id, marker)
         try:
             existing = self._request("GET", f"/orgs/{self.organization}/teams/{slug}")
         except GitHubTeamError as e:
             if e.code != "not_found":
-                raise GitHubTeamError(e.code, retryable=True) from None
+                raise GitHubTeamError(e.code, retryable=not reconcile_only) from None
         else:
             if not reconcile_only:
                 raise GitHubTeamError("name_conflict", retryable=True)
             candidate = self._model(existing)
             if candidate.managed_marker != marker:
                 raise GitHubTeamError("name_conflict")
-            model = self.inspect(candidate.team_id, organization_id=organization_id)
-            if model.team_id != candidate.team_id or model.managed_marker != marker:
-                raise GitHubTeamError("creation_unresolved", uncertain=True)
-            return model
+            return self._recover(candidate.team_id, organization_id, marker)
         if reconcile_only:
             raise GitHubTeamError("creation_unresolved", uncertain=True)
         try:
@@ -159,9 +171,12 @@ class GitHubTeamsProvider:
             created_id = data["id"]
             if type(created_id) is not int or created_id <= 0:
                 raise GitHubTeamError("invalid_provider_response")
-            model = self.inspect(created_id, organization_id=organization_id)
-            if model.team_id != created_id:
-                raise GitHubTeamError("invalid_provider_response")
-            return model
+            return self._recover(created_id, organization_id, marker)
         except (KeyError, TypeError, GitHubTeamError):
             raise GitHubTeamError("creation_unresolved", uncertain=True) from None
+
+    def _recover(self, team_id: int, organization_id: int, marker: str) -> GitHubTeam:
+        model = self._inspect_team(team_id, organization_id)
+        if model.managed_marker != marker:
+            raise GitHubTeamError("creation_unresolved", uncertain=True)
+        return model

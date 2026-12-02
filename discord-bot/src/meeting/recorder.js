@@ -159,10 +159,12 @@ export function createRecorder({
       try {
         await ready(connection);
       } catch (e) {
-        connection.destroy();
+        // A stop during the join already owns connection teardown.
+        connection?.destroy();
         connection = null;
         throw e;
       }
+      if (!connection) return;
       startedAt = monotonic();
       const guild = voiceChannel.guild;
       // Never record ourselves. This is the one identity we can always resolve,

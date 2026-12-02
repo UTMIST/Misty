@@ -17,7 +17,8 @@ The resolver path is audit middleware → IP limit → authentication → consum
 with no-store headers, then reads at most 4096 body bytes within one five-second
 deadline before JSON parsing, scope checks, and durable login quotas. Throttled
 requests are rejected before any body read; incoming chunks cannot extend the
-deadline. Login 408/413/429 responses close HTTP/1 connections so unfinished
+deadline. A disconnect during upload ends the HTTP observation as cancelled
+with audit status 499. Login 408/413/429 responses close HTTP/1 connections so unfinished
 uploads cannot outlive rejection by cancelling the server's idle timeout.
 `deps.py` supplies the pooled HTTP client through the `DirectoryClient` Protocol.
 Each app lifespan owns
@@ -115,6 +116,24 @@ response and durably pins issuer plus gateway origin to its database. Explicit
 operator mappings are required before existing compute accounts can be claimed;
 email equality alone does not establish continuity of account ownership.
 
+## MCP endpoint
+
+`/mcp` uses the official Python SDK, [`mcp`](https://github.com/modelcontextprotocol/python-sdk)
+2.x, not `fastmcp` or a hand-written transport: it is the reference
+implementation and ships the OAuth server pieces #440 builds on.
+
+`src/mcp_server/endpoint.py` mounts it only when `MCP_ENABLED` is true (`404`
+otherwise), as a plain route so the audit log and edge limit apply. The
+transport is stateless with JSON responses, and `GET` answers `405` because
+there is never a server-initiated stream. The SDK's localhost Host check is off
+because auth is by bearer token. Until #440, every request gets `401`.
+
+`src/documents/http_client.py` calls documentation-system's `POST /search` and
+`GET /docs/{id}` as the member (`X-On-Behalf-Of`), with a `doc_` key scoped only
+`docs:read` and `act-as-user`. Only documentation-system's own `doc not found`
+404 means "not visible"; other failures, including any other 404, raise
+`DocumentsUnavailable`. Bad search input raises `ValueError` before any call.
+
 ## Future compute-platform access
 
 Compute receives only the scopes it uses (`auth:email`, `auth:status`). Login
@@ -122,3 +141,26 @@ proves identity and current eligibility, not compute roles or general directory
 access. Additional data access still requires explicit operations and permissions,
 following the [contribution guide](CONTRIBUTING.md). Never expose database access
 or allow a claimed user identity to bypass a private service's authorization.
+
+### Email login telemetry
+
+The gateway starts a fresh trace for public traffic. The generic start response
+and the background delivery have separate observations. Delivery keeps the
+start span as its parent and records directory eligibility, safe pre-send
+cooldown, and the verification request. Confirmation records the code check,
+identity recheck and single-use redemption. An upstream transport deadline or
+HTTP 408/504 records `timeout` on the dependency and its enclosing operation.
+A verification check that returns 410 or 429 records `expired` or `rate_limited`
+on `login.check`. Both remain generic denials on the public confirmation.
+A successful send requires verification’s HTTP 202 with a `sent` acknowledgement.
+A missing or contradictory acknowledgement leaves the challenge pending and
+records `unavailable`, as do other upstream outages. Contradictory fields in
+a verification receipt also record `unavailable`. Only an explicit pre-send
+cooldown can trigger a delivery retry. A follow-up HTTP request has its own
+trace. Login challenges, code values, addresses, account IDs, network addresses
+and API key values are absent from the typed events. The local three-service
+check uses synthetic input and fake email delivery.
+
+Gateway login sends the address in the body of an authenticated
+`POST /people/by-email`. Both services' HTTP access logs and ordinary
+request audits can record the path without exposing the address.

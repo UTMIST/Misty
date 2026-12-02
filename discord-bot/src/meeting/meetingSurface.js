@@ -1,6 +1,11 @@
+import { traceMeetingDelivery } from './meetingDelivery.js';
 import { randomUUID } from 'node:crypto';
 import { meetingFilename } from './meetingFilename.js';
-import { meetingRecordNotice } from '../messages/meeting.js';
+import {
+  meetingRecordNotice,
+  pdfDeliveryNotices,
+  unconfirmedStopNotice,
+} from '../messages/meeting.js';
 
 // Per-guild live-meeting lifecycle. Pure orchestration: all collaborators
 // (transport client, recorder factory, poster) are injected. No discord.js
@@ -14,21 +19,64 @@ export function createMeetingSurface({
   // says nothing is recording, and nobody knows the meeting was lost.
   notify = async () => {},
   deliverRecord,
+  beginTrace,
   now = Date.now,
   genId = randomUUID,
 }) {
   const sessions = new Map();
+  const draining = new Map();
+
+  function noteStartRejected(save = true, outcome = 'capture.start_denied') {
+    const trace = beginTrace?.();
+    trace?.mark(save ? 'record.saved_requested' : 'record.pdf_requested');
+    trace?.mark(outcome);
+  }
+
+  if (!meetingClient) {
+    return {
+      noteStartRejected,
+      start: ({ save } = {}) => {
+        noteStartRejected(save, 'capture.start_failed');
+        return { status: 'unconfigured' };
+      },
+      status: () => ({ status: 'not-recording' }),
+      stop: async () => ({ status: 'not-recording' }),
+      qna: async () => ({ status: 'unconfigured' }),
+    };
+  }
 
   // `requesterId` is the Discord user id of whoever started the recording. It's
   // stored on the session (not read off the stopping interaction) so the
   // minutes always @-mention the person who asked for them -- including when
   // the recording ends via auto-stop, where there's no interaction at all.
-  async function start({ guildId, voiceChannel, textChannel, requesterId, name, save = true }) {
-    if (sessions.has(guildId)) {
+  async function start(request) {
+    if (draining.has(request.guildId)) {
+      noteStartRejected(request.save);
+      return { status: 'stopping' };
+    }
+    if (sessions.has(request.guildId)) {
+      noteStartRejected(request.save);
       return { status: 'already-recording' };
     }
 
     const sessionId = genId();
+    const trace = beginTrace?.(sessionId);
+    const { save = true } = request;
+    trace?.mark(save ? 'record.saved_requested' : 'record.pdf_requested');
+    let result;
+    try {
+      result = await startCapture(request, sessionId, trace);
+    } finally {
+      trace?.mark(result?.status === 'recording' ? 'capture.started' : 'capture.start_failed');
+    }
+    return result;
+  }
+
+  async function startCapture(
+    { guildId, voiceChannel, textChannel, requesterId, name, save = true },
+    sessionId,
+    trace,
+  ) {
     // Both are read by teardown, which openStream can invoke before either has
     // been assigned -- hence `let ... = null` rather than a const below.
     let recorder = null;
@@ -101,29 +149,7 @@ export function createMeetingSurface({
       // would double-post the minutes.
       if (sessions.get(guildId)?.sessionId !== sessionId) return;
 
-      const result = await stop(guildId).catch((err) => {
-        console.error(`meetingSurface: salvage finalize failed for guild ${guildId}:`, err);
-        return { status: 'error' };
-      });
-      if (result?.status === 'stopped') return;
-
-      // stop() has already deregistered the session and closed the stream, so
-      // teardown()'s owner guard would no-op here -- do the two things it would
-      // have done. recorder.stop() is idempotent, and stop() skips it if the
-      // finalize threw first, so this is what keeps us out of the voice channel.
-      tornDown = true;
-      try {
-        if (recorder) await recorder.stop();
-      } catch (err) {
-        console.error(
-          `meetingSurface: error stopping recorder after failed salvage for guild ${guildId}:`,
-          err,
-        );
-      }
-      await notify({
-        channel: textChannel,
-        content: `⚠️ The recording stopped unexpectedly (${reason}) and the minutes could not be recovered.`,
-      }).catch((err) => console.error('meetingSurface: salvage notify failed:', err));
+      await stop(guildId, 'capture.stream_lost');
     };
 
     stream = meetingClient.openStream(sessionId, {
@@ -169,7 +195,7 @@ export function createMeetingSurface({
           content:
             '⚠️ I lost the voice connection. Wrapping up the recording — the minutes will cover everything up to that point.',
         }).catch((err) => console.error('meetingSurface: voice-lost notify failed:', err));
-        stop(guildId).catch((err) => {
+        stop(guildId, 'capture.voice_lost').catch((err) => {
           console.error(
             `meetingSurface: finalize after voice loss failed for guild ${guildId}:`,
             err,
@@ -180,7 +206,9 @@ export function createMeetingSurface({
 
     // Register BEFORE awaiting the join, so a teardown firing mid-join can
     // actually find the session and tear it down (it keys off sessionId).
-    sessions.set(guildId, {
+    const session = {
+      phase: save ? 'notice' : 'joining',
+      trace,
       sessionId,
       stream,
       recorder,
@@ -194,8 +222,9 @@ export function createMeetingSurface({
       stopCapture: () => {
         captureAllowed = false;
       },
-      startedAt: now(),
-    });
+      startedAt: null,
+    };
+    sessions.set(guildId, session);
     registered = true;
 
     // AWAIT the join. Returning "recording" before the voice connection is up
@@ -208,24 +237,31 @@ export function createMeetingSurface({
           content:
             '🔴 Recording is starting. The full transcript and minutes will be saved as a Google Doc for the configured voice channel teams, or admins only if team access is unavailable. Everyone present should consent; ask the requester to stop or contact a Misty admin to remove a record.',
         });
+        session.phase = 'joining';
+        // A stop or disconnect can retire this session during the Discord send.
+        if (sessions.get(guildId)?.sessionId !== sessionId) return { status: 'start-interrupted' };
       }
       await recorder.start(voiceChannel);
     } catch (err) {
-      console.error(`meetingSurface: recorder failed to start for guild ${guildId}:`, err);
-      if (sessions.get(guildId)?.sessionId === sessionId) sessions.delete(guildId);
+      console.error(`meetingSurface: capture failed to start for guild ${guildId}:`, err);
+      if (sessions.get(guildId) !== session) return { status: 'start-interrupted' };
+      sessions.delete(guildId);
       await Promise.resolve(stream.close()).catch(() => {});
-      return { status: 'error' };
+      return { status: session.phase === 'notice' ? 'notice-unconfirmed' : 'error' };
     }
 
     // A teardown may have removed us while we were joining.
-    if (sessions.get(guildId)?.sessionId !== sessionId) return { status: 'error' };
+    if (sessions.get(guildId)?.sessionId !== sessionId) return { status: 'start-interrupted' };
 
+    session.startedAt = now();
+    session.phase = 'capturing';
     return { status: 'recording', sessionId };
   }
 
   function status(guildId) {
     const session = sessions.get(guildId);
     if (!session) return { status: 'not-recording' };
+    if (session.phase !== 'capturing') return { status: 'starting' };
     return { status: 'recording', elapsedMs: now() - session.startedAt };
   }
 
@@ -250,12 +286,15 @@ export function createMeetingSurface({
   // gate synchronously on a move, before recorder.stop() drains receive streams.
   // This prevents destination-channel audio entering the original team's Doc.
   function updateVoiceChannel(guildId, voiceChannel) {
+    const tail = draining.get(guildId);
+    if (tail?.save && tail.recordVoiceChannelId !== voiceChannel.id) tail.stopCapture();
     const session = sessions.get(guildId);
     if (!session || session.voiceChannel.id === voiceChannel.id) return;
     session.voiceChannel = voiceChannel;
     if (!session.save) return;
     session.stopCapture();
-    const stopping = stop(guildId);
+    const stopping = stop(guildId, 'capture.moved');
+    if (session.phase !== 'capturing') return stopping;
     notify({
       channel: session.textChannel,
       content:
@@ -264,7 +303,7 @@ export function createMeetingSurface({
     return stopping;
   }
 
-  async function stop(guildId) {
+  async function stop(guildId, reason = 'capture.stop_requested') {
     const session = sessions.get(guildId);
     if (!session) return { status: 'not-recording' };
 
@@ -272,14 +311,100 @@ export function createMeetingSurface({
     // the same guild can't double-run the teardown below.
     sessions.delete(guildId);
 
-    const { sessionId, stream, recorder, textChannel, requesterId, name, startedAt } = session;
+    const { sessionId, trace, stream, recorder, textChannel, requesterId, name, startedAt } =
+      session;
+    // Discord reuses the guild connection until the recorder finishes its drain.
+    async function releaseVoice() {
+      draining.set(guildId, session);
+      try {
+        await recorder.stop();
+      } finally {
+        session.stopCapture();
+        draining.delete(guildId);
+      }
+    }
+    async function closeStream() {
+      try {
+        await stream.close();
+      } catch {
+        console.warn('Could not close the recording stream');
+      }
+    }
+    if (session.phase !== 'capturing') {
+      try {
+        if (session.phase === 'joining') await releaseVoice();
+      } catch {
+        console.warn('Could not cleanly stop the interrupted voice join');
+      } finally {
+        await closeStream();
+      }
+      return { status: 'start-interrupted' };
+    }
+    trace?.mark(reason);
+    async function deliverSavedRecord(record, hasPdf) {
+      if (!session.save) return;
+      let delivery;
+      try {
+        delivery = await deliverRecord?.(sessionId, trace);
+      } catch {
+        // Only a returned delivery outcome can establish a failed attempt.
+        console.warn('Could not confirm meeting link delivery');
+      }
+      traceMeetingDelivery(trace, delivery, record?.status);
+      const content = meetingRecordNotice(record, sessionId, delivery, hasPdf);
+      if (content) {
+        try {
+          await notify({ channel: textChannel, content });
+        } catch {
+          trace?.mark('notice.error');
+          console.warn('Could not deliver recording status notice');
+        }
+      }
+    }
+
+    async function pdfProblem(pdfDelivery) {
+      if (reason !== 'capture.stop_requested') {
+        await notify({ channel: textChannel, content: pdfDeliveryNotices[pdfDelivery] }).catch(() =>
+          console.warn('Could not deliver PDF status notice'),
+        );
+      }
+      return { status: 'stopped', pdfDelivery };
+    }
+
+    async function deliverPdf(report) {
+      if (report.pdf_b64 === '') {
+        trace?.mark('pdf.error');
+        return pdfProblem('unavailable');
+      }
+      trace?.mark('pdf.posting');
+      let pdf;
+      try {
+        pdf = await poster({ channel: textChannel, report, requesterId, name, startedAt });
+      } catch {
+        trace?.mark('pdf.error');
+        return pdfProblem('failed');
+      }
+      if (pdf?.status !== 'posted') {
+        trace?.mark('pdf.uncertain');
+        return pdfProblem('uncertain');
+      }
+      trace?.mark('pdf.posted');
+      return { status: 'stopped' };
+    }
+
     try {
       // Order matters: finalize server-side (POST /stop) BEFORE closing the
       // WS. The service treats a WS disconnect with no prior /stop as an
       // abrupt-disconnect discard() (deregister + drop buffers, no
       // finalize) -- closing the WS first would race the session into being
       // discarded, so the subsequent /stop 404s and we lose the minutes.
-      await recorder.stop();
+      try {
+        await releaseVoice();
+        trace?.mark('capture.drained');
+      } catch {
+        trace?.mark('capture.drain_error');
+        console.warn('Meeting voice drain failed; finalizing available audio');
+      }
       // Then tell the service that was the last of the audio. This rides the
       // WS behind every frame already sent, so the service can wait for it
       // before finalizing instead of racing the tail. Without it, POST /stop
@@ -287,8 +412,9 @@ export function createMeetingSurface({
       // transcript ends early. Best-effort: a failure here must not cost us
       // the minutes -- the service falls back to a timeout.
       try {
-        stream.endAudio();
+        await stream.endAudio();
       } catch (err) {
+        trace?.mark('capture.end_signal_error');
         console.error(`meetingSurface: end-of-audio signal failed for guild ${guildId}:`, err);
       }
       const record = session.save
@@ -301,36 +427,33 @@ export function createMeetingSurface({
             participants: [...session.participants.values()],
           }
         : undefined;
-      const report = await meetingClient.stop(sessionId, {
-        title: name,
-        ...(record ? { record } : {}),
-      });
-      if (report.record) {
-        // Independent of the PDF: a failed attachment must not suppress the
-        // durable link, and a failed delivery must not fail finalization.
-        let delivery;
-        try {
-          delivery = await deliverRecord?.(sessionId);
-        } catch {
-          delivery = { status: 'failed' };
-        }
-        const content = meetingRecordNotice(report.record, sessionId, delivery);
-        if (content) await notify({ channel: textChannel, content });
-      }
-      await poster({ channel: textChannel, report, requesterId, name, startedAt });
-      return { status: 'stopped' };
+      const report = await meetingClient.stop(
+        sessionId,
+        {
+          title: name,
+          ...(record ? { record } : {}),
+        },
+        trace,
+      );
+      const [pdf, notice] = await Promise.allSettled([
+        deliverPdf(report),
+        deliverSavedRecord(report.record, report.pdf_b64 !== ''),
+      ]);
+      if (notice.status === 'rejected') console.warn('Could not report saved meeting status');
+      if (pdf.status === 'rejected') throw pdf.reason;
+      return pdf.value;
     } catch (err) {
       console.error(`meetingSurface: error stopping meeting for guild ${guildId}:`, err);
+      if (reason !== 'capture.stop_requested') {
+        await notify({ channel: textChannel, content: unconfirmedStopNotice(sessionId) }).catch(
+          () => console.warn('Could not deliver recording status notice'),
+        );
+      }
       return { status: 'error' };
     } finally {
       // Close regardless of outcome so a failed recorder.stop()/finalize
       // never leaves the WS connected to the meeting service.
-      await Promise.resolve(stream.close()).catch((closeErr) => {
-        console.error(
-          `meetingSurface: error closing stream during stop for guild ${guildId}:`,
-          closeErr,
-        );
-      });
+      await closeStream();
     }
   }
 
@@ -341,6 +464,7 @@ export function createMeetingSurface({
     if (!recordingChannelId || recordingChannelId !== channelId) {
       return { status: 'wrong-channel', channelId: recordingChannelId };
     }
+    if (session.phase !== 'capturing') return { status: 'starting' };
     // Capture this session before awaiting: stopping/new recording must never
     // redirect an accepted question to another meeting in the same guild.
     const meetingName = meetingFilename(session.name, session.startedAt);
@@ -348,5 +472,5 @@ export function createMeetingSurface({
     return { status: 'answered', response, meetingName };
   }
 
-  return { start, status, stop, activeSession, updateVoiceChannel, qna };
+  return { start, noteStartRejected, status, stop, activeSession, updateVoiceChannel, qna };
 }

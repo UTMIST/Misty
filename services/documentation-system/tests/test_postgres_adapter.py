@@ -106,7 +106,34 @@ class TestMeetingRecords(MeetingRecordCases):
 
 
 class TestRetrieval(RetrievalCases):
-    pass
+    def test_coverage_uses_one_statement_and_skips_observation_when_disabled(self, adapter):
+        from contracts.retrieval import SearchIndexCoverage
+        from tests.retrieval_cases import ALICE, embedding, seed
+
+        seed(adapter)
+        statements = []
+
+        def record(conn, cursor, statement, parameters, context, executemany):
+            statements.append(statement)
+
+        event.listen(adapter._engine, "before_cursor_execute", record)
+        try:
+            for measurement in (None, SearchIndexCoverage()):
+                statements.clear()
+                assert adapter.search_chunks(
+                    query="CPSIF",
+                    embedding=embedding(),
+                    visibility=ALICE,
+                    k=1,
+                    min_cosine=0.3,
+                    coverage=measurement,
+                )
+                assert len(statements) == 1
+                assert ("serving_index" in statements[0]) == (measurement is not None)
+                if measurement:
+                    assert measurement.status == "complete"
+        finally:
+            event.remove(adapter._engine, "before_cursor_execute", record)
 
 
 class TestIngestionRetrieval(IngestionRetrievalCases):
@@ -367,7 +394,11 @@ def adapter(request):
     engine = create_engine(get_settings().database_url, future=True)
     request.addfinalizer(engine.dispose)
     with engine.begin() as conn:
-        conn.execute(text("TRUNCATE doc_grants, doc_tags, docs, api_keys RESTART IDENTITY CASCADE"))
+        conn.execute(
+            text(
+                "TRUNCATE doc_grants, doc_tags, docs, api_keys, vocabulary_runs RESTART IDENTITY CASCADE"
+            )
+        )
     return PostgresStorageAdapter(engine)
 
 

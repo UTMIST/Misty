@@ -674,15 +674,12 @@ class InMemoryStorageAdapter:
                 raise ValueError("mapping_exists")
             old = self._github_mappings.get(team_id)
             if old is not None:
-                if (
-                    old.status != "retryable"
-                    or old.organization_id != organization_id
-                    or old.github_team_id is not None
-                ):
+                if old.status != "retryable" or old.github_team_id is not None:
                     raise ValueError("mapping_exists")
                 item = old.model_copy(
                     update={
                         "status": "pending",
+                        "organization_id": organization_id,
                         "github_team_id": github_team_id,
                         "attempt_id": uuid4() if github_team_id is None else None,
                         "version": old.version + 1,
