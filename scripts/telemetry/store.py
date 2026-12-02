@@ -1,6 +1,6 @@
 """Private SQLite store for the pilot collector. Dependencies are Python stdlib only."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -52,12 +52,44 @@ SHARED_OPTIONAL = {
     "route",
     "measures",
 }
+ISO_CLOCK = r"[0-9]{2}(?::[0-9]{2}(?::[0-9]{2})?|[0-9]{2}(?:[0-9]{2})?)?(?:[.,][0-9]+)?"
+ISO_STAMP = re.compile(
+    r"(?P<day>[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{8}|"
+    r"[0-9]{4}-W[0-9]{2}(?:-[1-7])?|[0-9]{4}W[0-9]{2}[1-7]?)"
+    rf".(?P<clock>{ISO_CLOCK})(?P<sign>[+-])(?P<offset>{ISO_CLOCK})",
+    re.DOTALL,
+)
+
+
+def extended_clock(value):
+    clock, point, fraction = value.replace(",", ".").partition(".")
+    digits = clock.replace(":", "").ljust(6, "0")
+    return f"{digits[:2]}:{digits[2:4]}:{digits[4:]}" + (
+        point + fraction[:6].ljust(6, "0") if point else ""
+    )
 
 
 def utc(value):
     if not isinstance(value, str) or not 20 <= len(value) <= 48:
         raise ValueError("invalid timestamp")
-    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    stamp = value.replace("Z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(stamp)
+    except ValueError:
+        # Python 3.10 only parses the extended form with fixed fractional precision.
+        match = ISO_STAMP.fullmatch(stamp)
+        if not match:
+            raise
+        day = match["day"].replace("-", "")
+        if day[4] == "W":
+            day = date.fromisocalendar(
+                int(day[:4]), int(day[5:7]), int(day[7:] or "1")
+            ).isoformat()
+        else:
+            day = f"{day[:4]}-{day[4:6]}-{day[6:]}"
+        clock = extended_clock(match["clock"])
+        offset = extended_clock(match["offset"])
+        parsed = datetime.fromisoformat(f"{day}T{clock}{match['sign']}{offset}")
     if parsed.tzinfo is None:
         raise ValueError("timestamp requires offset")
     # CPython treats a fractional offset from 00:00:00 as exactly UTC.

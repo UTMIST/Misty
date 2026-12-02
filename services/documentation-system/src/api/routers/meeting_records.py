@@ -2,7 +2,7 @@ from uuid import UUID
 import logging
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from typing import Literal
 
 from contracts.directory import DirectoryClient, DirectoryUnavailable
@@ -18,7 +18,7 @@ from src.api.deps import (
     get_target_embedder,
 )
 from src.config import get_settings
-from src.meeting_records import MeetingRecords
+from src.meeting_records import MeetingRecords, TRACE_RETENTION
 
 router = APIRouter(prefix="/meeting-records", tags=["meeting records"])
 logger = logging.getLogger("documentation_system.audit")
@@ -58,11 +58,19 @@ def retry_due(
 def list_records(
     persistence_status: PersistenceStatus | None = None,
     delivery_status: Literal["pending", "posted", "failed", "disabled"] | None = None,
+    include_delivery_traffic: bool = False,
     _key=Depends(require_scope("meetings:read")),
     records=Depends(get_records),
 ):
     return [
         r.public()
+        | (
+            {"delivery_traffic": r.accept_traffic}
+            if include_delivery_traffic
+            and r.accept_traffic
+            and records.now() < r.created_at + TRACE_RETENTION
+            else {}
+        )
         for r in records.storage.list_meetings()
         if (persistence_status is None or r.persistence_status == persistence_status)
         and (delivery_status is None or r.delivery_status == delivery_status)
@@ -128,8 +136,8 @@ def remove_record(
 
 class Delivery(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    status: Literal["posted", "failed"]
-    discord_message_id: str | None = None
+    status: Literal["posted", "failed", "pending"]
+    discord_message_id: str | None = Field(default=None, pattern=r"\S")
 
 
 @router.patch("/{meeting_id}/delivery")
@@ -147,14 +155,33 @@ def delivery(
         raise HTTPException(409, "record is not available for delivery")
     if body.status == "posted" and not body.discord_message_id:
         raise HTTPException(422, "posted delivery requires discord_message_id")
+    if record.delivery_status == "disabled":
+        raise HTTPException(409, "delivery disabled")
+    if record.delivery_status == "posted":
+        if body.status == "failed" or (
+            body.status == "posted" and record.discord_message_id == body.discord_message_id
+        ):
+            return record.public()
+        raise HTTPException(409, "delivery receipt already committed")
+    changes = {"delivery_status": body.status}
+    if body.status == "pending":
+        # A retry lost its Discord reply. Keep the last known message ID for
+        # recovery and fence any worker that has already committed a receipt.
+        if body.discord_message_id and not record.discord_message_id:
+            changes["discord_message_id"] = body.discord_message_id
+        elif record.delivery_status == "pending":
+            return record.public()
+    elif body.status == "posted" or not record.discord_message_id:
+        changes["discord_message_id"] = body.discord_message_id
     updated = records.storage.change_meeting(
         record,
-        {
-            "delivery_status": body.status,
-            "discord_message_id": body.discord_message_id,
-        },
+        changes,
         actor=actor,
     )
     if updated is None:
+        if body.status == "failed":
+            current = records.storage.get_meeting(meeting_id)
+            if current and not current.removed_at and current.delivery_status == "posted":
+                return current.public()
         raise HTTPException(409, "record changed; retry")
     return updated.public()

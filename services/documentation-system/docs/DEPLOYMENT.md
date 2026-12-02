@@ -186,6 +186,8 @@ Migration history:
   Downgrading to `016` refuses if any document has multiple models: first finish
   the [model cleanup](#re-embedding-after-a-model-change-209), stop indexing writers,
   and verify that every doc has at most one model. The downgrade preserves that set.
+- **`021_meeting_trace_traffic`** adds the private traffic class for recording recovery. Previously accepted records keep a null class. Downgrade drops this field and preserves the meeting and its span reference.
+- **`020_meeting_trace_context`** adds a nullable internal span reference. The recovery worker can link a later save to its original acceptance for up to 30 days. Existing rows have no reference. The retry job clears expired references within its per-run record limit. Read and recovery paths stop using each reference at expiry even if cleanup is pending. Downgrade drops only this column.
 - **`018_google_source_urls`** — replaces existing Drive file display URLs with native
   Docs/Sheets/Slides editor links, or `/view` links for `gdrive`. Only recognized Drive
   URLs matching the file identity in `url_normalized` qualify, including retired rows.
@@ -882,7 +884,14 @@ continues hourly for terminal records; investigate `reconcile_failed` and
 `removal_pending` by meeting ID. A Google 404 cannot confirm permanent deletion,
 so `delete_unconfirmed` remains pending for admin investigation. Cleanup retries
 pending `google_deletions` IDs even when the owner listing is empty, and the runner
-continues to report cleanup failure until acknowledgement. Historical confirmed
+continues to report cleanup failure until the connector returns its explicit
+`deleted` receipt. A malformed create receipt retains the create lease until
+reconciliation can search for the attempted document. At the attempt limit, an expired
+create lease still permits a tag search and adoption. If a recovery search consumes
+the last attempt and fails, the runner keeps the create uncertain and searches again;
+a complete search with no eligible document marks the save failed. No new Doc is
+created by this recovery pass. An already committed canonical ID resumes sharing
+and cataloging even when the worker lost the database acknowledgment. Historical confirmed
 and pending IDs are also purged from the catalog when removal runs; old tombstones
 are repaired by their recurring reconciliation. After seven days in failed state,
 the pending transcript is cleared; the Discord PDF is the

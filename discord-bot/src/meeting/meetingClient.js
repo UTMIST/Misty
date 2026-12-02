@@ -1,6 +1,5 @@
 import WsWebSocket from 'ws';
 import { createHttpClient } from '../clients/httpClient.js';
-import { traceHeaders } from '../telemetry.js';
 
 export class MeetingUnavailable extends Error {
   constructor(message) {
@@ -77,17 +76,19 @@ export function createMeetingClient({
 
     let open = false;
     let dead = false;
+    let closing = false;
     const queue = [];
-
-    const onOpen = () => {
-      open = true;
-      // Auth frame MUST be sent first, before any queued control/audio frames.
-      ws.send(JSON.stringify({ key: apiKey }));
-      for (const data of queue.splice(0)) ws.send(data);
+    let finishRegistration;
+    const registration = new Promise((resolve) => (finishRegistration = resolve));
+    const onMessage = (event) => {
+      if ((event.data ?? event).toString() === 'session_ready') finishRegistration(true);
     };
+
     const onErrorEvent = (e) => {
       if (dead) return;
       dead = true;
+      finishRegistration(false);
+      queue.length = 0;
       console.error('meeting stream error:', e?.message ?? e);
       try {
         onError?.(e);
@@ -112,6 +113,8 @@ export function createMeetingClient({
       // can stop the recorder rather than keep capturing into a dead socket.
       if (dead) return;
       dead = true;
+      finishRegistration(false);
+      queue.length = 0;
       // ALWAYS log the close code. It is the only thing that says why a live
       // recording dropped, and discarding it here is what made two production
       // meetings fail with no diagnosable cause on either side of the wire.
@@ -126,20 +129,42 @@ export function createMeetingClient({
       }
     };
 
+    const send = (data) => {
+      try {
+        ws.send(data);
+        return true;
+      } catch (error) {
+        onErrorEvent(error);
+        return false;
+      }
+    };
+    const onOpen = () => {
+      if (dead || closing) return;
+      open = true;
+      // Authenticate before releasing any queued control or audio frames.
+      if (!send(JSON.stringify({ key: apiKey, request_ready: true }))) return;
+      for (const data of queue.splice(0)) {
+        if (!send(data)) break;
+      }
+    };
+
     if (typeof ws.addEventListener === 'function') {
+      ws.addEventListener('message', onMessage);
       ws.addEventListener('open', onOpen);
       ws.addEventListener('error', onErrorEvent);
       ws.addEventListener('close', onCloseEvent);
     } else if (typeof ws.on === 'function') {
+      ws.on('message', onMessage);
       ws.on('open', onOpen);
       ws.on('error', onErrorEvent);
       ws.on('close', onCloseEvent);
     }
 
     const dispatch = (data) => {
-      if (dead) return;
-      if (open) ws.send(data);
-      else queue.push(data);
+      if (dead || closing || ws.readyState >= WebSocketImpl.CLOSING) return false;
+      if (open) return send(data);
+      queue.push(data);
+      return true;
     };
 
     return {
@@ -154,9 +179,26 @@ export function createMeetingClient({
       // which is what lets the service use it as a barrier and stop finalizing
       // the meeting while the tail is still in flight.
       endAudio() {
-        dispatch(JSON.stringify({ end_of_audio: true }));
+        if (!dispatch(JSON.stringify({ end_of_audio: true }))) {
+          throw new MeetingUnavailable('end-of-audio signal could not be sent');
+        }
+        // The HTTP stop and WS handshake use different connections. An older
+        // service accepts audio but never sends a registration receipt.
+        let timer;
+        const fallback = new Promise((resolve) => {
+          timer = setTimeout(() => resolve(open && !dead && !closing), 5000);
+          timer.unref?.();
+        });
+        return Promise.race([registration, fallback])
+          .then((ready) => {
+            if (!ready) throw new MeetingUnavailable('meeting stream registration interrupted');
+          })
+          .finally(() => clearTimeout(timer));
       },
       close() {
+        closing = true;
+        finishRegistration(false);
+        queue.length = 0;
         ws.close();
       },
     };
@@ -178,7 +220,7 @@ export function createMeetingClient({
   }
 
   async function stop(sessionId, { title, record } = {}, parent) {
-    const span = parent?.child() ?? beginTrace?.();
+    const span = parent?.child() ?? beginTrace?.(sessionId);
     span?.mark('stop.request');
     let resp;
     try {
@@ -187,9 +229,10 @@ export function createMeetingClient({
         headers: {
           'X-API-Key': apiKey,
           'Content-Type': 'application/json',
-          ...(span && { ...traceHeaders(), traceparent: span.traceparent }),
+          ...(span && { traceparent: span.traceparent }),
+          ...(span?.traffic && { 'x-misty-traffic': span.traffic }),
         },
-        ...(span && { redirect: 'error' }),
+        redirect: 'error',
         body: JSON.stringify({ ...(title ? { title } : {}), ...(record ? { record } : {}) }),
       });
     } catch {
@@ -202,6 +245,9 @@ export function createMeetingClient({
     }
     try {
       const report = await resp.json();
+      if (!report || typeof report !== 'object' || Array.isArray(report)) {
+        throw new Error('missing meeting report');
+      }
       if (span) {
         const drain = report?.audio_drain;
         const observed = ['confirmed', 'timed_out', 'disconnected'].includes(drain)

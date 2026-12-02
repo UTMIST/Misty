@@ -464,17 +464,16 @@ def status(db, now):
     for service in sorted(set(SERVICES) - seen):
         yield {"service": service, "state": "unknown", "age_seconds": None}
     for row in rows:
-        age = (
-            (now - utc(row["last_success"])).total_seconds()
-            if row["last_success"]
-            else None
-        )
-        if row["last_error"]:
-            state = row["last_error"]
-        elif age is None or not -60 <= age <= 180:
-            state = "stale"
-        else:
-            state = "fresh"
+        age = None
+        state = row["last_error"] or "stale"
+        if row["last_success"] is not None:
+            try:
+                age = (now - utc(row["last_success"])).total_seconds()
+            except ValueError:
+                state = "read_failed"
+            else:
+                if not row["last_error"] and -60 <= age <= 180:
+                    state = "fresh"
         holes = db.execute(
             "select count(*) from sequence_gaps where source_id=?", (row["source_id"],)
         ).fetchone()[0]

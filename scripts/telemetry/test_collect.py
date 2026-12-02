@@ -11,6 +11,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import collect
@@ -61,6 +62,13 @@ def event(**changes):
 
 def outer(p):
     return dict(timestamp=TS, message=json.dumps(p))
+
+
+def http_response(body, framing=b"", *, status=b"200 OK"):
+    wire = b"HTTP/1.1 " + status + b"\r\n" + framing + b"\r\n" + body
+    response = HTTPResponse(SimpleNamespace(makefile=lambda _: io.BytesIO(wire)))
+    response.begin()
+    return response
 
 
 class CollectorTest(unittest.TestCase):
@@ -148,6 +156,27 @@ class CollectorTest(unittest.TestCase):
         self.assertNotIn("private-canary", " ".join(self.db.iterdump()))
         with self.assertRaises(ValueError):
             connect(self.path / "data.sqlite", "production")
+
+    def test_reopened_store_retains_equal_time_terminals_with_disputed_parents(self):
+        first = event(parent_span_id="a" * 16)
+        self.write(outer(first))
+        self.read()
+        # Reopen a store with the index shipped before parent edges were retained.
+        self.db.execute("drop index span_end_observation")
+        self.db.execute("""create unique index span_end_observation on events(
+            trace_id,span_id,ts,result,elapsed_ms,coalesce(json_extract(payload,'$.measures'),'{}'),
+            coalesce(link_trace_id,''),coalesce(link_span_id,'')) where event_name='end'""")
+        self.db.commit()
+        self.db.close()
+        self.db = connect(self.path / "data.sqlite", "local")
+        self.addCleanup(self.db.close)
+        second = dict(first, event_id="b" * 32, parent_span_id="c" * 16)
+        self.write(outer(first), outer(second), outer(second))
+        counts = self.read()
+        self.assertEqual((counts["added"], counts["duplicate"]), (1, 2))
+        self.assertEqual(
+            self.db.execute("select count from summaries").fetchall(), [(1,)]
+        )
 
     def test_damaged_or_ambiguous_json_never_certifies_a_clean_poll(self):
         self.args.command = "railway"
@@ -355,6 +384,37 @@ class CollectorTest(unittest.TestCase):
             ).fetchone()[0]
         )
 
+    def test_truncated_railway_http_body_preserves_last_checkpoint(self):
+        self.args.command = "railway"
+        body = b'{"data":{"environmentLogs":[]}}'
+        with (
+            patch.dict("os.environ", RAILWAY_VIEWER_TOKEN="test"),
+            patch.object(collect, "build_opener") as opener,
+        ):
+            transport = opener.return_value.open
+            transport.return_value = http_response(body)
+            first = self.read()
+            later = NOW + timedelta(seconds=30)
+            self.args.until = iso(later)
+            for response in (
+                http_response(
+                    body, b"Content-Range: bytes 0-30/100\r\n", status=b"206 Partial Content"
+                ),
+                http_response(body, b"Content-Length: 100\r\n"),
+                http_response(b"5\r\nab", b"Transfer-Encoding: chunked\r\n"),
+            ):
+                transport.return_value = response
+                with self.assertRaisesRegex(collect.ReadFailure, "read_failed"):
+                    self.read(later)
+                self.assertEqual(
+                    self.db.execute(
+                        "select checkpoint,last_error from sources"
+                    ).fetchone(),
+                    (first["checkpoint"], "read_failed"),
+                )
+            transport.return_value = http_response(body)
+            self.assertEqual(self.read(later)["checkpoint"], iso(later))
+
     def test_failed_window_rolls_back_receipts_and_last_good_summary(self):
         self.write(outer(event()))
         self.read()
@@ -373,6 +433,31 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(
             self.db.execute("select count from summaries").fetchone(), (1,)
         )
+
+    def test_status_still_lists_feeds_when_one_has_an_invalid_checkpoint(self):
+        self.args.command = "railway"
+        with patch.object(collect, "railway_rows", return_value=[]):
+            self.read()
+        self.db.execute("update sources set last_success='invalid'")
+        states = {row["service"]: row for row in collect.status(self.db, NOW)}
+        self.assertEqual(states["meeting"]["state"], "read_failed")
+        self.assertIsNone(states["meeting"]["age_seconds"])
+        self.assertEqual(states["gateway"]["state"], "unknown")
+
+    def test_status_uses_exact_age_and_tolerates_only_small_future_skew(self):
+        self.args.command = "railway"
+        with patch.object(collect, "railway_rows", return_value=[]):
+            self.read()
+        for offset, state in [
+            (-60.001, "stale"),
+            (-60, "fresh"),
+            (180, "fresh"),
+            (180.001, "stale"),
+        ]:
+            with self.subTest(offset=offset):
+                rows = collect.status(self.db, NOW + timedelta(seconds=offset))
+                source = next(row for row in rows if row["service"] == "meeting")
+                self.assertEqual(source["state"], state)
 
     def test_empty_fresh_source_and_expired_gap(self):
         self.args.command = "railway"
@@ -1131,6 +1216,43 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(
             self.db.execute("select count(*) from sequence_bounds").fetchone()[0], 0
         )
+
+    def test_partial_concurrent_success_cannot_hide_unread_tail(self):
+        self.args.command = "railway"
+        self.args.window_seconds = 120
+        earlier = NOW - timedelta(seconds=30)
+        shorter = collect.argparse.Namespace(
+            **{**vars(self.args), "until": iso(earlier)}
+        )
+        with closing(connect(self.path / "data.sqlite", "local")) as second:
+
+            def fail_after_partial_success(args, start, end):
+                with patch.object(collect, "railway_rows", return_value=[]):
+                    collect.pull(second, shorter, earlier)
+                raise collect.ReadFailure("saturated")
+
+            with patch.object(
+                collect, "railway_rows", side_effect=fail_after_partial_success
+            ):
+                with self.assertRaisesRegex(collect.ReadFailure, "saturated"):
+                    self.read()
+
+        self.assertEqual(
+            self.db.execute(
+                "select checkpoint,last_success,last_error from sources"
+            ).fetchone(),
+            (iso(earlier), iso(earlier), "saturated"),
+        )
+        with patch.object(collect, "railway_rows", return_value=[]) as retry:
+            self.read()
+        self.assertEqual(
+            retry.call_args.args[1:], (earlier - timedelta(seconds=5), NOW)
+        )
+        self.assertEqual(
+            self.db.execute("select checkpoint,last_error from sources").fetchone(),
+            (iso(NOW), None),
+        )
+
 
     def test_retention_and_private_mode(self):
         self.write(outer(event()))

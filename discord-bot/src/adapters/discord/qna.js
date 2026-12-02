@@ -43,6 +43,8 @@ export async function runQnaAction(request, appContext) {
       question: question.trim(),
     });
     if (result.status === 'unconfigured') return reply('Meeting Q&A isn’t configured on this bot.');
+    if (result.status === 'starting')
+      return reply('The recording is starting. Try /qna after voice capture begins.');
     if (result.status === 'not-recording') {
       return reply(
         'No active meeting in this server. Start a recording with /record start to use /qna.',

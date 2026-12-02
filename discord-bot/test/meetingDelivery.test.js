@@ -1,6 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createMeetingDelivery, startMeetingDelivery } from '../src/meeting/meetingDelivery.js';
+import {
+  createMeetingDelivery,
+  startMeetingDelivery,
+  traceMeetingDelivery,
+} from '../src/meeting/meetingDelivery.js';
 import { meetingRecordNotice } from '../src/messages/meeting.js';
 
 function setup(overrides = {}) {
@@ -29,6 +33,54 @@ function setup(overrides = {}) {
   };
   return { record, records, post, posts, updates };
 }
+
+test('catalog lookup failure retries without reporting a Discord failure', async () => {
+  const f = setup();
+  const delivery = createMeetingDelivery(f);
+  const get = f.records.get;
+  f.records.get = async () => {
+    throw new Error('catalog unavailable');
+  };
+  const result = await delivery.deliver('meeting-1');
+  const marks = [];
+  traceMeetingDelivery({ mark: (mark) => marks.push(mark) }, result, 'pending');
+  assert.deepEqual(marks, ['save.pending', 'save.accepted']);
+  assert.equal(f.posts.length, 0);
+  assert.equal(delivery.hasPendingWork(), true);
+  f.records.get = get;
+  await delivery.poll();
+  assert.equal(f.posts.length, 1);
+});
+
+test('only catalog-backed pending states confirm acceptance during recovery', () => {
+  for (const status of ['handoff_pending', 'pending', 'creating', 'doc_created', 'shared']) {
+    const marks = [];
+    traceMeetingDelivery({ mark: (event) => marks.push(event) }, { persistenceStatus: status });
+    assert.ok(marks.includes('save.pending'));
+    assert.equal(marks.includes('save.accepted'), status !== 'handoff_pending', status);
+  }
+});
+
+test('a delayed failed send honors a receipt already committed by a peer', async () => {
+  const f = setup();
+  const worker = createMeetingDelivery({
+    records: {
+      ...f.records,
+      update: async (_id, status) => {
+        assert.equal(status, 'failed');
+        return { ...f.record, delivery_status: 'posted', discord_message_id: 'peer' };
+      },
+    },
+    post: async () => {
+      throw new Error('Discord rejected this worker');
+    },
+  });
+  const result = await worker.deliver('meeting-1');
+  const marks = [];
+  traceMeetingDelivery({ mark: (mark) => marks.push(mark) }, result);
+  assert.deepEqual(marks, ['save.confirmed', 'link.posted']);
+  assert.equal(worker.hasPendingWork(), false);
+});
 
 test('concurrent immediate/recovery deliveries post once and retain a durable receipt', async () => {
   const f = setup();
@@ -74,11 +126,20 @@ test('successful send with failed PATCH preserves receipt for retry even during 
     throw new Error('catalog down');
   };
   const delivery = createMeetingDelivery(f);
-  assert.equal((await delivery.deliver('meeting-1')).status, 'failed');
+  assert.equal((await delivery.deliver('meeting-1')).status, 'receipt_pending');
   assert.equal(f.record.discord_message_id, null);
+  const get = f.records.get;
+  f.records.get = async () => {
+    throw new Error('catalog still down');
+  };
+  assert.equal((await delivery.deliver('meeting-1')).status, 'receipt_pending');
+  f.records.get = async () => null;
+  assert.equal((await delivery.deliver('meeting-1')).status, 'receipt_pending');
+  f.records.get = get;
   f.records.update = update;
   await delivery.deliver('meeting-1');
-  assert.equal(f.posts[1].discord_message_id, 'message-1');
+  assert.equal(f.posts.length, 1);
+  assert.equal(f.record.discord_message_id, 'message-1');
   assert.equal(f.record.delivery_status, 'posted');
 });
 
@@ -112,6 +173,28 @@ test('fresh read prevents delivery of removed/disabled/incomplete records', asyn
     assert.equal(f.posts.length, 0, JSON.stringify(overrides));
     assert.equal(f.updates.length, 0);
   }
+});
+
+test('a malformed list entry cannot hide a later meeting or start an empty-poll backoff', async () => {
+  const f = setup();
+  const malformed = [null, {}, { meeting_id: 7 }, { meeting_id: '' }];
+  const lookedUp = [];
+  f.records.list = async (status) =>
+    status === 'pending'
+      ? f.record.delivery_status === 'pending'
+        ? [...malformed, f.record]
+        : malformed
+      : [];
+  f.records.get = async (id) => {
+    lookedUp.push(id);
+    return { ...f.record };
+  };
+  const worker = createMeetingDelivery(f);
+  assert.deepEqual(await worker.poll(), { empty: false });
+  assert.deepEqual(lookedUp, ['meeting-1']);
+  assert.equal(f.posts.length, 1);
+  assert.deepEqual(await worker.poll(), { empty: false });
+  assert.deepEqual(lookedUp, ['meeting-1']);
 });
 
 test('poll continues after one bad record and attempts each failed record once per pass', async () => {
@@ -243,6 +326,11 @@ test('a missing record stops fast retries and leaves later discovery to the save
   await delivery.poll();
   assert.equal(delivery.hasPendingWork(), false);
   assert.deepEqual(await delivery.poll(), { empty: true });
+  const result = await delivery.deliver('meeting-1');
+  assert.match(
+    meetingRecordNotice({ status: 'saved' }, 'meeting-1', result),
+    /Delivery of its link is unconfirmed/,
+  );
 });
 
 test('a failed listing is not treated as empty and retries after ten minutes', async () => {

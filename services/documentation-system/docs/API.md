@@ -902,11 +902,11 @@ models. `meeting_id` is the bot's UUID, independent of the Doc title or URL.
 |---|---|---|
 | `PUT /meeting-records/{meeting_id}` | `meetings:write` | Durable hand-off: 202 on insert; 200 on identical replay; 409 on changed payload |
 | `GET /meeting-records/{meeting_id}` | `meetings:read` | Status, canonical IDs/URL, generation metadata and delivery state; no pending transcript |
-| `GET /meeting-records` | `meetings:read` | Optional `persistence_status` and `delivery_status` filters |
+| `GET /meeting-records` | `meetings:read` | Optional `persistence_status` and `delivery_status` filters. Authenticated recovery workers can request `include_delivery_traffic=true` to include a saved `delivery_traffic` class (`member`, `synthetic`, or `background`) when available. Trace IDs stay private. |
 | `POST /meeting-records/retry-due?limit=10` | `meetings:write` | Bounded oldest-due persistence, reconciliation and expiry with outcome counts; limit 1–100 |
 | `POST /meeting-records/{meeting_id}/retry` | `meetings:admin` | Explicit retry of a failed/inaccessible record; removal remains terminal |
 | `POST /meeting-records/{meeting_id}/remove` | `meetings:admin` | Mark removal before external calls; purge catalog and permanently delete tagged Docs |
-| `PATCH /meeting-records/{meeting_id}/delivery` | `meetings:write` | `{status: posted\|failed, discord_message_id}`; only saved, nonremoved records; posted requires an ID |
+| `PATCH /meeting-records/{meeting_id}/delivery` | `meetings:write` | `{status: posted\|failed\|pending, discord_message_id}`; only saved, nonremoved records; posted requires a nonblank ID. A delayed failure preserves any stored message ID. An uncertain retry can return failed delivery to pending while retaining its stored message ID. A pending update can fill a missing ID recovered from Discord history. Repeating pending is idempotent. Posted and disabled deliveries reject this transition with 409. After posting, a delayed failure or a repeat of the same receipt returns the committed posted record. A different posted receipt conflicts (409). |
 
 The PUT body contains `guild_id`, `text_channel_id`, `voice_channel_id`,
 `requester_discord_id`, timezone-aware `started_at` and `ended_at`, `title`,

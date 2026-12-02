@@ -94,6 +94,7 @@ its read as expired, and its coverage begins at the retained boundary. A failed 
 until a successful read covers its endpoint, even when overlapping polls finish
 out of order. A row with a telemetry schema
 and malformed attributes counts as rejected and makes its read window partial.
+A Railway row missing its selected message or attribute fields fails the whole poll and retains the previous checkpoint.
 A schema-bearing message supplied as an object or attributes supplied as an object
 instead of a key/value list also count as rejected. Duplicate JSON fields in a
 telemetry message make the window partial. A
@@ -106,6 +107,9 @@ export with an independently verified bounded window or a reader upgrade. A hard
 process crash can lose the undelivered emitter tail. A successful empty poll
 confirms the reader covered that source window. It cannot certify an idle producer
 was running. Late provider receipts beyond the overlap require a replay import.
+If an older collector rejected a terminal observation that differed only in its
+parent span, replay the retained source log after upgrading and rebuild the
+snapshot to expose the disputed relationship. The call still counts once.
 
 ```sh
 python3 scripts/telemetry/collect.py status --environment staging --db /path/to/private-pilot/events.sqlite
@@ -188,7 +192,7 @@ unknown while preserving any agreed result.
 | Answer, search and login lifecycle from workflow spans | Workflow maintainer | Distinct observed admissions/ends per workflow, downstream attempts per span | Environment, traffic, operation, bounded result/mark | Next poll |
 | Discovery and refresh from runner spans | Catalog maintainer | Run outcomes per ended run, attempted and failed item counts per run | Environment, traffic, runner, bounded measure | Next poll after run |
 | Freshness from catalog.freshness end | Catalog maintainer | Current or unknown eligible items per dimension divided by eligible count | Environment, traffic, content/index/access | After completed inventory |
-| Reader coverage from sources table | William | Seconds since covered time per service, cumulative gap/reject/drop counters | Environment, service, fixed status | Check after each poll. Over 180 seconds is stale. |
+| Reader coverage from sources table | William | Seconds since covered time per service, cumulative gap/reject/drop counters | Environment, service, fixed status | Check after each poll. Over 180 seconds old or more than 60 seconds ahead of the reader clock is stale. |
 
 `events` contains private attempt detail. `summaries` counts shared span ends
 once. It stores hours in UTC and has no trace IDs. `sources.checkpoint` and
