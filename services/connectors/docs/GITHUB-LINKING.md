@@ -58,10 +58,10 @@ The verification scope must not be granted to the ordinary bot/model consumer.
 
 ## Deployment and credential store decision
 
-The account-linking branch includes the managed-team branch. Apply directory
-migrations 012 through 015 before enabling connectors and configuring the bot.
-Migration 015 remembers retired generations and backfills identities that were
-already unlinked.
+Merge PR #403 before the account-linking PR. Its directory migration 013
+precedes the GitHub identity migrations 014–016. Apply the directory migrations
+through 016 before enabling connectors or configuring the bot. Migration 016
+records retired generations and backfills identities that were already unlinked.
 
 The chosen store is SQLite owned exclusively by connectors on its own volume,
 with Fernet authenticated encryption of each JSON record (tokens and PKCE state).
@@ -168,10 +168,13 @@ be enabled. Playground reset clears its simulated links; no GitHub settings or
 credentials are needed for it.
 
 For upgrades, stop linking and all old connector workers first, back up the
-vault/directory, apply migrations 014 and 015, and deploy the generation-aware directory
-and connector together before resuming. The migration gives existing rows the
+vault/directory, apply migrations through 016, and deploy the generation-aware directory
+and connector together before resuming. Migration 015 gives existing rows the
 all-zero legacy UUID; legacy vault rows use that same fence until a new OAuth
 confirmation writes a fresh UUID. Legacy unconfirmed completion codes are
 invalidated on use. Those members must start OAuth again. Disable linking and
-drain workers before downgrading 015, which removes retired-generation history.
+drain workers before downgrading 016, which removes retired-generation history.
 Revoke or reconcile affected links before re-enabling.
+
+Recreate disposable previews that applied the earlier GitHub migration IDs
+before using this chain.

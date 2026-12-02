@@ -9,13 +9,13 @@ For implementation PRs, review connector contracts/provider behavior first, then
 merge the directory contract/migration/adapters, and finally enable the consumer.
 Split commits/PRs by zone around the HTTP contracts documented in the service
 runbook. This working branch keeps the pieces together for end-to-end review;
-local commits group the implementation by responsibility. It has not been pushed,
-deployed, or used to modify GitHub accounts.
+local commits group the implementation by responsibility. Verification uses
+fake GitHub and Discord providers.
 
 The worktrees originally started independently at `52246a4`. The local
 account-linking branch now includes the managed-team branch: mapping migration
-012 follows 011, verified-identity migration 013 follows 012, and generation
-fencing migration 014 follows 013.
+012 follows 011. PR #403 adds Google roster migration 013, followed by GitHub
+identity migration 014, generation fence 015, and retired generations 016.
 
 ## Verification
 
@@ -88,7 +88,7 @@ those remains an explicit staging rollout task in the runbook.
 | `services/team-tracking/docs/API.md` | Keep the corresponding API, architecture, deployment, or contributor documentation accurate and link the focused runbook. |
 | `services/team-tracking/docs/ARCHITECTURE.md` | Keep the corresponding API, architecture, deployment, or contributor documentation accurate and link the focused runbook. |
 | `services/team-tracking/docs/DEPLOYMENT.md` | Keep the corresponding API, architecture, deployment, or contributor documentation accurate and link the focused runbook. |
-| `services/team-tracking/migrations/versions/013_verified_github_identities.py` | Create the new directory-owned identity table with a reversible migration. |
+| `services/team-tracking/migrations/versions/014_verified_github_identities.py` | Create the new directory-owned identity table with a reversible migration. |
 | `services/team-tracking/src/api/app.py` | Register the new scoped routes or authenticated command. |
 | `services/team-tracking/src/api/routers/github_identity.py` | Expose the scoped service contract with domain-to-HTTP error mapping and trusted actor handling. |
 | `services/team-tracking/src/storage/in_memory.py` | Implement identical identity/retirement semantics in both directory adapters. |
@@ -115,8 +115,8 @@ records these semantics and corrects the connector directory key to require
 The integration commit merges the fixed #405 branch into #406. Shared config,
 wiring, contracts, schema, adapters and PostgreSQL tests retain both independent
 GitHub capabilities; shared references, configuration examples and deployment
-notes link both runbooks. The identity migration is renamed to revision 013 with
-012 as its parent, and the agent head/runbooks reflect the linear history.
+notes link both runbooks. The identity migration now starts at 014 after PR #403's revision 013.
+The runbooks reflect the linear history.
 `uv.lock` retains both branches' declared HTTP/encryption dependencies. These
 shared-file resolutions are necessary to keep the combined checkout runnable;
 there are no changes to the bot implementation in this merge.
@@ -127,7 +127,7 @@ The lifecycle now preserves links on transient directory/GitHub errors, commits
 rotated tokens before dependent requests, invalidates replaced/expired completion
 codes, and recovers interrupted refreshes without reusing consumed tokens.
 Directory cleanup is conditional on a UUID generation in both adapters; migration
-014 adds the fence with a legacy default. Signed revocation deliveries are
+015 adds the fence with a legacy default. Signed revocation deliveries are
 deduplicated and validate the current grant before invalidating it. Remote unlink
 uncertainty is surfaced privately. Both web entry points use a fake linking client.
 
@@ -136,7 +136,7 @@ Changed-file rationale for this follow-up:
 - Connector contracts, lifecycle, router, directory/provider adapters and their
   tests implement and verify error classification, durable recovery, conditional
   cleanup and safe revocation processing.
-- Directory identity/storage contracts, schema, migration 014, identity router,
+- Directory identity/storage contracts, schema, migration 015, identity router,
   both storage adapters and the shared adapter assertions carry and enforce the
   generation fence; the shared assertions run against in-memory and PostgreSQL.
 - Bot command, web server, new preview client and GitHub tests isolate persona
@@ -147,7 +147,7 @@ Changed-file rationale for this follow-up:
 
 Verification for the review follow-up passed: full connectors and bot suites,
 full directory suite against disposable PostgreSQL 16, both affected Python
-services' pinned Ruff checks, and bot ESLint/Prettier checks. Migration 014's
+services' pinned Ruff checks, and bot ESLint/Prettier checks. The generation fence migration's
 upgrade/downgrade/re-upgrade preserved existing identity and unrelated person
 rows. The directory process used UTC to match PostgreSQL's date; a Toronto/UTC
 midnight mismatch otherwise breaks existing Google Groups membership tests.

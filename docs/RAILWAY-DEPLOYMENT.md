@@ -650,8 +650,9 @@ endpoint is exposed.
 
 ## Verified GitHub linking (#406)
 
-Apply directory migrations 013 through 015 with linking stopped and old workers
-drained; deploy the generation-aware directory and connector together. Attach a connector-owned persistent
+Apply directory migrations 014 through 016 after PR #403's migration 013.
+Stop linking and drain old workers before deploying the directory and connector
+together. Attach a connector-owned persistent
 volume, provision its encryption key and GitHub App OAuth credentials, then enable
 linking and register `/github`. Expose only the fixed callback and signed webhook
 paths through an HTTPS ingress with query logging disabled. Keep one worker.

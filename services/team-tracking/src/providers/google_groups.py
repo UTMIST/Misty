@@ -219,19 +219,39 @@ class GoogleGroupsProvider:
     def list_members(self, group_name: str) -> GroupRoster:
         roster = GroupRoster(managed={}, elevated=set())
         params = {"view": "BASIC", "pageSize": 1000}
+        seen_tokens: set[str] = set()
         while True:
             status, body = self._call("GET", f"{group_name}/memberships", params=params)
-            if status >= 400:
+            if status != 200 or body.get("error"):
                 raise self._error(status, body, "list members")
-            for m in body.get("memberships", []):
-                roles = {r.get("name") for r in m.get("roles", [])}
-                if roles == {"MEMBER"}:
-                    roster.managed[m["preferredMemberKey"]["id"].lower()] = m["name"]
-                elif roles & {"OWNER", "MANAGER"}:
-                    roster.elevated.add(m["preferredMemberKey"]["id"].lower())
-            token = body.get("nextPageToken")
-            if not token:
+            page = body.get("memberships", [])
+            if not isinstance(page, list):
+                raise GroupProviderError("list members: invalid membership list")
+            try:
+                for member in page:
+                    roles = {r["name"] for r in member["roles"]}
+                    if not roles or roles - {"MEMBER", "OWNER", "MANAGER"}:
+                        raise ValueError
+                    email = member["preferredMemberKey"]["id"].strip().lower()
+                    name = member["name"]
+                    if not email or not isinstance(name, str) or not name:
+                        raise ValueError
+                    if roles == {"MEMBER"}:
+                        if email in roster.elevated or roster.managed.get(email, name) != name:
+                            raise ValueError
+                        roster.managed[email] = name
+                    else:
+                        if email in roster.managed:
+                            raise ValueError
+                        roster.elevated.add(email)
+            except (KeyError, TypeError, AttributeError, ValueError):
+                raise GroupProviderError("list members: invalid membership entry") from None
+            token = body.get("nextPageToken", "")
+            if token == "":
                 return roster
+            if not isinstance(token, str) or token in seen_tokens:
+                raise GroupProviderError("list members: invalid pagination token")
+            seen_tokens.add(token)
             params = {**params, "pageToken": token}
 
     def add_member(self, group_name: str, email: str) -> None:
