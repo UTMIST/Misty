@@ -3,11 +3,16 @@
   gateway-keys issue --name <name> --scopes resolve:discord
   gateway-keys list [--active-only]
   gateway-keys revoke <api_key_id>
+  gateway-keys revoke-sessions <person_id>
 
 `issue` PRINTS THE PLAINTEXT KEY ONCE to stdout; the argon2 hash is all that's stored.
+`revoke-sessions` ends every MCP sign-in of one person: their agents get 401
+on the next call and must sign in again.
 """
 
 import argparse
+from datetime import datetime, timezone
+import json
 import sys
 from uuid import UUID
 
@@ -73,6 +78,30 @@ def cmd_revoke(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_revoke_sessions(args: argparse.Namespace) -> int:
+    try:
+        person_id = UUID(args.person_id)
+    except ValueError:
+        print(f"error: not a valid UUID: {args.person_id}", file=sys.stderr)
+        return 2
+    count = _adapter().revoke_mcp_person_sessions(person_id)
+    _audit(
+        mcp_event="admin_revoke",
+        actor=args.actor,
+        person_id=str(person_id),
+        sessions=count,
+    )
+    print(f"revoked {count} MCP session(s) for {person_id}", file=sys.stderr)
+    return 0
+
+
+def _audit(**fields) -> None:
+    # One JSON line like the HTTP audit log, on stderr: stdout is reserved for
+    # issued keys. Never a token.
+    ts = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    print(json.dumps({"ts": ts, "source": "cli", **fields}, separators=(",", ":")), file=sys.stderr)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="gateway-keys", description="Manage gateway external API keys."
@@ -94,6 +123,9 @@ def build_parser() -> argparse.ArgumentParser:
     pr = subs.add_parser("revoke")
     pr.add_argument("api_key_id")
     pr.set_defaults(func=cmd_revoke)
+    ps = subs.add_parser("revoke-sessions", help="End all of one person's MCP sessions.")
+    ps.add_argument("person_id")
+    ps.set_defaults(func=cmd_revoke_sessions)
     return p
 
 

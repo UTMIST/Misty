@@ -4,6 +4,7 @@ from uuid import UUID, uuid4
 
 from contracts.types import ApiKey
 from contracts.login import LoginChallenge
+from contracts.mcp import McpAuthRequest, McpRefreshMatch, McpSession
 from src import login_policy as policy
 
 
@@ -20,6 +21,10 @@ class InMemoryStorageAdapter:
         self._limits: dict[str, tuple[int, datetime]] = {}
         self._api_keys: dict[UUID, ApiKey] = {}
         self._hashes: dict[UUID, str] = {}
+        self._mcp_lock = Lock()
+        self._mcp_requests: dict[str, McpAuthRequest] = {}
+        # session id -> (session, {"code": .., "access": .., "refresh": .., "prev_refresh": ..})
+        self._mcp_sessions: dict[UUID, tuple[McpSession, dict[str, str | None]]] = {}
 
     def _spend(self, limits: list[policy.Limit], now: datetime) -> bool:
         for key, maximum, _ in limits:
@@ -84,6 +89,134 @@ class InMemoryStorageAdapter:
                 return False
             self._logins[challenge_id] = item.model_copy(update={"redeemed": True})
             return True
+
+    # --- MCP sign-in -------------------------------------------------------
+
+    def _mcp_find(self, field: str, value: str) -> tuple[McpSession, dict] | None:
+        return next((item for item in self._mcp_sessions.values() if item[1][field] == value), None)
+
+    def create_mcp_auth_request(self, request: McpAuthRequest, handle_hash: str) -> None:
+        now = request.created_at
+        with self._mcp_lock:
+            self._mcp_requests = {k: v for k, v in self._mcp_requests.items() if v.expires_at > now}
+            self._mcp_sessions = {
+                k: (s, h)
+                for k, (s, h) in self._mcp_sessions.items()
+                if s.expires_at > now
+                and not (h["access"] is None and (s.code_expires_at or now) <= now)
+            }
+            self._mcp_requests[handle_hash] = request.model_copy()
+
+    def get_mcp_auth_request(self, handle_hash, now):
+        with self._mcp_lock:
+            item = self._mcp_requests.get(handle_hash)
+            return item.model_copy() if item is not None and item.expires_at > now else None
+
+    def attach_mcp_challenge(self, handle_hash, challenge_id, now):
+        with self._mcp_lock:
+            item = self._mcp_requests.get(handle_hash)
+            if item is None or item.expires_at <= now:
+                return False
+            self._mcp_requests[handle_hash] = item.model_copy(update={"challenge_id": challenge_id})
+            return True
+
+    def complete_mcp_auth_request(self, handle_hash, session, code_hash, now):
+        with self._mcp_lock:
+            item = self._mcp_requests.get(handle_hash)
+            if item is None or item.expires_at <= now:
+                return False
+            del self._mcp_requests[handle_hash]
+            hashes = {"code": code_hash, "access": None, "refresh": None, "prev_refresh": None}
+            self._mcp_sessions[session.id] = (session.model_copy(), hashes)
+            return True
+
+    def get_mcp_code(self, code_hash, now):
+        with self._mcp_lock:
+            found = self._mcp_find("code", code_hash)
+            if found is None:
+                return None
+            session, _ = found
+            if session.code_expires_at is None or session.code_expires_at <= now:
+                return None
+            return session.model_copy()
+
+    def redeem_mcp_code(self, code_hash, access_hash, refresh_hash, access_expires_at, now):
+        with self._mcp_lock:
+            found = self._mcp_find("code", code_hash)
+            if found is None:
+                return None
+            session, hashes = found
+            if session.code_expires_at is None or session.code_expires_at <= now:
+                return None
+            session = session.model_copy(
+                update={
+                    "code_challenge": None,
+                    "code_expires_at": None,
+                    "access_expires_at": access_expires_at,
+                }
+            )
+            hashes = {**hashes, "code": None, "access": access_hash, "refresh": refresh_hash}
+            self._mcp_sessions[session.id] = (session, hashes)
+            return session.model_copy()
+
+    def get_mcp_session_by_access(self, access_hash, environment, now):
+        with self._mcp_lock:
+            found = self._mcp_find("access", access_hash)
+            if found is None:
+                return None
+            session, _ = found
+            if (
+                session.environment != environment
+                or session.expires_at <= now
+                or session.access_expires_at is None
+                or session.access_expires_at <= now
+            ):
+                return None
+            return session.model_copy()
+
+    def find_mcp_refresh(self, refresh_hash, environment, now):
+        with self._mcp_lock:
+            for field, current in (("refresh", True), ("prev_refresh", False)):
+                found = self._mcp_find(field, refresh_hash)
+                if found is not None:
+                    session, _ = found
+                    if session.environment != environment or session.expires_at <= now:
+                        return None
+                    return McpRefreshMatch(session=session.model_copy(), current=current)
+            return None
+
+    def rotate_mcp_refresh(
+        self, session_id, refresh_hash, new_access_hash, new_refresh_hash, access_expires_at, now
+    ):
+        with self._mcp_lock:
+            found = self._mcp_sessions.get(session_id)
+            if found is None:
+                return None
+            session, hashes = found
+            if hashes["refresh"] != refresh_hash or session.expires_at <= now:
+                return None
+            session = session.model_copy(
+                update={"access_expires_at": access_expires_at, "rotated_at": now}
+            )
+            hashes = {
+                **hashes,
+                "access": new_access_hash,
+                "refresh": new_refresh_hash,
+                "prev_refresh": refresh_hash,
+            }
+            self._mcp_sessions[session_id] = (session, hashes)
+            return session.model_copy()
+
+    def revoke_mcp_session(self, session_id):
+        with self._mcp_lock:
+            return self._mcp_sessions.pop(session_id, None) is not None
+
+    def revoke_mcp_person_sessions(self, person_id):
+        with self._mcp_lock:
+            doomed = [k for k, (s, _) in self._mcp_sessions.items() if s.person_id == person_id]
+            for key in doomed:
+                del self._mcp_sessions[key]
+            return len(doomed)
 
     def is_ready(self) -> bool:
         return True

@@ -21,8 +21,8 @@ The gateway exists for exactly that shape of consumer:
   outbound calls — external callers never see it.
 - It issues and manages its **own, separate registry of external API keys** (via the
   `gateway-keys` CLI), scoped to gateway-specific permissions like `resolve:discord`.
-- It exposes a **narrow, curated surface**: Discord resolution and optional email
-  login for active Misty members. Responses contain only the fields each operation needs.
+- It exposes a **narrow, curated surface**: Discord resolution, optional email
+  login for active Misty members, and optional MCP sign-in for members' coding agents. Responses contain only the fields each operation needs.
 - It rate-limits and audit-logs every request, since (unlike the internal services)
   its callers are outside UTMIST's control.
 
@@ -78,6 +78,11 @@ schema is at `http://localhost:8006/openapi.json`.
 | `MCP_ENABLED` | `false` by default; while off, `/mcp` is not mounted and answers `404`. See [the MCP endpoint](docs/ARCHITECTURE.md#mcp-endpoint). |
 | `DOC_BASE_URL` | documentation-system's private URL, used by the MCP document client; local default `http://localhost:8001`. |
 | `DOC_API_KEY` | A distinct `doc_` key scoped only `docs:read` and `act-as-user`, never `docs:read:all`; blank/dev values are refused outside local mode when MCP is enabled. |
+| `GATEWAY_PUBLIC_URL` | The gateway's public origin, without a path; local default `http://localhost:8006`. The MCP OAuth issuer is this URL and the protected resource is `<this URL>/mcp`. Must be `https` outside local when MCP is enabled. Never derived from the `Host` header. |
+| `MCP_ACCESS_TOKEN_TTL_SECONDS` | MCP access-token lifetime; default 3600, range 60–86400. |
+| `MCP_SESSION_TTL_DAYS` | MCP session (and refresh-token) lifetime, fixed from sign-in; default 30, range 1–90. |
+| `MCP_REFRESH_GRACE_SECONDS` | Window in which reusing the previous refresh token is refused without ending the session; default 10, range 0–300. Later reuse revokes the session. |
+| `MCP_ALLOWED_CLIENTS` | JSON object mapping each allowlisted client ID metadata document URL to its pinned loopback redirect URIs. Defaults to Claude Code only. The gateway never fetches the documents. See [MCP sign-in](docs/API.md#mcp-sign-in). |
 | `GATEWAY_ENV` | `local` / `staging` / `production`; determines the attested login issuer. In non-`local` envs, startup refuses to boot if `DIRECTORY_API_KEY` is blank or still the built-in dev default. |
 | `TRUST_PROXY_HEADERS` | Trust a single valid `X-Real-IP` supplied by an ingress that overwrites that header. **Set this to `true` behind Railway's public edge.** `X-Forwarded-For` is ignored. Missing/invalid/duplicate `X-Real-IP` falls back to the socket peer. Leave `false` for direct/private-network callers. |
 
@@ -204,6 +209,9 @@ uv --directory services/gateway --project . run python -m src.cli list --active-
 
 # Revoke a compromised key (soft-delete; history preserved)
 uv --directory services/gateway --project . run python -m src.cli revoke <api_key_id>
+
+# End all of one person's MCP sessions (their agents must sign in again)
+uv --directory services/gateway --project . run python -m src.cli revoke-sessions <person_id>
 ```
 
 In the shared workspace, use the module commands above: `uv --project` alone
@@ -249,7 +257,9 @@ gateway/
 │   │
 │   ├── directory/http_client.py  HTTP DirectoryClient — calls team-tracking with DIRECTORY_API_KEY
 │   ├── documents/http_client.py  HTTP DocumentsClient — searches/reads documentation-system as one member
-│   ├── mcp_server/endpoint.py    `/mcp`, mounted only when MCP_ENABLED (no tools or sign-in yet)
+│   ├── mcp_server/endpoint.py    `/mcp`, mounted only when MCP_ENABLED (no tools yet)
+│   ├── mcp_server/oauth.py       MCP OAuth provider, discovery, /authorize, /token, /revoke
+│   ├── mcp_server/login.py       MCP browser login page over #331's email login
 │   ├── storage/               StorageAdapter implementations (in-memory + Postgres) for keys, login challenges, and abuse counters
 │   ├── cli.py                 gateway-keys CLI (issue / list / revoke external keys)
 │   └── config.py               Settings (DATABASE_URL, DIRECTORY_*, GATEWAY_ENV, TRUST_PROXY_HEADERS)

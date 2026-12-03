@@ -59,12 +59,16 @@ async def lifespan(app: FastAPI):
 
 
 def get_directory(request: Request) -> DirectoryClient:
+    return directory_for(request.app)
+
+
+def directory_for(app) -> DirectoryClient:
     # Construct lazily after scope checks, once even for concurrent first calls.
     # The app owns the pool and closes it after in-flight requests have drained.
-    with request.app.state.directory_lock:
-        if request.app.state.directory is None:
-            request.app.state.directory = _build_directory()
-        return request.app.state.directory
+    with app.state.directory_lock:
+        if app.state.directory is None:
+            app.state.directory = _build_directory()
+        return app.state.directory
 
 
 def get_verification(request: Request) -> VerificationClient:

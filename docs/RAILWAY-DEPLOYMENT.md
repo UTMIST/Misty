@@ -30,6 +30,8 @@ Deploy verification’s cooldown `Retry-After` support before gateway retry supp
 Size `LOGIN_STATUS_PER_MINUTE` and `EDGE_REQUESTS_PER_MINUTE` together using
 [enablement](../services/gateway/docs/DEPLOYMENT.md#enable-email-login); keep the
 one-worker limit and the compute eligibility cache unchanged.
+MCP sign-in additionally needs migration 003, `MCP_ENABLED`, and an `https`
+`GATEWAY_PUBLIC_URL`; see [MCP sign-in](../services/gateway/docs/DEPLOYMENT.md#enable-mcp-sign-in).
 
 For the optional persistent `dev` environment used to test one PR at a
 time with a dedicated Discord bot, see [PR previews](pr-previews.md). That

@@ -47,3 +47,45 @@ login_limits = Table(
     Column("count", Integer, nullable=False),
     Column("expires_at", DateTime(timezone=True), nullable=False, index=True),
 )
+
+# MCP sign-in (#440). Only SHA-256 hashes of the browser handle, authorization
+# code and tokens are stored, so a database copy cannot be used to sign in.
+mcp_auth_requests = Table(
+    "mcp_auth_requests",
+    metadata,
+    Column("id", UUID(as_uuid=True), primary_key=True),
+    Column("handle_hash", Text, nullable=False, unique=True),
+    Column("client_id", Text, nullable=False),
+    Column("redirect_uri", Text, nullable=False),
+    Column("redirect_uri_provided_explicitly", Boolean, nullable=False),
+    Column("code_challenge", Text, nullable=False),
+    Column("state", Text, nullable=True),
+    Column("resource", Text, nullable=False),
+    Column("challenge_id", UUID(as_uuid=True), nullable=True),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("expires_at", DateTime(timezone=True), nullable=False, index=True),
+)
+
+mcp_sessions = Table(
+    "mcp_sessions",
+    metadata,
+    Column("id", UUID(as_uuid=True), primary_key=True),
+    Column("person_id", UUID(as_uuid=True), nullable=False, index=True),
+    Column("client_id", Text, nullable=False),
+    Column("environment", Text, nullable=False),
+    Column("resource", Text, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("expires_at", DateTime(timezone=True), nullable=False, index=True),
+    Column("code_hash", Text, nullable=True, unique=True),
+    Column("redirect_uri", Text, nullable=True),
+    Column(
+        "redirect_uri_provided_explicitly", Boolean, nullable=False, server_default=text("true")
+    ),
+    Column("code_challenge", Text, nullable=True),
+    Column("code_expires_at", DateTime(timezone=True), nullable=True),
+    Column("access_hash", Text, nullable=True, unique=True),
+    Column("access_expires_at", DateTime(timezone=True), nullable=True),
+    Column("refresh_hash", Text, nullable=True, unique=True),
+    Column("prev_refresh_hash", Text, nullable=True, unique=True),
+    Column("rotated_at", DateTime(timezone=True), nullable=True),
+)

@@ -37,10 +37,10 @@ def _enabled():
         raise HTTPException(503, "email login unavailable")
 
 
-def _quota(storage, key, operation, client_ip=None):
+def _quota(storage, app_name: str, operation, client_ip=None):
     _enabled()
     if not storage.allow_login_request(
-        key.name,
+        app_name,
         operation,
         client_ip,
         policy.now(),
@@ -101,6 +101,58 @@ async def _deliver(challenge, storage, directory, verification):
         return
 
 
+def start_login(
+    app_name: str, email: str, client_ip: str, storage: StorageAdapter
+) -> tuple[LoginChallenge, bool]:
+    """Admit and reserve a login challenge filed under `app_name`.
+
+    Shared by /v1/auth/email/start (app name = the caller's gw_ key) and the
+    MCP login page (app name `mcp`). Returns the challenge and whether the
+    caller must schedule `_deliver` after sending its response; delivery never
+    runs before the generic response, so timing cannot reveal membership.
+    Raises HTTPException 503 (login off) or 429 (quota).
+    """
+    _quota(storage, app_name, "start", client_ip)
+    now = policy.now()
+    challenge = LoginChallenge(
+        id=uuid4(), owner=app_name, email=email, created_at=now, expires_at=now + policy.TTL
+    )
+    # Mailbox throttling returns an indistinguishable, nonredeemable challenge.
+    return challenge, storage.reserve_login(challenge)
+
+
+def confirm_login(
+    app_name: str,
+    challenge_id: UUID,
+    code: str,
+    client_ip: str,
+    storage: StorageAdapter,
+    directory: DirectoryClient,
+    verification: VerificationClient,
+) -> tuple[UUID, str]:
+    """Redeem a challenge started under the same `app_name`; return (person_id, email).
+
+    Raises HTTPException 503 (login off), 429 (quota) or 400 (any invalid,
+    expired, foreign or exhausted challenge, wrong code, or no longer a member).
+    """
+    _quota(storage, app_name, "confirm", client_ip)
+    invalid = HTTPException(400, "invalid or expired login challenge")
+    challenge = storage.admit_login_attempt(challenge_id, app_name, policy.now())
+    if challenge is None:
+        raise invalid
+    # Unknown/inactive/pending challenges take the same private verification
+    # path: otherwise latency or an outage's 400/503 difference reveals members.
+    email = verification.confirm_code(f"gateway-login:{challenge.id}", code)
+    if challenge.person_id is None or email != challenge.email:
+        raise invalid
+    person_id = _eligible(directory.get_person(str(challenge.person_id)), challenge.email)
+    if person_id != challenge.person_id:
+        raise invalid
+    if not storage.redeem_login(challenge.id, app_name, policy.now()):
+        raise invalid
+    return person_id, challenge.email
+
+
 @router.post("/email/start", response_model=EmailStartOut, status_code=202)
 def start(
     payload: EmailStartIn,
@@ -111,15 +163,10 @@ def start(
     directory: DirectoryClient = Depends(get_directory),
     verification: VerificationClient = Depends(get_verification),
 ) -> EmailStartOut:
-    _quota(storage, key, "start", str(payload.client_ip))
+    challenge, deliver = start_login(key.name, payload.email, str(payload.client_ip), storage)
     response.headers["Cache-Control"] = "no-store"
-    now = policy.now()
-    challenge = LoginChallenge(
-        id=uuid4(), owner=key.name, email=payload.email, created_at=now, expires_at=now + policy.TTL
-    )
-    if storage.reserve_login(challenge):
+    if deliver:
         background.add_task(_deliver, challenge, storage, directory, verification)
-    # Mailbox throttling returns an indistinguishable, nonredeemable challenge.
     return EmailStartOut(challenge_id=challenge.id, issuer=_issuer())
 
 
@@ -132,25 +179,17 @@ def confirm(
     directory: DirectoryClient = Depends(get_directory),
     verification: VerificationClient = Depends(get_verification),
 ) -> EmailConfirmOut:
-    _quota(storage, key, "confirm", str(payload.client_ip))
-    response.headers["Cache-Control"] = "no-store"
-    invalid = HTTPException(400, "invalid or expired login challenge")
-    challenge = storage.admit_login_attempt(payload.challenge_id, key.name, policy.now())
-    if challenge is None:
-        raise invalid
-    # Unknown/inactive/pending challenges take the same private verification
-    # path: otherwise latency or an outage's 400/503 difference reveals members.
-    email = verification.confirm_code(
-        f"gateway-login:{challenge.id}", payload.code.get_secret_value()
+    person_id, email = confirm_login(
+        key.name,
+        payload.challenge_id,
+        payload.code.get_secret_value(),
+        str(payload.client_ip),
+        storage,
+        directory,
+        verification,
     )
-    if challenge.person_id is None or email != challenge.email:
-        raise invalid
-    person_id = _eligible(directory.get_person(str(challenge.person_id)), challenge.email)
-    if person_id != challenge.person_id:
-        raise invalid
-    if not storage.redeem_login(challenge.id, key.name, policy.now()):
-        raise invalid
-    return EmailConfirmOut(person_id=person_id, email=challenge.email, issuer=_issuer())
+    response.headers["Cache-Control"] = "no-store"
+    return EmailConfirmOut(person_id=person_id, email=email, issuer=_issuer())
 
 
 @router.get("/issuer", response_model=IssuerOut)
@@ -159,7 +198,7 @@ def issuer(
     key: AuthedKey = Depends(require_scope("auth:status")),
     storage: StorageAdapter = Depends(get_storage),
 ) -> IssuerOut:
-    _quota(storage, key, "status")
+    _quota(storage, key.name, "status")
     response.headers["Cache-Control"] = "no-store"
     return IssuerOut(issuer=_issuer())
 
@@ -172,7 +211,7 @@ def status(
     storage: StorageAdapter = Depends(get_storage),
     directory: DirectoryClient = Depends(get_directory),
 ) -> PersonStatusOut:
-    _quota(storage, key, "status")
+    _quota(storage, key.name, "status")
     response.headers["Cache-Control"] = "no-store"
     return PersonStatusOut(
         active=_eligible(directory.get_person(str(person_id))) == person_id, issuer=_issuer()

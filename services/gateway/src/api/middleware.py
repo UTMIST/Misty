@@ -7,6 +7,8 @@ from platform_auth import AuditLogMiddleware  # noqa: F401
 from starlette.responses import JSONResponse
 
 LOGIN_BODY_TIMEOUT_SECONDS = 5
+# #331's API and the MCP browser login page share the same request boundary.
+LOGIN_PATH_PREFIXES = ("/v1/auth/", "/mcp/login")
 
 
 class LoginBoundaryMiddleware:
@@ -16,7 +18,7 @@ class LoginBoundaryMiddleware:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or not scope["path"].startswith("/v1/auth/"):
+        if scope["type"] != "http" or not scope["path"].startswith(LOGIN_PATH_PREFIXES):
             return await self.app(scope, receive, send)
 
         async def private_send(message):
@@ -48,7 +50,7 @@ class LoginBodyLimitMiddleware:
     async def __call__(self, scope, receive, send):
         if (
             scope["type"] != "http"
-            or not scope["path"].startswith("/v1/auth/")
+            or not scope["path"].startswith(LOGIN_PATH_PREFIXES)
             or scope["method"] != "POST"
         ):
             return await self.app(scope, receive, send)
