@@ -74,6 +74,15 @@ stateful; no other service may open this vault. The vault creates its table on
 first enablement; it does not share the directory's database or migrations.
 Back up the vault and encryption key separately and restrict volume access.
 
+Before enabling staging linking, verify the runtime user owns or can write the
+configured vault file and its directory, including SQLite's journal. Railway
+mounts the volume at runtime as root. Configure ownership for the connector's
+`appuser` or use an approved runtime configuration for the volume. When linking
+is enabled, the connector opens the vault and rolls back a write probe before
+serving `/health`. An inaccessible vault fails startup. See
+[Railway's volume permissions](https://docs.railway.com/volumes#permissions).
+
+
 Create a GitHub App under UTMIST, restrict installation availability to its owning
 account, and install it on explicitly approved organization repositories. Enable
 expiring user tokens. Configure the exact callback URL and a webhook secret for

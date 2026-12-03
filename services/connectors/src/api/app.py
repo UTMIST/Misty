@@ -1,7 +1,20 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from platform_auth import AuditLogMiddleware
 
-from src.config import verify_production_secrets
+from src.config import get_settings, verify_production_secrets
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    if get_settings().github_oauth_enabled:
+        from src.api.deps import get_github_linking
+
+        # Volumes mount at runtime. Open the vault under the service's actual UID
+        # before exposing health or accepting any linking requests.
+        get_github_linking()
+    yield
 
 
 def create_app() -> FastAPI:
@@ -15,6 +28,7 @@ def create_app() -> FastAPI:
     get_key_store()  # fail fast on a malformed CONSUMER_KEYS at boot, not first request
 
     app = FastAPI(
+        lifespan=lifespan,
         title="UTMIST connectors",
         version="0.1.0",
         description="Shared internal source-connector API (document URL to text).",

@@ -52,15 +52,24 @@ class GitHubVault:
             self.cipher = Fernet(key.encode())
         except (ValueError, TypeError):
             raise GitHubOAuthError("vault_key_invalid") from None
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        # Create with restrictive mode; don't chmod an unrelated pre-existing file.
-        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-        os.close(fd)
-        with closing(sqlite3.connect(path)) as conn:
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS github_vault (key TEXT PRIMARY KEY, value BLOB NOT NULL)"
-            )
-            conn.commit()
+        try:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            # Create with restrictive mode; don't chmod an unrelated pre-existing file.
+            fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+            os.close(fd)
+            with closing(sqlite3.connect(path)) as conn:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS github_vault "
+                    "(key TEXT PRIMARY KEY, value BLOB NOT NULL)"
+                )
+                conn.commit()
+                # An existing database can open successfully with a read-only
+                # parent directory. Exercise a journaled write and roll it back.
+                conn.execute("BEGIN IMMEDIATE")
+                VaultTransaction(conn, self.cipher).set("startup_write_probe", {})
+                conn.rollback()
+        except (OSError, sqlite3.Error):
+            raise GitHubOAuthError("vault_unavailable") from None
 
     @contextmanager
     def transaction(self):
