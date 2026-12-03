@@ -45,10 +45,14 @@ handles future matching updates; enabling it does not backfill all old items.
 ## Repository reconciliation
 
 [`project-board.yml`](workflows/project-board.yml) runs on issue, PR and review
-events, hourly, and on manual dispatch. It reads current repository
-and project state, so an older queued event cannot replay an old issue body or
-PR status. The scheduled pass repairs missed events and native relationship
-edits. Fork review events lack the project secret and use that scheduled pass.
+events, hourly, and on manual dispatch. For PR lifecycle events,
+[`project-board-pr-events.yml`](workflows/project-board-pr-events.yml) runs a
+single step with no token permissions or checkout. Its completion triggers the
+default-branch reconciler, which reads current repository and project state
+directly from GitHub. This works with GitHub's default public-repository
+Actions policy and consumes no PR code, artifacts or outputs. The scheduled
+pass repairs missed events and native relationship edits. Fork review events
+lack the project secret and use that scheduled pass.
 
 `project-board.yml` replaces `blocked-ready-automation.yml`; do not re-enable
 the retired workflow. **The replacement must reach `staging` before it runs.**
@@ -104,10 +108,11 @@ and reconciliation need `PROJECTS_TOKEN`. No Railway credential is required.
 | [Weekly exceptions](workflows/board-review.yml) | Mondays at 13:43 UTC; one reusable `automation/report` issue containing review queues, unassigned high-priority work and holds to revisit |
 | Epic completion review | Included in the weekly report when all native direct sub-issues are closed; cancelled children and unchecked parent criteria remain explicit review items |
 
-The health check is separate from the board writer. It checks that the board,
-review, PR-link, deployment, health and CI workflows are enabled, checks the
-latest completed board/review scheduled runs and PR-link/deployment runs, and
-probes project access and Status options. A board heartbeat expires after four
+The health check is separate from the board writer. It checks that the board
+writer, its PR event workflow, review, PR-link, deployment, health and CI
+workflows are enabled. It checks the latest completed board/review scheduled
+runs and PR-link/deployment runs and probes project access and Status options.
+A board heartbeat expires after four
 hours; a weekly heartbeat after nine days. Newly created workflows have the
 same startup grace. A manual dry run cannot renew a scheduled heartbeat. CI
 failures are left to CI notifications; disabled CI is a health finding. The
@@ -165,13 +170,6 @@ labels. No token value belongs in evidence, logs or checked-in configuration.
 Missing credentials, API failures, missing status options and truncated
 relationship reads fail the job visibly; they must not produce a green
 labels-only run.
-
-In the public repository's Actions policies, scope an active event allowlist to
-`.github/workflows/project-board.yml` and allow its five triggers: `issues`,
-`pull_request_target`, `pull_request_review`, `schedule` and `workflow_dispatch`.
-GitHub's default public-repository policy blocks `pull_request_target` before
-the job starts. Update the allowlist when changing this workflow's triggers.
-See [GitHub's event policy guide](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target#default-policy-for-pull_request_target).
 
 The privileged job checks out the repository's default branch with persisted
 credentials disabled. It never checks out or executes PR-head code. Tests run

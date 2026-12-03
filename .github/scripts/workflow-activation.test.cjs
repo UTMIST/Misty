@@ -62,8 +62,8 @@ for (const token of ['', 'offline-fake']) {
   });
 }
 
-test('installed review and manual runs still reconcile and preserve dry-run selection', async () => {
-  for (const [event, dryRun] of [['pull_request_review', 'false'], ['workflow_dispatch', 'true']]) {
+test('PR events, reviews and manual runs reconcile with the intended credentials and write mode', async () => {
+  for (const [event, dryRun] of [['workflow_run', 'false'], ['pull_request_review', 'false'], ['workflow_dispatch', 'true']]) {
     const f = runner({ event, dryRun, installed: true, workflowPresent: true, token: 'offline-fake' });
     await f.run();
     assert.equal(f.calls.length, 1);
@@ -79,7 +79,7 @@ test('a missing installed script and non-review activation failures remain visib
     { workflowPresent: true },
     { event: 'schedule' },
     { event: 'workflow_dispatch' },
-    { event: 'pull_request_target' },
+    { event: 'workflow_run' },
     { event: 'issues' },
   ]) {
     const f = runner({ ...config, token: 'offline-fake' });
