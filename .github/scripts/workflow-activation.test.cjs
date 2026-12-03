@@ -10,13 +10,19 @@ const marker = '          script: |\n';
 assert.ok(workflow.includes(marker));
 const script = workflow.slice(workflow.indexOf(marker) + marker.length).replace(/^ {12}/gm, '');
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-const run = new AsyncFunction('require', 'process', 'context', 'core', 'github', script);
+const run = new AsyncFunction('require', 'process', 'context', 'core', 'github', 'getOctokit', script);
 
 function runner({ event = 'pull_request_review', installed = false, workflowPresent = false,
   token = '', dryRun = 'false' } = {}) {
   const calls = [];
   const notices = [];
   const summaries = [];
+  const github = {};
+  const projectGraphql = async () => {};
+  const getOctokit = (credential) => {
+    assert.equal(credential, 'offline-fake');
+    return { graphql: projectGraphql };
+  };
   const core = {
     notice: (message) => notices.push(message),
     info: () => {},
@@ -40,9 +46,9 @@ function runner({ event = 'pull_request_review', installed = false, workflowPres
     } };
   };
   return {
-    calls, notices, summaries,
+    calls, notices, summaries, github, projectGraphql,
     run: () => run(load, { env: { PROJECTS_TOKEN: token, DRY_RUN: dryRun } },
-      { eventName: event, repo: { owner: 'UTMIST', repo: 'Misty' } }, core, {}),
+      { eventName: event, repo: { owner: 'UTMIST', repo: 'Misty' } }, core, github, getOctokit),
   };
 }
 
@@ -62,6 +68,8 @@ test('installed review and manual runs still reconcile and preserve dry-run sele
     await f.run();
     assert.equal(f.calls.length, 1);
     assert.equal(f.calls[0].dryRun, dryRun === 'true');
+    assert.equal(f.calls[0].github, f.github);
+    assert.equal(f.calls[0].graphql, f.projectGraphql);
     assert.deepEqual(f.notices, []);
   }
 });

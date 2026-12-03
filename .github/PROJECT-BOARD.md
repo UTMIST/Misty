@@ -157,10 +157,21 @@ requires this workflow to reach the deployed `main` revision through promotion.
 
 `PROJECTS_TOKEN` must have permission to read/write this organization's project
 and read repository issue/PR metadata (classic PAT: `project`, plus `repo` for
-private repositories). The normal Actions token changes issue labels. No token
-value belongs in evidence, logs or checked-in configuration. Missing credentials,
-API failures, missing status options and truncated relationship reads fail the
-job visibly; they must not produce a green labels-only run.
+private repositories). In `actions/github-script`, use
+`getOctokit(process.env.PROJECTS_TOKEN).graphql` for project access. The default
+client authenticates with the normal Actions token, even when a request supplies
+an Authorization header. Use that client for repository operations such as issue
+labels. No token value belongs in evidence, logs or checked-in configuration.
+Missing credentials, API failures, missing status options and truncated
+relationship reads fail the job visibly; they must not produce a green
+labels-only run.
+
+In the public repository's Actions policies, scope an active event allowlist to
+`.github/workflows/project-board.yml` and allow its five triggers: `issues`,
+`pull_request_target`, `pull_request_review`, `schedule` and `workflow_dispatch`.
+GitHub's default public-repository policy blocks `pull_request_target` before
+the job starts. Update the allowlist when changing this workflow's triggers.
+See [GitHub's event policy guide](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target#default-policy-for-pull_request_target).
 
 The privileged job checks out the repository's default branch with persisted
 credentials disabled. It never checks out or executes PR-head code. Tests run

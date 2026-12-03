@@ -62,10 +62,7 @@ jobs:
             const { reconcile } = require('./.github/scripts/project-board.cjs');
             const result = await reconcile({
               github,
-              graphql: (query, variables) => github.graphql(query, {
-                ...variables,
-                headers: { authorization: `token ${process.env.PROJECTS_TOKEN}` },
-              }),
+              graphql: getOctokit(process.env.PROJECTS_TOKEN).graphql,
               ...context.repo,
               dryRun: process.env.DRY_RUN === 'true',
               log: (message) => core.info(message),

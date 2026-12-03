@@ -38,9 +38,7 @@ jobs:
             if (!process.env.PROJECTS_TOKEN) throw new Error('PROJECTS_TOKEN is required for project priorities');
             const { review } = require('./.github/scripts/board-reports.cjs');
             const result = await review({ github, ...context.repo,
-              projectGraphql: (query, variables) => github.graphql(query, {
-                ...variables, headers: { authorization: `token ${process.env.PROJECTS_TOKEN}` },
-              }),
+              projectGraphql: getOctokit(process.env.PROJECTS_TOKEN).graphql,
               dryRun: process.env.DRY_RUN === 'true' });
             await core.summary.addHeading('Weekly board review')
               .addCodeBlock(JSON.stringify(result, null, 2), 'json').write();
