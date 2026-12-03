@@ -45,10 +45,14 @@ handles future matching updates; enabling it does not backfill all old items.
 ## Repository reconciliation
 
 [`project-board.yml`](workflows/project-board.yml) runs on issue, PR and review
-events, hourly, and on manual dispatch. It reads current repository
-and project state, so an older queued event cannot replay an old issue body or
-PR status. The scheduled pass repairs missed events and native relationship
-edits. Fork review events lack the project secret and use that scheduled pass.
+events, hourly, and on manual dispatch. For PR lifecycle events,
+[`project-board-pr-events.yml`](workflows/project-board-pr-events.yml) runs a
+single step with no token permissions or checkout. Its completion triggers the
+default-branch reconciler, which reads current repository and project state
+directly from GitHub. This works with GitHub's default public-repository
+Actions policy and consumes no PR code, artifacts or outputs. The scheduled
+pass repairs missed events and native relationship edits. Fork review events
+lack the project secret and use that scheduled pass.
 
 `project-board.yml` replaces `blocked-ready-automation.yml`; do not re-enable
 the retired workflow. **The replacement must reach `staging` before it runs.**
@@ -104,10 +108,11 @@ and reconciliation need `PROJECTS_TOKEN`. No Railway credential is required.
 | [Weekly exceptions](workflows/board-review.yml) | Mondays at 13:43 UTC; one reusable `automation/report` issue containing review queues, unassigned high-priority work and holds to revisit |
 | Epic completion review | Included in the weekly report when all native direct sub-issues are closed; cancelled children and unchecked parent criteria remain explicit review items |
 
-The health check is separate from the board writer. It checks that the board,
-review, PR-link, deployment, health and CI workflows are enabled, checks the
-latest completed board/review scheduled runs and PR-link/deployment runs, and
-probes project access and Status options. A board heartbeat expires after four
+The health check is separate from the board writer. It checks that the board
+writer, its PR event workflow, review, PR-link, deployment, health and CI
+workflows are enabled. It checks the latest completed board/review scheduled
+runs and PR-link/deployment runs and probes project access and Status options.
+A board heartbeat expires after four
 hours; a weekly heartbeat after nine days. Newly created workflows have the
 same startup grace. A manual dry run cannot renew a scheduled heartbeat. CI
 failures are left to CI notifications; disabled CI is a health finding. The
@@ -157,10 +162,14 @@ requires this workflow to reach the deployed `main` revision through promotion.
 
 `PROJECTS_TOKEN` must have permission to read/write this organization's project
 and read repository issue/PR metadata (classic PAT: `project`, plus `repo` for
-private repositories). The normal Actions token changes issue labels. No token
-value belongs in evidence, logs or checked-in configuration. Missing credentials,
-API failures, missing status options and truncated relationship reads fail the
-job visibly; they must not produce a green labels-only run.
+private repositories). In `actions/github-script`, use
+`getOctokit(process.env.PROJECTS_TOKEN).graphql` for project access. The default
+client authenticates with the normal Actions token, even when a request supplies
+an Authorization header. Use that client for repository operations such as issue
+labels. No token value belongs in evidence, logs or checked-in configuration.
+Missing credentials, API failures, missing status options and truncated
+relationship reads fail the job visibly; they must not produce a green
+labels-only run.
 
 The privileged job checks out the repository's default branch with persisted
 credentials disabled. It never checks out or executes PR-head code. Tests run

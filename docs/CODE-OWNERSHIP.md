@@ -67,7 +67,7 @@ until it gets its own line in both files.
 | [`.github/CODEOWNERS`](../.github/CODEOWNERS) | GitHub auto-requests the zone's owner on a matching PR | No — `require_code_owner_reviews` is off, so it requests but does not gate |
 | [`codeowners-valid.yml`](../.github/workflows/codeowners-valid.yml) | Fails when CODEOWNERS names an owner GitHub cannot resolve or who lacks write access — a failure that is otherwise completely silent | **Yes** — the job exits non-zero |
 | [`pr-zone-check.yml`](../.github/workflows/pr-zone-check.yml) | Warns when one PR touches more than one zone; writes the list to the job summary | No — ends in `exit 0` by design |
-| [`zone-label.yml`](../.github/workflows/zone-label.yml) + [`labeler.yml`](../.github/labeler.yml) | Applies `zone: <name>` labels from the paths a PR touches, so zones are visible on the PR list | No |
+| [`zone-label.yml`](../.github/workflows/zone-label.yml) + [`labeler.yml`](../.github/labeler.yml) | After the [PR label event](../.github/workflows/pr-label-events.yml), applies a size label and `zone: <name>` labels from the current PR files. Fork PRs use the same default-branch workflow | No |
 | [`label-consistency.yml`](../.github/workflows/label-consistency.yml) + [`scripts/check-labels.mjs`](../scripts/check-labels.mjs) | Fails when the copies of the list disagree, when `labeler.yml`'s globs resolve a path to a different zone than `zone_for()` does, or when a `services/*` / `packages/*` directory has no zone | **Yes, when made a required check** — the job itself exits non-zero |
 | [`PULL_REQUEST_TEMPLATE.md`](../.github/PULL_REQUEST_TEMPLATE.md) | Prompts the author to name the zone | No |
 

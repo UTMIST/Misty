@@ -2,6 +2,7 @@ const { PROJECT_ID, REPORT_LABEL, pages, text, nodes, unchecked, issueLink, mana
 const DAY = 86400000;
 const WATCHED = [
   { file: 'project-board.yml', maxAge: 4 / 24, scheduled: true },
+  { file: 'project-board-pr-events.yml' },
   { file: 'board-review.yml', maxAge: 9, scheduled: true },
   { file: 'pr-issue-check.yml', failures: true },
   { file: 'deployment-evidence.yml', failures: true },
