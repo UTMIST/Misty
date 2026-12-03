@@ -257,12 +257,14 @@ class GitHubLinking:
                     profile = self.provider.profile(row["access_token"])
                     if profile["github_id"] != row["github_id"]:
                         raise GitHubOAuthError("github_identity_changed")
-                    self.directory.verify(
-                        person_id, discord_id, **profile, generation=row["link_generation"]
-                    )
-                    row.update(
-                        profile, status="linked", directory_generations=[row["link_generation"]]
-                    )
+                    generation = row["link_generation"]
+                    # Fence even a generation whose verification never reached
+                    # the directory. Its delayed write must not replace this one.
+                    for superseded in self._generations(row):
+                        if superseded != generation:
+                            self.directory.unlink(person_id, superseded)
+                    self.directory.verify(person_id, discord_id, **profile, generation=generation)
+                    row.update(profile, status="linked", directory_generations=[generation])
                     for key in (
                         "confirmation_digest",
                         "confirmation_expires_at",

@@ -49,22 +49,30 @@ class Directory:
 
     def __init__(self):
         self.records = {}
+        self.retired = set()
 
     def validate(self, person_id, discord_id):
         if not self.valid:
             raise GitHubOAuthError("directory_binding_rejected")
 
     def verify(self, person_id, discord_id, **profile):
+        generation = profile["generation"]
+        if (person_id, generation) in self.retired:
+            raise GitHubOAuthError("directory_binding_rejected")
         if any(
             owner != person_id and existing["github_id"] == profile["github_id"]
             for owner, existing in self.records.items()
         ):
             raise GitHubOAuthError("github_account_already_linked")
+        old = self.records.get(person_id)
+        if old and old["generation"] != generation:
+            self.retired.add((person_id, old["generation"]))
         self.records[person_id] = profile
 
     def unlink(self, person_id, generation):
         if self.cleanup_failure:
             raise GitHubOAuthError("directory_unavailable")
+        self.retired.add((person_id, generation))
         if self.records.get(person_id, {}).get("generation") == generation:
             self.records.pop(person_id, None)
 
@@ -637,3 +645,33 @@ def test_unlink_reports_completion_after_revoking_only_issued_token(system, monk
     link(service, person)
     assert service.unlink(person, "123") == {"status": "unlinked", "remote_revocation": "complete"}
     assert revoked == ["VERY-SECRET-ACCESS"]
+
+
+def test_reconnect_retires_generation_from_delayed_status_write(system, monkeypatch):
+    service, provider, directory, now, path, key = system
+    person = str(uuid4())
+    link(service, person)
+    now[0] += 1001
+    service.revoked(77, "expired-token")
+    verify = directory.verify
+    delayed = []
+
+    def timeout(person_id, discord_id, **profile):
+        delayed.append((person_id, discord_id, profile))
+        raise GitHubOAuthError("directory_unavailable")
+
+    monkeypatch.setattr(directory, "verify", timeout)
+    with pytest.raises(GitHubOAuthError, match="directory_unavailable"):
+        service.status(person, "123")
+    assert person not in directory.records
+    monkeypatch.setattr(directory, "verify", verify)
+    link(service, person)
+    new_generation = directory.records[person]["generation"]
+
+    [(person_id, discord_id, profile)] = delayed
+    assert profile["generation"] != new_generation
+    with pytest.raises(GitHubOAuthError, match="directory_binding_rejected"):
+        verify(person_id, discord_id, **profile)
+    assert directory.records[person]["generation"] == new_generation
+    service.unlink(person, "123")
+    assert person not in directory.records
