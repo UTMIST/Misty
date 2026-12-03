@@ -8,7 +8,7 @@ from uuid import UUID
 
 import pytest
 
-from contracts.retrieval import QueryEmbedding
+from contracts.retrieval import QueryEmbedding, SearchIndexCoverage
 from contracts.types import SourceGrant
 from contracts.visibility import Actor, Channel, DENY, SEE_ALL
 from src.content import content_hash
@@ -81,6 +81,7 @@ def seed(adapter):
             [
                 make_chunk(
                     text=item["text"],
+                    source_title_hash=content_hash(item["title"] or ""),
                     embedding=vector(item["embedding_prefix"]),
                 )
             ],
@@ -113,6 +114,97 @@ def search(adapter, *, context=ALICE, query="CPSIF", k=10, prefix=None, min_cosi
 
 
 class RetrievalCases:
+    def test_authorized_index_coverage_uses_serving_sets_and_preserves_rank(self, adapter):
+        docs = seed(adapter)
+
+        def observed(context=ALICE):
+            coverage = SearchIndexCoverage()
+            hits = adapter.search_chunks(
+                query="CPSIF",
+                embedding=embedding(),
+                visibility=context,
+                k=1,
+                min_cosine=0.3,
+                coverage=coverage,
+            )
+            # The top-k public results must stay identical with measurement enabled.
+            assert hits == search(adapter, context=context, k=1)
+            return coverage.status
+
+        assert observed() == "complete"
+        for name in ("hidden", "retired", "personal-bob"):
+            adapter.replace_doc_chunks(docs[name].id, [])
+        assert observed() == "complete"
+        assert observed(BOB) == "incomplete"
+        assert observed(CHANNEL) == "complete"
+        assert observed(Channel(frozenset())) == "complete"
+
+        doc = docs["personal-alice"]
+        [original] = adapter.list_doc_chunks(doc.id)
+        adapter.replace_doc_chunks(
+            doc.id, [original.model_copy(update={"embedding_model": "other"})]
+        )
+        assert observed() == "incomplete"
+        assert observed(CHANNEL) == "complete"
+        adapter.replace_doc_chunks(
+            doc.id, [original.model_copy(update={"source_title_hash": None})]
+        )
+        assert observed() == "unverified"
+        adapter.replace_doc_chunks(doc.id, [original])
+        adapter.update_doc(doc.id, {"title": "changed"}, actor="fixture")
+        assert observed() == "incomplete"
+        adapter.update_doc(doc.id, {"title": doc.title}, actor="fixture")
+        assert observed() == "complete"
+        blank = "\u3000\t\r\n"
+        adapter.upsert_doc_content(
+            doc.id, content_text=blank, content_hash=content_hash(blank), fetched_at=None
+        )
+        assert observed() == "incomplete"
+        adapter.replace_doc_chunks(doc.id, [])
+        assert observed() == "complete"
+
+        missing = make_doc(adapter)
+        adapter.add_grant(missing.id, grantee_type="person", grantee_id=P1, actor="fixture")
+        assert observed() == "unverified"
+        adapter.replace_doc_chunks(docs["org"].id, [])
+        assert observed() == "incomplete"  # a known gap takes precedence
+
+    def test_link_only_doc_with_no_text_does_not_invalidate_search_coverage(self, adapter):
+        coverage = SearchIndexCoverage()
+        doc = adapter.create_doc(
+            url="https://example.org/bookmark",
+            url_normalized="https://example.org/bookmark",
+            source_id="youtube",
+            title="Link only",
+            description=None,
+            owning_team_id=None,
+            owning_team_label=None,
+            owning_person_id=None,
+            owning_person_label=None,
+            content_snapshot=None,
+            fetched_at=None,
+            tags=[],
+            actor="fixture",
+        )
+        assert not adapter.get_source("youtube").content_fetch_enabled
+        adapter.add_grant(doc.id, grantee_type="person", grantee_id=P1, actor="fixture")
+
+        def search_bookmark():
+            assert not adapter.search_chunks(
+                query="xyz",
+                embedding=embedding([0, -1]),
+                visibility=ALICE,
+                k=1,
+                min_cosine=0.99,
+                coverage=coverage,
+            )
+            return coverage.status
+
+        assert search_bookmark() == "complete"
+        # Orphaned chunks cannot demonstrate coverage without their source.
+        adapter.replace_doc_chunks(doc.id, [make_chunk(embedding=vector([1, 0]))])
+        assert search_bookmark() == "unverified"
+
     @pytest.mark.parametrize(
         "name,context",
         [

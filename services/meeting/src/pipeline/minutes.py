@@ -2,6 +2,8 @@ import json
 import logging
 import re
 
+from platform_auth.telemetry import span
+
 from src.contracts import Minutes
 from src.pipeline.llm_client import LlmUnavailable
 
@@ -168,7 +170,7 @@ def _salvage_truncated(cand: str):
     return best
 
 
-def _extract_json(text: str):
+def _extract_json(text: str, call):
     cand = _candidate(text)
     i, j = cand.find("{"), cand.rfind("}")
     if i != -1 and j != -1 and j > i:
@@ -180,6 +182,7 @@ def _extract_json(text: str):
         return None
     salvaged = _salvage_truncated(cand[i:])
     if salvaged is not None:
+        call.outcome("partial")
         # A salvaged response is a LOSSY success: whatever the model wrote after
         # the truncation is gone, so the PDF can look authoritative while a
         # decision it actually made is missing. Say so.
@@ -216,6 +219,11 @@ def _bounded(transcript: str) -> str:
 
 
 def summarize_minutes(transcript: str, llm_client, model=None) -> Minutes:
+    with span("meeting.minutes", service="meeting") as call:
+        return _summarize(transcript, llm_client, model, call)
+
+
+def _summarize(transcript, llm_client, model, call):
     transcript = _bounded(transcript)
     try:
         content = llm_client.chat(
@@ -224,12 +232,13 @@ def summarize_minutes(transcript: str, llm_client, model=None) -> Minutes:
             max_tokens=MINUTES_MAX_TOKENS,
             messages=[{"role": "user", "content": f"Transcript:\n\n{transcript}"}],
         )
-    except LlmUnavailable as exc:
-        _logger.warning("LLM unavailable, returning placeholder minutes: %s", exc)
+    except LlmUnavailable:
+        call.outcome("unavailable")
+        _logger.warning("LLM unavailable, returning placeholder minutes")
         return Minutes(
             summary="(minutes unavailable: LLM service error)", decisions=[], action_items=[]
         )
-    parsed = _extract_json(content) if _looks_like_json_response(content) else None
+    parsed = _extract_json(content, call) if _looks_like_json_response(content) else None
     if not parsed:
         # The model wrote prose instead of JSON, or the response was too mangled
         # to salvage. Use it as the summary -- but never a raw JSON fragment,
@@ -239,7 +248,11 @@ def summarize_minutes(transcript: str, llm_client, model=None) -> Minutes:
         # Check the UNWRAPPED candidate plus a JSON shape signal: a truncated
         # response never closes its fence, so a bare startswith("{") misses
         # ```json blocks and "Here are the minutes:" lead-ins.
-        if _looks_like_json_response(fallback):
+        if not fallback:
+            call.outcome("partial")
+            fallback = "(minutes unavailable: the model returned an empty response)"
+        elif _looks_like_json_response(fallback):
+            call.outcome("partial")
             _logger.warning(
                 "could not parse or salvage minutes JSON (%s chars); "
                 "returning a placeholder summary",
@@ -249,12 +262,11 @@ def summarize_minutes(transcript: str, llm_client, model=None) -> Minutes:
         return Minutes(summary=fallback, decisions=[], action_items=[])
 
     summary = parsed.get("summary")
-    if not isinstance(summary, str):
-        # Salvage recovered SOMETHING but not the summary -- truncation landed
-        # before that value closed. Keep whatever else survived rather than
-        # throwing away a title and decisions the model really did produce.
+    if not isinstance(summary, str) or not summary.strip():
+        call.outcome("partial")
+        # A missing or blank summary can accompany usable decisions and actions.
         _logger.warning("minutes response had no usable summary; keeping the other fields")
-        summary = "(summary unavailable: the model's response was cut off)"
+        summary = "(summary unavailable: the model supplied no usable summary)"
 
     raw_decisions = parsed.get("decisions", [])
     raw_action_items = parsed.get("action_items", [])

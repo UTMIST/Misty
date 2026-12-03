@@ -205,3 +205,127 @@ def test_google_denied_and_ambiguous_writes_are_normalized(status, uncertain):
         _execute(Failure())
     assert error.value.uncertain is uncertain
     assert "private provider body" not in str(error.value)
+
+
+def test_drive_upload_is_sent_once_when_document_commits_and_response_is_lost(monkeypatch):
+    import http.client
+
+    import google.oauth2.credentials
+    import httplib2
+    import httpx
+    from google.auth.credentials import AnonymousCredentials
+
+    uploads = []
+
+    # Drive metadata checks have already found a safe destination. Exercise the
+    # real OAuth/discovery/upload stack, replacing only credentials and the wire.
+    w = GoogleMeetingWriter(
+        root_folder_id="root",
+        admin_emails=["infra@example.org"],
+        client_id="fixture",
+        client_secret="fixture",
+        refresh_token="fixture",
+    )
+    monkeypatch.setattr(w, "_check_folder", lambda *_: None)
+    monkeypatch.setattr(w, "_list", lambda *_: [{"id": "folder"}])
+    monkeypatch.setattr(
+        google.oauth2.credentials, "Credentials", lambda *a, **kw: AnonymousCredentials()
+    )
+
+    class LostResponse:
+        sock = True
+
+        def request(self, method, uri, body, headers):
+            uploads.append((method, uri))
+
+        def getresponse(self):
+            raise http.client.RemoteDisconnected()
+
+        def close(self):
+            pass
+
+        def connect(self):
+            pass
+
+    def old_transport(self, conn, uri, method, body, headers):
+        return conn_request(self, LostResponse(), uri, method, body, headers)
+
+    conn_request = httplib2.Http._conn_request
+    monkeypatch.setattr(httplib2.Http, "_conn_request", old_transport)
+
+    def lost_response(self, request):
+        uploads.append((request.method, str(request.url)))
+        raise httpx.RemoteProtocolError("response lost")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lost_response)
+    with pytest.raises(MeetingWriteError) as exc:
+        w.create(body())
+    assert exc.value.uncertain
+    assert len(uploads) == 1
+    assert uploads[0][0] == "POST"
+
+
+def test_oauth_writer_handles_rejected_token_and_confirmed_drive_mutations(monkeypatch):
+    import json
+    from urllib.parse import urlsplit
+
+    import httplib2
+    import httpx
+
+    perms = [ADMIN]
+    writes = []
+    tokens = []
+
+    def read(self, uri, method, *args, **kwargs):
+        assert method == "GET"
+        path = urlsplit(uri).path
+        if path.endswith("/permissions"):
+            data = {"permissions": perms}
+        elif path.endswith("/files"):
+            data = {"files": []}
+        elif path.endswith("/doc"):
+            data = {"mimeType": GOOGLE_DOC, "appProperties": {"misty_meeting_id": "fixture"}}
+        else:
+            data = {"mimeType": FOLDER, "trashed": False}
+        return httplib2.Response({"status": "200"}), json.dumps(data).encode()
+
+    def send(self, request):
+        path = request.url.path
+        if request.url.host == "oauth2.googleapis.com":
+            token = f"fixture-{len(tokens)}"
+            tokens.append(token)
+            return httpx.Response(200, json={"access_token": token, "expires_in": 3600})
+        assert request.headers["authorization"] == f"Bearer {tokens[-1]}"
+        writes.append((request.method, path))
+        if len(writes) == 1:
+            return httpx.Response(401)
+        if path.startswith("/upload/"):
+            assert b"<h1>Transcript</h1>" in request.content
+            return httpx.Response(200, json={"id": "doc"})
+        if path.endswith("/permissions"):
+            perms.append(ADMIN | json.loads(request.content) | {"id": "team"})
+            return httpx.Response(200, json={"id": "team"})
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        return httpx.Response(200, json={"id": "folder"})
+
+    monkeypatch.setattr(httplib2.Http, "request", read)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    w = GoogleMeetingWriter(
+        root_folder_id="root",
+        admin_emails=["infra@example.org"],
+        client_id="fixture",
+        client_secret="fixture",
+        refresh_token="fixture",
+    )
+    assert w.create(body()).document_id == "doc"
+    w.share("doc", ["team@example.org"])
+    w.delete("doc")
+    assert writes == [
+        ("POST", "/drive/v3/files"),
+        ("POST", "/drive/v3/files"),
+        ("POST", "/upload/drive/v3/files"),
+        ("POST", "/drive/v3/files/doc/permissions"),
+        ("DELETE", "/drive/v3/files/doc/permissions/team"),
+        ("DELETE", "/drive/v3/files/doc"),
+    ]

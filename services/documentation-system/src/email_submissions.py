@@ -136,6 +136,7 @@ class EmailSubmissions:
                 page_token if page_token is not None else state.scan_page_token
             )
             scan_had_failures = state.scan_had_failures
+            scan_deferred_ids: set[str] = set(state.scan_deferred_ids)
             if state.scan_started_at is None:
                 self.storage.save_email_inbox_state(
                     EmailInboxState(
@@ -145,6 +146,7 @@ class EmailSubmissions:
                         scan_started_at=scan_started_at,
                         scan_page_token=cursor_token,
                         scan_had_failures=scan_had_failures,
+                        scan_deferred_ids=sorted(scan_deferred_ids)[:500],
                     ),
                     actor=actor,
                 )
@@ -162,6 +164,7 @@ class EmailSubmissions:
             scan_started_at = now
             cursor_token = page_token
             scan_had_failures = False
+            scan_deferred_ids = set()
             self.storage.save_email_inbox_state(
                 EmailInboxState(
                     mailbox_identity=active_mailbox,
@@ -170,6 +173,7 @@ class EmailSubmissions:
                     scan_started_at=scan_started_at,
                     scan_page_token=cursor_token,
                     scan_had_failures=False,
+                    scan_deferred_ids=[],
                 ),
                 actor=actor,
             )
@@ -199,6 +203,7 @@ class EmailSubmissions:
         inspected_unseen = 0
         pages = 0
         hit_budget = False
+        restarted_from_bad_token = False
 
         while pages < max_pages and inspected_unseen < limit:
             if disconnected and disconnected():
@@ -206,11 +211,42 @@ class EmailSubmissions:
                 resume_token = cursor_token
                 break
             current_page_token = cursor_token
-            page = self.gmail.list_messages(
-                after_epoch_s=after_epoch,
-                page_token=current_page_token,
-                page_size=min(100, max(10, limit)),
-            )
+            try:
+                page = self.gmail.list_messages(
+                    after_epoch_s=after_epoch,
+                    page_token=current_page_token,
+                    page_size=min(100, max(10, limit)),
+                )
+            except GmailError as exc:
+                if (
+                    current_page_token is not None
+                    and not restarted_from_bad_token
+                    and not exc.uncertain
+                    and exc.code in {"gmail_400", "gmail_404", "gmail_invalid_page_token"}
+                ):
+                    # Persisted Gmail pageToken expired or was rejected: clear it
+                    # and restart from page 1 at the pinned scan_after_at boundary
+                    # with processed-message deduplication.
+                    restarted_from_bad_token = True
+                    cursor_token = None
+                    current_page_token = None
+                    seen_tokens = set()
+                    scan_deferred_ids.clear()
+                    scan_had_failures = False
+                    self.storage.save_email_inbox_state(
+                        EmailInboxState(
+                            mailbox_identity=active_mailbox,
+                            watermark_at=watermark_at,
+                            scan_after_at=after_dt,
+                            scan_started_at=scan_started_at,
+                            scan_page_token=None,
+                            scan_had_failures=False,
+                            scan_deferred_ids=[],
+                        ),
+                        actor=actor,
+                    )
+                    continue
+                raise
             pages += 1
             mailbox = page.mailbox_address.strip().lower()
             if mailbox != active_mailbox:
@@ -223,10 +259,15 @@ class EmailSubmissions:
                     hit_budget = True
                     stopped_mid_page = True
                     break
-                if self.storage.is_email_message_processed(mailbox, ref.message_id):
+                if ref.message_id in scan_deferred_ids or self.storage.is_email_message_processed(
+                    mailbox, ref.message_id
+                ):
                     continue
                 inspected_unseen += 1
+                prev_failures = counts["directory_deferred"] + counts["inspect_failed"]
                 self._process_one(mailbox, ref.message_id, counts=counts, actor=actor)
+                if counts["directory_deferred"] + counts["inspect_failed"] > prev_failures:
+                    scan_deferred_ids.add(ref.message_id)
 
             if stopped_mid_page:
                 resume_token = current_page_token
@@ -251,8 +292,9 @@ class EmailSubmissions:
 
         if not reached_end:
             # Persist continuation so the next batch or next scheduled run
-            # resumes at resume_token with the same fixed scan boundary and
-            # remembers any earlier deferral in this scan.
+            # resumes at resume_token with the same fixed scan boundary,
+            # remembers any earlier deferral, and skips already-failed IDs
+            # within this scan so poison pills cannot starve healthy messages.
             self.storage.save_email_inbox_state(
                 EmailInboxState(
                     mailbox_identity=active_mailbox,
@@ -261,6 +303,7 @@ class EmailSubmissions:
                     scan_started_at=scan_started_at,
                     scan_page_token=resume_token,
                     scan_had_failures=scan_had_failures,
+                    scan_deferred_ids=sorted(scan_deferred_ids)[:500],
                 ),
                 actor=actor,
             )
@@ -273,6 +316,7 @@ class EmailSubmissions:
                     scan_started_at=None,
                     scan_page_token=None,
                     scan_had_failures=False,
+                    scan_deferred_ids=[],
                 ),
                 actor=actor,
             )
@@ -289,12 +333,18 @@ class EmailSubmissions:
                     scan_started_at=None,
                     scan_page_token=None,
                     scan_had_failures=False,
+                    scan_deferred_ids=[],
                 ),
                 actor=actor,
             )
 
         self.retry_due_notifications(limit=limit, actor=actor, counts=counts)
-        return EmailPollResult(**counts, complete=all_clean, next_page_token=resume_token)
+        return EmailPollResult(
+            **counts,
+            complete=all_clean,
+            has_more=not reached_end,
+            next_page_token=resume_token,
+        )
 
     def _process_one(
         self,

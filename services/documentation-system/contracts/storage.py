@@ -1,9 +1,9 @@
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import date, datetime
 from typing import Protocol
 from uuid import UUID
 
-from contracts.retrieval import QueryEmbedding, SearchHit
+from contracts.retrieval import QueryEmbedding, SearchHit, SearchIndexCoverage
 from contracts.types import (
     ApiKey,
     Doc,
@@ -19,6 +19,7 @@ from contracts.visibility import ActorContext, RetrievalContext, SEE_ALL
 from contracts.email import EmailInboxState, EmailSubmission
 from contracts.meeting import MeetingRecord
 from contracts.fetcher import FetchResult
+from contracts.vocabulary import BuildVocabularySnapshot, VocabularySnapshot
 
 
 class DuplicateActiveUrl(Exception):
@@ -59,6 +60,20 @@ class ExistingGoogleDoc(Exception):
 class StorageAdapter(Protocol):
     """Stable contract between the service and persistence. Concrete adapters
     (Postgres, in-memory) implement these with identical semantics."""
+
+    def record_vocabulary_week(
+        self, week: date, model: str, build: BuildVocabularySnapshot
+    ) -> VocabularySnapshot | None:
+        """Commit from one consistent stream of chunks plus the previous selection.
+
+        The stream includes stored chunks for the model, ordered by document, offset
+        and ordinal. The callback consumes it synchronously without external I/O.
+        None means the week or a later one is already recorded. VocabularyRunBusy
+        signals overlap. VocabularySnapshotIncomplete signals that an indexed
+        document has no chunk set for the chosen model. A failure leaves the
+        previous successful checkpoint intact.
+        """
+        ...
 
     def put_meeting(self, record: MeetingRecord) -> tuple[MeetingRecord, bool]:
         """Insert atomically; identical payload_hash returns existing + False.
@@ -263,6 +278,7 @@ class StorageAdapter(Protocol):
         visibility: RetrievalContext,
         k: int,
         min_cosine: float,
+        coverage: SearchIndexCoverage | None = None,
     ) -> list[SearchHit]:
         """Hybrid RRF search; no default/unfiltered visibility is allowed.
 
@@ -273,6 +289,8 @@ class StorageAdapter(Protocol):
         ASCII alphanumeric query terms. RRF constant 60; ties use doc id and
         ordinal. Return at most k citations, possibly none. Invalid arguments
         raise ValueError before I/O; storage errors raise RetrievalUnavailable.
+        If supplied, fill the request-local index coverage for the same visible
+        corpus, independent of match thresholds or the number of returned hits.
         """
         ...
 
@@ -516,6 +534,15 @@ class StorageAdapter(Protocol):
         chunks: indexing it clears them and records nothing, so it would
         otherwise stay pending forever. Without stale_only, adds
         every active doc with content (a forced full pass).
+        """
+        ...
+
+    def source_freshness(
+        self, source_ids: Sequence[str], model: str, since: datetime, now: datetime
+    ) -> dict[str, int]:
+        """Count active, fetch-enabled source docs at one observation time.
+
+        Blank stored text is index-current exactly when the serving model has no chunks.
         """
         ...
 

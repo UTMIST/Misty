@@ -1,4 +1,4 @@
-import { createHttpClient } from './httpClient.js';
+import { createHttpClient, discardBody } from './httpClient.js';
 
 export class VerificationUnavailable extends Error {
   constructor(message) {
@@ -50,16 +50,6 @@ const CONFIRM_ERRORS = {
   400: [InvalidCode, 'invalid_code'],
 };
 
-// Release the undici socket on responses whose body we don't otherwise read
-// (unread bodies leak connections under Node's built-in fetch).
-async function drain(resp) {
-  try {
-    await resp.body?.cancel?.();
-  } catch {
-    /* nothing to release */
-  }
-}
-
 export function createVerificationClient({
   baseUrl,
   apiKey,
@@ -70,7 +60,7 @@ export function createVerificationClient({
   // Bound each request so /link and /verify-code can't block indefinitely on a
   // hung verification service (mirrors llmClient.js) — the shared helper arms an
   // AbortController when timeoutMs is set.
-  const { send, parseJson } = createHttpClient({
+  const { send } = createHttpClient({
     baseUrl,
     headers,
     fetchImpl,
@@ -79,38 +69,35 @@ export function createVerificationClient({
     parseError: () => new VerificationUnavailable('malformed verification response'),
   });
 
+  function post(path, payload, readResponse) {
+    return send(path, { method: 'POST', body: JSON.stringify(payload) }, readResponse);
+  }
+
   return {
-    async requestCode({ subject, email }) {
-      const resp = await send('/verification/request-code', {
-        method: 'POST',
-        body: JSON.stringify({ subject, email }),
+    requestCode({ subject, email }) {
+      return post('/verification/request-code', { subject, email }, async (resp, parseJson) => {
+        if (resp.status === 429) {
+          const body = await parseJson(resp).catch(() => ({}));
+          throw new RateLimited(body?.detail ?? 'rate_limited');
+        }
+        await discardBody(resp);
+        if (resp.status !== 202)
+          throw new VerificationUnavailable(`verification service returned ${resp.status}`);
       });
-      if (resp.status === 202) {
-        await drain(resp);
-        return;
-      }
-      if (resp.status === 429) {
-        const body = await resp.json().catch(() => ({}));
-        throw new RateLimited(body.detail ?? 'rate_limited');
-      }
-      await drain(resp);
-      throw new VerificationUnavailable(`verification service returned ${resp.status}`);
     },
 
-    async confirmCode({ subject, code }) {
-      const resp = await send('/verification/confirm-code', {
-        method: 'POST',
-        body: JSON.stringify({ subject, code }),
+    confirmCode({ subject, code }) {
+      return post('/verification/confirm-code', { subject, code }, async (resp, parseJson) => {
+        if (resp.status === 200) return parseJson(resp);
+        const mapping = CONFIRM_ERRORS[resp.status];
+        if (mapping) {
+          const [ErrorClass, fallback] = mapping;
+          const body = await parseJson(resp).catch(() => ({}));
+          throw new ErrorClass(body?.detail ?? fallback);
+        }
+        await discardBody(resp);
+        throw new VerificationUnavailable(`verification service returned ${resp.status}`);
       });
-      if (resp.status === 200) return parseJson(resp);
-      const mapping = CONFIRM_ERRORS[resp.status];
-      if (mapping) {
-        const [ErrorClass, fallback] = mapping;
-        const body = await resp.json().catch(() => ({}));
-        throw new ErrorClass(body.detail ?? fallback);
-      }
-      await drain(resp);
-      throw new VerificationUnavailable(`verification service returned ${resp.status}`);
     },
   };
 }

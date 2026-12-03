@@ -132,8 +132,32 @@ test('chat aborts and throws LlmUnavailable when the request stalls past timeout
   const client = createLlmClient({ baseUrl: BASE, apiKey: KEY, fetchImpl, timeoutMs: 10 });
   await assert.rejects(
     () => client.chat({ messages: [{ role: 'user', content: 'q' }] }),
-    LlmUnavailable,
+    (error) => error instanceof LlmUnavailable && error.kind === 'timeout',
   );
+});
+
+test('a caller deadline is reported as timeout', async () => {
+  const client = createLlmClient({
+    baseUrl: BASE,
+    apiKey: KEY,
+    fetchImpl: async (_url, { signal }) => signal.throwIfAborted(),
+  });
+  const signal = AbortSignal.abort(new DOMException('deadline', 'TimeoutError'));
+  await assert.rejects(
+    client.chat({ messages: [], signal }),
+    (error) => error instanceof LlmUnavailable && error.kind === 'timeout',
+  );
+});
+
+test('a successful status with invalid answer content raises the typed client error', async () => {
+  for (const body of [null, {}, { content: 42 }]) {
+    const client = createLlmClient({
+      baseUrl: BASE,
+      apiKey: KEY,
+      fetchImpl: fakeFetch([{ status: 200, body }]),
+    });
+    await assert.rejects(client.chat({ messages: [] }), LlmUnavailable);
+  }
 });
 
 for (const phase of ['headers', 'body']) {
@@ -155,7 +179,7 @@ for (const phase of ['headers', 'body']) {
     });
     await assert.rejects(
       client.chat({ messages: [{ role: 'user', content: 'Read' }], signal: controller.signal }),
-      LlmUnavailable,
+      (error) => error instanceof LlmUnavailable && error.kind === 'cancelled',
     );
     assert.equal(fetchSignal.aborted, true);
   });
@@ -180,7 +204,7 @@ test('the client timeout remains active through response body reading', async ()
   });
   await assert.rejects(
     client.chat({ messages: [{ role: 'user', content: 'Read' }] }),
-    LlmUnavailable,
+    (error) => error instanceof LlmUnavailable && error.kind === 'timeout',
   );
   assert.equal(fetchSignal.aborted, true);
 });

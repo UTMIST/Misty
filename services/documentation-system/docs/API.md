@@ -109,6 +109,32 @@ existing expiry; it never extends them. Manual grants remain independent. See th
 [lifecycle testing guide](TESTING.md) for the accepted freshness
 window, recovery cases, and release evidence.
 
+#### Search outcomes
+
+With `SEARCH_OUTCOME_AUDIT_ENABLED=true`, filter this environment's restricted
+catalog request logs to `POST /search` and group by `search_outcome` and HTTP
+status. The optional audit field keeps `results` and `no_hits` for searches with
+verified coverage of the caller's authorized catalog. Shared telemetry records
+those as `complete_results` and `complete_no_hits`. A known gap produces
+`incomplete_results` or `incomplete_no_hits`. Insufficient evidence produces
+`unverified_results` or `unverified_no_hits`. The public response always uses the
+existing results array. Coverage labels describe stored authorized catalog data;
+they cannot establish that discovery found every upstream document.
+`no_channel_teams` means the directory resolved an empty channel scope and no
+search ran. `denied`, `invalid_request`, `directory_unavailable`,
+`embedding_error` and `storage_unavailable` identify other exit paths.
+`internal_error` covers unexpected exceptions, including invalid result data
+that prevents the API from returning a response. The server traceback retains
+the failure location with a fixed error message to protect query and result
+text. Results count after FastAPI validates and serializes the response. An ASGI
+request cancelled before that point records `cancelled`. A client disconnect
+observed during upload also records `cancelled` and a local HTTP status of 499.
+Successful serialization does not confirm delivery to the caller. The dashboard's
+empty rate uses only the two verified complete outcomes and leaves a zero
+denominator blank. Older shared events labelled `results` or `no_hits` have no
+per-request coverage evidence and count as unverified. Use the existing duration
+field to compare slow requests.
+
 Ranking is hybrid exact cosine plus complete keyword matching, with reciprocal
 rank fusion (`1/(60+vector_rank) + 1/(60+keyword_rank)`). Each branch considers up
 to `max(50,5*k)` eligible chunks, with active-document, grant-expiry, context,
@@ -131,7 +157,7 @@ for the portable normalization and database query trade-off.
 | Missing, conflicting, or incomplete context | 400, `{"detail":"provide exactly one person or channel context"}` |
 | Malformed person UUID | 400, `{"detail":"X-On-Behalf-Of must be a UUID"}` |
 | Malformed channel IDs | 400, `{"detail":"channel IDs must be decimal snowflakes"}` |
-| Invalid body | 422, Pydantic detail list (`type`, `loc`, `msg`; input omitted) |
+| Invalid body | 422, fixed validation detail with a body location and no submitted values or field names |
 | Directory unreachable, unauthorized, or malformed | 503, `{"detail":"retrieval scope unavailable"}` |
 | Query embedding failure / malformed or incompatible embedding | 502, `{"detail":"query embedding unavailable"}` |
 | Embedding rate limit or unconfigured dependency | 503, same embedding detail |
@@ -879,11 +905,11 @@ models. `meeting_id` is the bot's UUID, independent of the Doc title or URL.
 |---|---|---|
 | `PUT /meeting-records/{meeting_id}` | `meetings:write` | Durable hand-off: 202 on insert; 200 on identical replay; 409 on changed payload |
 | `GET /meeting-records/{meeting_id}` | `meetings:read` | Status, canonical IDs/URL, generation metadata and delivery state; no pending transcript |
-| `GET /meeting-records` | `meetings:read` | Optional `persistence_status` and `delivery_status` filters |
+| `GET /meeting-records` | `meetings:read` | Optional `persistence_status` and `delivery_status` filters. Authenticated recovery workers can request `include_delivery_traffic=true` to include a saved `delivery_traffic` class (`member`, `synthetic`, or `background`) when available. Trace IDs stay private. |
 | `POST /meeting-records/retry-due?limit=10` | `meetings:write` | Bounded oldest-due persistence, reconciliation and expiry with outcome counts; limit 1–100 |
 | `POST /meeting-records/{meeting_id}/retry` | `meetings:admin` | Explicit retry of a failed/inaccessible record; removal remains terminal |
 | `POST /meeting-records/{meeting_id}/remove` | `meetings:admin` | Mark removal before external calls; purge catalog and permanently delete tagged Docs |
-| `PATCH /meeting-records/{meeting_id}/delivery` | `meetings:write` | `{status: posted\|failed, discord_message_id}`; only saved, nonremoved records; posted requires an ID |
+| `PATCH /meeting-records/{meeting_id}/delivery` | `meetings:write` | `{status: posted\|failed\|pending, discord_message_id}`; only saved, nonremoved records; posted requires a nonblank ID. A delayed failure preserves any stored message ID. An uncertain retry can return failed delivery to pending while retaining its stored message ID. A pending update can fill a missing ID recovered from Discord history. Repeating pending is idempotent. Posted and disabled deliveries reject this transition with 409. After posting, a delayed failure or a repeat of the same receipt returns the committed posted record. A different posted receipt conflicts (409). |
 
 The PUT body contains `guild_id`, `text_channel_id`, `voice_channel_id`,
 `requester_discord_id`, timezone-aware `started_at` and `ended_at`, `title`,
@@ -982,15 +1008,17 @@ responses and audit logs omit message bodies, `untrusted_claimed_headers`,
    email.
 2. **Directory outages and large backlogs resume safely:** `poll` resolves the
    mailbox identity before choosing the query boundary (even when
-   `EMAIL_MAILBOX_IDENTITY` is unset) and persists the active scan's fixed
-   lower boundary, continuation `page_token`, and deferral flag in
-   `email_inbox_state`. Multi-batch and multi-run backlogs resume without
-   re-scanning earlier pages or widening the initial lookback window. If
+   `EMAIL_MAILBOX_IDENTITY` is unset) and owns the active scan's persisted
+   continuation in `email_inbox_state` (`scan_after_at`, `scan_page_token`,
+   `scan_had_failures`, and `scan_deferred_ids`). Multi-batch and multi-run
+   backlogs resume without re-scanning earlier pages, widening the initial
+   lookback window, stalling on a rejected Gmail `pageToken`, or letting
+   persistent inspection failures starve healthy messages behind them. If
    `team-tracking` is unreachable or returns 5xx, the message is counted under
    `directory_deferred`, left unmarked in `email_processed_messages`, and
-   retried on the next scan without advancing the watermark. Ambiguous proxy
-   timeouts (`504`/`408`) and transport timeouts retain the polling guard so a
-   second runner cannot overlap an active API request.
+   retried on the next scan without advancing the watermark. Non-200 `5xx`/`408`
+   responses retain the polling guard unless the API attests completion of the
+   exact `run_id` via `X-Misty-Email-Poll-Completed`.
 3. **Deduplication vs. independent forwards:** provider/poll retries match on
    `(mailbox_identity, gmail_message_id)` and MTA duplicates from the same
    member match on `(mailbox_identity, submitter_person_id, outer_message_id)`.

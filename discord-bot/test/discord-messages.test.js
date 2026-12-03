@@ -307,7 +307,7 @@ test('failed continuation sends a private error; irrecoverable deferred failure 
 test('channel notices and recording replies split through shared delivery', async () => {
   const sent = [];
   await makeChannelNotifier()({
-    channel: { send: async (p) => sent.push(p) },
+    channel: { send: async (p) => ({ id: String(sent.push(p)), content: p.content }) },
     content: 'x'.repeat(4500),
   });
   assert.equal(sent.map((p) => p.content).join(''), 'x'.repeat(4500));

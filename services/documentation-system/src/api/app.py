@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -9,7 +10,8 @@ from fastapi.responses import JSONResponse
 from platform_auth import AuditLogMiddleware
 
 from contracts.storage import StorageAdapter
-from src.api.deps import get_storage
+from src.api.deps import get_storage, open_freshness_storage
+from src.freshness import FreshnessSampler, OpenStorage
 from src.config import verify_production_secrets
 
 _STRIPPED_VALIDATION_CTX_KEYS = frozenset({"input", "value", "error"})
@@ -37,10 +39,19 @@ def _sanitize_validation_errors(errors: Sequence[Any]) -> list[dict[str, Any]]:
     return sanitized
 
 
-def create_app() -> FastAPI:
+def create_app(*, freshness_storage: OpenStorage = open_freshness_storage) -> FastAPI:
     verify_production_secrets()
 
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.freshness_sampler = FreshnessSampler(freshness_storage)
+        try:
+            yield
+        finally:
+            app.state.freshness_sampler.close()
+
     app = FastAPI(
+        lifespan=lifespan,
         title="UTMIST documentation-system",
         version="0.1.0",
         description="Catalog of URLs: ingest, browse, and own documents.",

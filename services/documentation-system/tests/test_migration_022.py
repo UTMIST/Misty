@@ -1,4 +1,4 @@
-"""Forwarded-email submission tables and unrelated catalog data survive migration 019 round-trip."""
+"""Forwarded-email submission tables and unrelated catalog data survive migration 022 round-trip."""
 
 from datetime import datetime, timezone
 import os
@@ -28,7 +28,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def test_migration_019_round_trip_preserves_catalog():
+def test_migration_022_round_trip_preserves_catalog():
     engine = create_engine(get_settings().database_url)
     cfg = Config("alembic.ini")
     cfg.set_main_option("script_location", "migrations")
@@ -36,7 +36,7 @@ def test_migration_019_round_trip_preserves_catalog():
     doc = make_doc(adapter)
     now = datetime(2026, 11, 27, 4, 0, tzinfo=timezone.utc)
     try:
-        command.downgrade(cfg, "018")
+        command.downgrade(cfg, "021")
         for tbl in (
             "email_poll_run",
             "email_inbox_state",
@@ -69,7 +69,7 @@ def test_migration_019_round_trip_preserves_catalog():
         assert PostgresStorageAdapter(engine).get_email_submission(stored.submission_id) == stored
         assert adapter.get_doc(doc.id) == doc
 
-        command.downgrade(cfg, "018")
+        command.downgrade(cfg, "021")
         assert "email_submissions" not in inspect(engine).get_table_names()
         with engine.connect() as conn:
             assert conn.execute(select(docs.c.id).where(docs.c.id == doc.id)).scalar_one() == doc.id

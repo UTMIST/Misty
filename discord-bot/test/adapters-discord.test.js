@@ -894,6 +894,29 @@ test('/record stop identifies the recorded channel when stopped from that channe
   assert.match(edit.payload.content, /minutes will post/i);
 });
 
+for (const [pdfDelivery, expected] of [
+  ['failed', /PDF could not be posted/],
+  ['uncertain', /PDF is unconfirmed/],
+  ['unavailable', /PDF could not be generated/],
+]) {
+  test(`/record stop reports an ${pdfDelivery} PDF to the requester`, async () => {
+    const calls = [];
+    const voiceChannel = { id: 'vc1' };
+    const appContext = {
+      meetingSurface: {
+        activeSession: () => ({ sessionId: 's1', voiceChannel }),
+        stop: async () => ({ status: 'stopped', pdfDelivery }),
+      },
+    };
+    const client = fakeClient();
+    wireDiscordClient(client, { commands: recordCommands, appContext });
+    await client.emit(fakeRecordInteraction({ subcommand: 'stop', voiceChannel, calls }));
+    const reply = calls.find((call) => call.method === 'editReply');
+    assert.match(reply.payload.content, expected);
+    assert.doesNotMatch(reply.payload.content, /will post|try again/i);
+  });
+}
+
 // --- voice-state behavior ---
 
 // The head-count reads guild.voiceStates.cache (populated by GuildVoiceStates),
@@ -973,7 +996,7 @@ async function recordingWithTwoChannels({ save = false } = {}) {
       },
     },
     makeRecorder: () => ({ start: async () => {}, stop: async () => {} }),
-    poster: async () => {},
+    poster: async () => ({ status: 'posted' }),
   });
   const client = fakeClient();
   client.user = { id: BOT_ID };
@@ -990,6 +1013,19 @@ async function recordingWithTwoChannels({ save = false } = {}) {
 
   return { client, meetingSurface, original, destination, move, stops };
 }
+
+test('a bot move with only a channel ID stops capture for the original audience', async () => {
+  const { client, meetingSurface, original, stops } = await recordingWithTwoChannels({
+    save: true,
+  });
+  client.emitVoiceStateUpdate(
+    { id: BOT_ID, channelId: original.id, guild: original.guild },
+    { id: BOT_ID, channelId: 'uncached', channel: null, guild: original.guild },
+  );
+  assert.equal(meetingSurface.activeSession('g1'), null);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(stops[0].record.voice_channel_id, original.id);
+});
 
 test('PDF-only /record follows a moved bot for status and stop permissions', async () => {
   const { client, meetingSurface, original, destination, move } = await recordingWithTwoChannels();

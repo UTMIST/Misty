@@ -173,33 +173,26 @@ class DocsEmailClient:
     def poll_batch(
         self,
         *,
+        run_id: str,
         limit: int,
         max_pages: int,
-        page_token: str | None = None,
-        advance_watermark: bool = True,
         timeout: float,
     ) -> EmailPollResult:
         params: dict[str, object] = {
             "limit": limit,
             "max_pages": max_pages,
-            "advance_watermark": str(advance_watermark).lower(),
+            "run_id": run_id,
         }
-        if page_token is not None:
-            params["page_token"] = page_token
         resp = self._request("POST", POLL_PATH, params=params, timeout=timeout)
         if resp.status_code != 200:
-            # Gateway/proxy timeouts (408/504/524) and non-API 5xx responses
-            # mean the API handler may still be working; retain the guard.
-            # Only our own completed FastAPI JSON error responses (with "detail")
-            # or non-408 4xx responses prove the API request finished.
-            uncertain = resp.status_code in {408, 504, 524}
-            if not uncertain and 500 <= resp.status_code < 600:
-                try:
-                    err_body = resp.json()
-                    is_api_error = isinstance(err_body, dict) and "detail" in err_body
-                except ValueError:
-                    is_api_error = False
-                uncertain = not is_api_error
+            # Auth/validation errors (401/403/404/422) reject before poll runs.
+            # Any other non-200 (including proxy 502/503/504/408) is treated as
+            # uncertain unless the API attested completion of THIS exact run_id
+            # via X-Misty-Email-Poll-Completed.
+            if resp.status_code in {401, 403, 404, 422}:
+                uncertain = False
+            else:
+                uncertain = resp.headers.get("X-Misty-Email-Poll-Completed") != run_id
             raise EmailPollError(
                 f"POST {POLL_PATH} returned HTTP {resp.status_code}", uncertain=uncertain
             )
@@ -282,19 +275,19 @@ def run_poll(
             if not started_ok:
                 report.monitor_failed = True
 
-        page_token: str | None = None
+        last_token: str | None = None
         seen_tokens: set[str] = set()
         scan_clean = True
+        restarted_scan = False
         for _ in range(args.max_batches):
             remaining = deadline - clock()
             if remaining <= 0:
                 report.budget_exhausted = True
                 raise EmailPollBudgetExpired("email poll time budget exhausted")
             batch = api.poll_batch(
+                run_id=run_id,
                 limit=args.batch_size,
                 max_pages=args.max_pages,
-                page_token=page_token,
-                advance_watermark=scan_clean,
                 timeout=min(args.timeout, remaining),
             )
             report.batches += 1
@@ -327,22 +320,35 @@ def run_poll(
                 + batch.rejected_unauthenticated
                 + batch.ignored_unknown_sender
             )
-            if batch.next_page_token is not None:
-                if batch.next_page_token == page_token:
-                    if made_progress == 0:
-                        raise EmailPollError("stalled on inbox page_token without progress")
-                    continue
-                if batch.next_page_token in seen_tokens:
-                    raise EmailPollError("repeated inbox page_token from API")
-                seen_tokens.add(batch.next_page_token)
-                page_token = batch.next_page_token
-                continue
+            advanced_scan = made_progress + batch.directory_deferred + batch.inspect_failed
             if batch.complete and scan_clean:
                 report.drained = True
                 break
-            if made_progress == 0:
-                report.error = "inbox scan completed with deferred or failed inspections"
-                break
+            if batch.has_more:
+                if batch.next_page_token is not None:
+                    if batch.next_page_token == last_token:
+                        if advanced_scan == 0:
+                            raise EmailPollError("stalled on inbox page_token without progress")
+                        continue
+                    if batch.next_page_token in seen_tokens:
+                        raise EmailPollError("repeated inbox page_token from API")
+                    seen_tokens.add(batch.next_page_token)
+                    last_token = batch.next_page_token
+                elif advanced_scan == 0:
+                    raise EmailPollError("stalled on inbox page without progress")
+                continue
+            # Scan reached its final page without completing cleanly (e.g. an
+            # earlier run deferred a message and the API has now reset the
+            # cursor to page 1). If THIS run saw zero failures and has not
+            # already restarted once, run a fresh pass from page 1 to recover
+            # the earlier deferral; otherwise stop cleanly with error.
+            if scan_clean and not restarted_scan:
+                restarted_scan = True
+                seen_tokens.clear()
+                last_token = None
+                continue
+            report.error = "inbox scan completed with deferred or failed inspections"
+            break
         else:
             report.error = "max-batches reached before inbox drained"
     except EmailPollError as exc:

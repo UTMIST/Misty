@@ -2,7 +2,7 @@ from typing import Literal
 from uuid import UUID
 
 from anyio import from_thread
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 
 from contracts.directory import DirectoryClient
@@ -88,14 +88,19 @@ def release_email_poll_run(
 @router.post("/poll", response_model=EmailPollResult)
 def poll_email_submissions(
     request: Request,
+    response: Response,
     limit: int = Query(default=25, ge=1, le=100),
     max_pages: int = Query(default=5, ge=1, le=20),
     page_token: str | None = Query(default=None, min_length=1, max_length=4096),
     advance_watermark: bool = Query(default=True),
+    run_id: UUID | None = Query(default=None),
     actor: str = Depends(get_actor),
     _: AuthedKey = Depends(require_scope("emails:write")),
     service: EmailSubmissions = Depends(get_email_service),
 ) -> EmailPollResult:
+    completion_headers = (
+        {"X-Misty-Email-Poll-Completed": str(run_id)} if run_id is not None else None
+    )
     try:
         result = service.poll(
             limit=limit,
@@ -110,7 +115,10 @@ def poll_email_submissions(
         raise HTTPException(
             status_code=code,
             detail={"code": exc.code, "uncertain": exc.uncertain},
+            headers=completion_headers,
         ) from None
+    if run_id is not None:
+        response.headers["X-Misty-Email-Poll-Completed"] = str(run_id)
     request.state.audit_extra = {
         "accepted": result.accepted,
         "duplicates": result.duplicates,

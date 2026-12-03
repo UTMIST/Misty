@@ -1,7 +1,7 @@
 """Durable forwarded-email submissions, inbox watermark, poller guard and send quotas.
 
-Revision ID: 019
-Revises: 018
+Revision ID: 022
+Revises: 021
 Create Date: 2026-11-27
 """
 
@@ -9,8 +9,8 @@ from alembic import op
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
-revision = "019"
-down_revision = "018"
+revision = "022"
+down_revision = "021"
 branch_labels = None
 depends_on = None
 
@@ -41,6 +41,12 @@ def upgrade() -> None:
             sa.Boolean(),
             nullable=False,
             server_default=sa.text("false"),
+        ),
+        sa.Column(
+            "scan_deferred_ids",
+            postgresql.ARRAY(sa.Text()),
+            nullable=False,
+            server_default=sa.text("ARRAY[]::text[]"),
         ),
         sa.Column(
             "updated_at",

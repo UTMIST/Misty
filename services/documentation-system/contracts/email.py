@@ -159,6 +159,7 @@ class EmailInboxState(StrictModel):
     scan_started_at: AwareDatetime | None = None
     scan_page_token: str | None = Field(default=None, min_length=1, max_length=4096)
     scan_had_failures: bool = False
+    scan_deferred_ids: list[str] = Field(default_factory=list)
 
 
 class EmailPollResult(StrictModel):
@@ -178,6 +179,7 @@ class EmailPollResult(StrictModel):
     receipts_failed: int = Field(default=0, strict=True, ge=0)
     expired_cleaned: int = Field(default=0, strict=True, ge=0)
     complete: bool = True
+    has_more: bool = False
     next_page_token: str | None = Field(default=None, min_length=1, max_length=4096)
 
 

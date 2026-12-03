@@ -687,3 +687,55 @@ class EmailSubmissionCases:
         gmail.fail_send = None
         svc.retry_due_notifications(limit=1, actor="email-poller")
         assert len(svc.storage.list_due_email_submission_ids(now=clock(), limit=10)) == 1
+
+    def test_rejected_persisted_page_token_restarts_from_pinned_boundary_with_dedup(
+        self, email_flow
+    ):
+        from contracts.email import EmailInboxState
+
+        svc, gmail, _, clock = email_flow
+        t0 = clock()
+        for idx in range(2):
+            gmail.add(
+                make_candidate(
+                    f"msg_tok_{idx}",
+                    thread_id=f"thr_tok_{idx}",
+                    sender="alice@utmist.ca",
+                    outer_message_id=f"<tok-{idx}@utmist.ca>",
+                    received_at=t0 - timedelta(hours=1),
+                )
+            )
+        # Mark msg_tok_0 already processed and persist a stale/rejected Gmail page_token.
+        svc.storage.record_processed_email_message(
+            MAILBOX, "msg_tok_0", outcome="accepted", processed_at=t0
+        )
+        pinned_after = t0 - timedelta(hours=24)
+        svc.storage.save_email_inbox_state(
+            EmailInboxState(
+                mailbox_identity=MAILBOX,
+                watermark_at=pinned_after,
+                scan_after_at=pinned_after,
+                scan_started_at=t0,
+                scan_page_token="expired_gmail_tok",
+                scan_had_failures=False,
+            ),
+            actor="email-poller",
+        )
+
+        orig_list = gmail.list_messages
+
+        def reject_stale_token(*, after_epoch_s, page_token, page_size):
+            if page_token == "expired_gmail_tok":
+                raise GmailError("gmail_400", uncertain=False)
+            return orig_list(
+                after_epoch_s=after_epoch_s, page_token=page_token, page_size=page_size
+            )
+
+        gmail.list_messages = reject_stale_token  # type: ignore[method-assign]
+
+        res = svc.poll(actor="email-poller")
+        assert res.complete is True
+        assert res.accepted == 1  # msg_tok_1 accepted; msg_tok_0 deduplicated!
+        assert svc.storage.is_email_message_processed(MAILBOX, "msg_tok_1")
+        state = svc.storage.get_email_inbox_state(MAILBOX)
+        assert state is not None and state.scan_page_token is None
