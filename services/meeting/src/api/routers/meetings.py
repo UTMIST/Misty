@@ -17,6 +17,8 @@ Connect
   as the very first message. If that message is missing, malformed, or the
   key fails validation, the socket is closed immediately with WS close code
   ``1008`` (policy violation) before any audio is processed.
+- The first auth frame can include ``"request_ready": true`` to receive a
+  ``session_ready`` text frame after registration, before queued audio is consumed.
 - ``guild_id`` (query param, optional): passed straight through to
   ``SessionRegistry.create``. If omitted, ``session_id`` is used as the
   guild_id (explicit fallback -- this task does not implement sourcing
@@ -140,11 +142,10 @@ def _valid_session_id(session_id: str) -> bool:
 def _discard(session, session_id: str, why: str) -> None:
     """Lightweight teardown, never allowed to raise out of a teardown path."""
     try:
-        session.discard()
+        if session.discard():
+            _logger.warning("session %s discarded (%s)", session_id, why)
     except Exception as e:  # noqa: BLE001 - log, don't crash teardown
         _logger.warning("ws disconnect teardown failed for %s: %s", session_id, e)
-    else:
-        _logger.info("session %s discarded (%s)", session_id, why)
 
 
 async def _discard_after_grace(registry, session, session_id: str, grace_s: float) -> None:
@@ -157,14 +158,8 @@ async def _discard_after_grace(registry, session, session_id: str, grace_s: floa
     session and this wakes up to find nothing to do.
     """
     await asyncio.sleep(grace_s)
-    if registry.get(session_id) is None:
-        return  # POST /stop claimed it inside the window -- nothing to discard
-    _logger.warning(
-        "session %s: no POST /stop within the %ss disconnect grace period; "
-        "discarding the transcript",
-        session_id,
-        grace_s,
-    )
+    if registry.get(session_id) is not session:
+        return
     _discard(session, session_id, "grace period expired")
 
 
@@ -329,6 +324,7 @@ async def stream_meeting(
         await websocket.close(code=1008)
         return
 
+    request_ready = False
     if key is not None:
         # Auth-at-handshake path: reject before accept() so a bad key never
         # gets a full WS connection.
@@ -345,6 +341,7 @@ async def stream_meeting(
             payload = json.loads(first)
             if isinstance(payload, dict):
                 resolved_key = payload.get("key")
+                request_ready = payload.get("request_ready") is True
         except WebSocketDisconnect:
             return
         except Exception:  # noqa: BLE001 - any failure to get a valid text key
@@ -370,6 +367,8 @@ async def stream_meeting(
     close_code: int | None = None
 
     try:
+        if request_ready:
+            await websocket.send_text("session_ready")
         while True:
             message = await websocket.receive()
             if message["type"] == "websocket.disconnect":

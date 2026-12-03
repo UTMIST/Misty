@@ -16,6 +16,8 @@ from uuid import uuid4
 import httpx
 from pydantic import AnyHttpUrl, BaseModel, Field, SecretStr, TypeAdapter, ValidationError
 
+from platform_auth.telemetry import span, trace_headers
+
 from contracts.meeting import MeetingRetryResult
 
 DEFAULT_BASE_URL = "http://localhost:8001"
@@ -54,6 +56,7 @@ class Report:
     meeting_index_failed: int = 0
     meeting_cleanup_failed: int = 0
     drained: bool = False
+    batch_limit_reached: bool = False
     budget_exhausted: bool = False
     error: str = ""
 
@@ -87,7 +90,7 @@ class DocsApiClient:
             response = self._client.request(
                 method,
                 f"{self._base_url}{path}",
-                headers={"X-API-Key": self._api_key.get_secret_value()},
+                headers={"X-API-Key": self._api_key.get_secret_value(), **trace_headers()},
                 params=params,
                 timeout=timeout,
                 follow_redirects=False,
@@ -238,6 +241,7 @@ def run_refresh(
             if batch.attempted < batch_size:
                 report.drained = True
                 return report
+        report.batch_limit_reached = True
         report.error = "batch budget exhausted before the queue was drained"
     except RefreshError as exc:
         report.error = str(exc)
@@ -270,6 +274,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    with span("catalog.refresh", service="documentation-system", traffic="background") as call:
+        return _run(args, call)
+
+
+def _run(args, call):
     started = time.monotonic()
     report = Report()
     monitor_failed = False
@@ -337,6 +346,7 @@ def main(argv: list[str] | None = None) -> int:
                         if meetings.attempted < args.batch_size:
                             break
                     else:
+                        report.batch_limit_reached = True
                         raise RefreshError("meeting retry batch limit exhausted")
             except RefreshError as exc:
                 report.error = str(exc)
@@ -363,6 +373,16 @@ def main(argv: list[str] | None = None) -> int:
     if monitor_failed:
         report.error = report.error or "monitor delivery failed"
     code = report.exit_code
+    if code:
+        incomplete = (report.batch_limit_reached or report.budget_exhausted) and not monitor_failed
+        if report.budget_exhausted and guard_acquired and not guard_released:
+            incomplete = False
+        call.outcome("incomplete" if incomplete else "failed")
+    else:
+        call.outcome("gaps" if report.has_warnings else "drained")
+    call.measure("attempted", report.attempted)
+    call.measure("item_failed", report.failed)
+    call.measure("index_failed", report.index_failed)
     outcome = (
         "failed" if code else "completed_with_warnings" if report.has_warnings else "completed"
     )

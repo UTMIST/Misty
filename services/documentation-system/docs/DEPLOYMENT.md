@@ -48,6 +48,7 @@ All configuration is env-driven (`src/config.py`, loaded from the process enviro
 | `LLM_BASE_URL` | `llm_base_url` | `http://localhost:8002` | Platform LLM `/embed` endpoint host. |
 | `LLM_API_KEY` | `llm_api_key` | empty | Secret `embed`-scoped LLM key; missing key keeps catalog operations available but search returns 503. |
 | `SEARCH_EMBED_MODEL` | `search_embed_model` | `openai-embed-3-small` | Query model alias; also supports `openai-embed-3-large`, both at 1536 dimensions. |
+| `SEARCH_OUTCOME_AUDIT_ENABLED` | `search_outcome_audit_enabled` | `false` | Include the search outcome in the existing audit line. |
 | `SEARCH_MIN_COSINE` | `search_min_cosine` | `0.3` | Absolute vector floor in `(0,1]`; complete keyword matches qualify independently. |
 | `EMBED_MODEL` | `embed_model` | unset | Re-embed target alias. Unset (or equal to `SEARCH_EMBED_MODEL`) in normal operation. While it names another model, indexing also builds that model's chunk set beside the served one; see [Re-embedding after a model change](#re-embedding-after-a-model-change-209). |
 | `EMBED_MAX_REQUEST_CHARS` | `embed_max_request_chars` | `400000` | Characters per indexing `/embed` request. Keep at or below the llm service's own limit. |
@@ -185,6 +186,8 @@ Migration history:
   Downgrading to `016` refuses if any document has multiple models: first finish
   the [model cleanup](#re-embedding-after-a-model-change-209), stop indexing writers,
   and verify that every doc has at most one model. The downgrade preserves that set.
+- **`021_meeting_trace_traffic`** adds the private traffic class for recording recovery. Previously accepted records keep a null class. Downgrade drops this field and preserves the meeting and its span reference.
+- **`020_meeting_trace_context`** adds a nullable internal span reference. The recovery worker can link a later save to its original acceptance for up to 30 days. Existing rows have no reference. The retry job clears expired references within its per-run record limit. Read and recovery paths stop using each reference at expiry even if cleanup is pending. Downgrade drops only this column.
 - **`018_google_source_urls`** — replaces existing Drive file display URLs with native
   Docs/Sheets/Slides editor links, or `/view` links for `gdrive`. Only recognized Drive
   URLs matching the file identity in `url_normalized` qualify, including retired rows.
@@ -626,7 +629,10 @@ ping also exits `2`; confirmed completion of all enabled queues still releases
 the guard. `drained` records document-queue completion; a subsequent meeting API
 failure can leave it `true` while retaining the guard.
 `budget_exhausted=true` identifies a time-budget stop, and `guard_released=true`
-confirms acknowledged deletion of this runner's guard. Budget exhaustion still
+confirms acknowledged deletion of this runner's guard. `batch_limit_reached=true`
+identifies a document or meeting queue that returned a full final batch. Both
+budget stops emit `incomplete` workflow telemetry. A failed heartbeat or
+failed guard release takes precedence and emits `failed`. Time-budget exhaustion still
 exits `2` and sends a failure heartbeat, but attempts guard release even if an API
 request is still finishing or heartbeat delivery failed. Earlier HTTP timeouts,
 other HTTP/response errors and batch-limit exhaustion retain the guard.
@@ -878,7 +884,14 @@ continues hourly for terminal records; investigate `reconcile_failed` and
 `removal_pending` by meeting ID. A Google 404 cannot confirm permanent deletion,
 so `delete_unconfirmed` remains pending for admin investigation. Cleanup retries
 pending `google_deletions` IDs even when the owner listing is empty, and the runner
-continues to report cleanup failure until acknowledgement. Historical confirmed
+continues to report cleanup failure until the connector returns its explicit
+`deleted` receipt. A malformed create receipt retains the create lease until
+reconciliation can search for the attempted document. At the attempt limit, an expired
+create lease still permits a tag search and adoption. If a recovery search consumes
+the last attempt and fails, the runner keeps the create uncertain and searches again;
+a complete search with no eligible document marks the save failed. No new Doc is
+created by this recovery pass. An already committed canonical ID resumes sharing
+and cataloging even when the worker lost the database acknowledgment. Historical confirmed
 and pending IDs are also purged from the catalog when removal runs; old tombstones
 are repaired by their recurring reconciliation. After seven days in failed state,
 the pending transcript is cleared; the Discord PDF is the
@@ -897,3 +910,78 @@ remain the admin's responsibility; automatic Discord cleanup is outside #223.
 The bot's [link delivery runbook](../../../discord-bot/docs/meeting-delivery.md)
 describes saved-message receipts and recovery. Never log record
 payloads or credentials. See the [platform rollout](../../../docs/RAILWAY-DEPLOYMENT.md#meeting-record-persistence).
+
+## Weekly transcription vocabulary candidates
+
+After migration 019, run `doc-vocabulary` inside the documentation-system image
+for a manual staging check. From a workspace checkout use
+`uv --directory services/documentation-system --project . run python -m src.vocabulary`.
+The job uses that environment's docs `DATABASE_URL` and `SEARCH_EMBED_MODEL`.
+Run it only as an operator already authorized to read the full catalog.
+The image includes pinned SCOWL American, British and Canadian English lists
+(Debian `2020.12.07-2`, notices under `/usr/share/doc/scowl/`) and the
+[CSpell software and computing lists](https://github.com/streetsidesoftware/cspell-dicts/tree/498d2b4fe97816860beae66463131fd59be9d133/dictionaries/software-terms)
+(MIT, notice under `/usr/share/misty-vocabulary/`). For a local run outside the
+image supply UTF-8 files with `--english PATH` and `--technical PATH` (repeat
+each flag for multiple files). The optional `--exceptions PATH` list keeps
+whole terms that the dictionaries would remove. Files have one term per line
+and may contain blank lines and full-line `#` comments. The job records hashes
+of the effective lists and the ranking rule version.
+
+After migration 019 is deployed and the first restricted report is verified,
+create one dedicated staging service named `doc-vocabulary` in the Railway dashboard.
+Connect repository
+`UTMIST/Misty`, branch `staging`, and keep the root directory `/`. Set
+`RAILWAY_DOCKERFILE_PATH=/services/documentation-system/Dockerfile` and leave the
+Railway config file setting blank. Set one replica, no HTTP healthcheck, no
+pre-deploy command, and no automatic restart. The catalog service owns migrations.
+
+Use the staging catalog database and served model. Set the worker's
+`DATABASE_URL` as a [sealed Railway variable](https://docs.railway.com/variables#sealed-variables)
+so Railway omits it from PR environment copies. Create the worker login with
+[SQL on the staging Neon branch](https://neon.com/docs/manage/roles#manage-roles-with-sql)
+without `neon_superuser`. Grant database `CONNECT`, schema `USAGE`, `SELECT` on
+`doc_chunks`, and `SELECT` and `INSERT` on `vocabulary_runs`. Exclude this
+staging-only worker when cloning services into the persistent `dev` environment. No provider keys, public
+domain, or extra volume is required.
+
+Use this start command. It checks Railway's environment name before touching
+the database, even if the worker is copied into a PR preview.
+
+```sh
+sh -c 'if [ "${RAILWAY_ENVIRONMENT_NAME:-}" = staging ]; then exec doc-vocabulary; fi'
+```
+
+Set the staging cron to Mondays at 07:00 UTC (`0 7 * * 1`). Verify the deployed
+revision, start command, and schedule. Pause the cron to disable the job.
+See [Railway cron jobs](https://docs.railway.com/cron-jobs)
+and [provided variables](https://docs.railway.com/variables/reference).
+
+Monitor the command's exit status and aggregate completion counts, and check for a
+successful row each week. A duplicate trigger in the same UTC week exits
+successfully without replacing its result. An overlap or failure returns nonzero.
+For `reason=incomplete_model_coverage`, check that the worker uses the catalog's
+served model and that every document with stored chunks has that model's set.
+Retry an interrupted staging run during the same week with
+[`railway cron run --service doc-vocabulary --environment staging`](https://docs.railway.com/cli/cron#railway-cron-run)
+or the dashboard's Cron Runs tab. If the week has passed, the next successful run
+compares against the last recorded success. Failed attempts leave no candidate
+checkpoint or partial review data.
+
+The restricted `vocabulary_runs` table stores the week, completion time, model,
+chunk snapshot fingerprint, rule versions, selected candidates (key, observed
+spelling, count and rank), added keys and removed keys. Grant access only to the
+authorized review workflow, never to catalog consumers. For operational checks,
+query only status and counts, for example:
+
+```sql
+SELECT week, completed_at, jsonb_array_length(candidates) AS candidates,
+       jsonb_array_length(additions) AS additions, jsonb_array_length(removals) AS removals
+FROM vocabulary_runs ORDER BY week DESC LIMIT 1;
+```
+
+The job has no HTTP endpoint and publishes neither candidate text nor source text.
+It makes no model, AWS, or Drive calls. After human review, the planned Drive
+destination for the approved Transcribe table is
+`Infrastructure/Misty/Vocabulary/vocabulary.txt`. File export and AWS publishing
+are separate work.

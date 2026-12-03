@@ -195,7 +195,7 @@ connectors remains stateless. See [API](API.md#post-discovergoogle) and the
 `contracts/meeting.py` is the injected writer boundary; only
 `src/sources/meeting_google.py` imports Google OAuth/upload clients.
 `src/api/deps.py` wires it separately from read-only source fetching. Each call
-uses a fresh HTTP transport. Its `_execute()` calls `request.execute(num_retries=0)`
+uses a fresh HTTP transport. Its OAuth transport sends mutations through HTTPX with redirects disabled so a lost response cannot replay a Drive write. Its `_execute()` calls `request.execute(num_retries=0)`
 and raises `MeetingWriteError` with an `uncertain` flag; shared ACL-read errors are
 also translated to that writer contract. Do not substitute read-source errors:
 the writer router returns content-free `{code, uncertain}` details, and callers
@@ -205,27 +205,41 @@ is published and retries never replace a human-edited body. See the
 [durable record architecture](../../../docs/MEETING-RECORDING.md#durable-records)
 and [writer API](API.md#meeting-writer-googledocs).
 
+### Recording writer timings
+
+With shared telemetry enabled, the Google meeting writer times a create,
+search or share operation locally. The internal request context ends at
+connectors. A transport failure with an uncertain result is marked ambiguous
+so recording recovery can search for the existing document. Event fields
+contain no Google resource IDs, audience, document content or credentials.
+
+## Managed GitHub team mappings (#405)
+
+See [the HTTP contract, adoption policy and recovery guide](../../team-tracking/docs/GITHUB-TEAMS.md).
+
 ## Gmail forwarding mailbox
 
 `contracts/gmail.py` defines the `GmailMailbox` Protocol; `src/sources/gmail_google.py`
 owns the Google Gmail client and MIME/RFC 8601 parsing, wired in `src/api/deps.py`
 with its own Workspace user OAuth credentials (`gmail.readonly` and `gmail.send`)
 so mailbox access stays isolated from both the read-only Drive service account
-and the `drive.file` meeting writer. Each request builds a fresh `httplib2`
-transport and executes with `num_retries=0`, surfacing `GmailError(code, uncertain)`.
+and the `drive.file` meeting writer. Each request builds a fresh no-retry
+`GmailHttp` transport and executes with `num_retries=0`, surfacing
+`GmailError(code, uncertain)`.
 
 Like `/fetch`, connectors is **not** the directory authorization boundary here:
 it verifies transport-level mail authentication from `mx.google.com` (checking
 only the topmost `Authentication-Results` header to block pre-injected headers,
 requiring a single defect-free RFC 5322 `From:` mailbox, comparing
-organizational domains for relaxed alignment, and enforcing loop and
-`MAX_EMAIL_BYTES` metadata prechecks before downloading raw MIME), prunes
-attachment and `message/*` subtrees before text extraction, and separates the
-forwarder's note from quoted `untrusted_claimed_headers`. `documentation-system`
-resolves whether that authenticated address belongs to an active Misty member,
-owns deduplication and outbound rate limits, and reconciles `uncertain: true`
-reply outcomes via `/google/gmail/receipt-check` (checking `X-Misty-Receipt-ID`
-on the Gmail thread and falling back to a bounded `SENT` metadata scan across
-threads) before retrying a send. FastAPI's `RequestValidationError` handler
-strips submitted `input` values from 422 responses so private email fields are
-never echoed.
+organizational domains via the Mozilla Public Suffix List for relaxed alignment,
+and enforcing loop and `MAX_EMAIL_BYTES` metadata/streamed raw-byte caps before
+parsing MIME), prunes attachment and `message/*` subtrees before text
+extraction, and separates the forwarder's note from quoted
+`untrusted_claimed_headers`. `documentation-system` resolves whether that
+authenticated address belongs to an active Misty member, owns deduplication and
+outbound rate limits, and reconciles `uncertain: true` reply outcomes via
+`/google/gmail/receipt-check` (checking `X-Misty-Receipt-ID` on the Gmail thread
+and falling back to a bounded `SENT` metadata scan across threads) before
+retrying a send. FastAPI's `RequestValidationError` handler strips submitted
+`input` values and redacts caller-supplied extra field names from 422 responses
+so private email fields are never echoed.

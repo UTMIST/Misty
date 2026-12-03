@@ -813,6 +813,57 @@ paths exclude stored chunks from other models. HTTP clients are pooled; calls
 are synchronous worker-thread operations, with timeouts and no retries.
 Dependency errors never trigger broader or keyword-only fallback.
 
+### Search and catalog health
+
+Authorized search emits one platform outcome per request when shared telemetry
+is enabled, independently of the optional search audit field. PostgreSQL computes
+coverage and both ranking branches in one statement. They share the active,
+authorized documents and a grant-expiry instant. The coverage scan touches one
+serving-model chunk header per document and uses the stored content hash. It runs
+only when telemetry or search outcome auditing is enabled. Only a bounded outcome
+leaves the service.
+
+A document with searchable text needs the serving model, dimensions and matching
+body and title hashes. Missing or stale sets are incomplete, including documents
+indexed only by another model. Missing expected content or a legacy set without
+a title hash leaves coverage unverified. A known gap takes precedence. Blank text
+is complete when its serving set is empty. A link-only, fetch-disabled document
+with neither text nor a serving set needs no index. An empty authorized corpus
+is complete. The API preserves any hits even when coverage is incomplete. Only a
+verified complete query with zero hits contributes to the empty-search numerator. Missing channel configuration,
+denials and upstream failures have their own results. Search spans start after
+authentication, with separate observations for early framework rejections and
+cancellations. Completed results are recorded after FastAPI response validation
+and serialization. Cancellation before that boundary produces one cancelled
+search, even if the embedding worker finishes later.
+
+Discovery and source refresh create background spans. Discovery distinguishes a
+clean traversal, gaps, a continuation, and failure, including invalid runner
+settings. Status-only invocations emit no run. Refresh records attempted
+documents, item failures and indexing failures. Only authenticated catalog and
+connector requests receive trace context. External heartbeat endpoints do not.
+
+A successful refresh guard release schedules a best-effort aggregate over active
+Google documents from fetch-enabled sources. The API acknowledges the release
+without waiting for that query. One worker per API process uses a separate
+read-only PostgreSQL connection with a three-second connection timeout and a
+five-second statement timeout. While a query is running, only the latest
+pending release is kept. A superseded read emits an incomplete sample without
+counts. Shutdown discards pending work and lets the active worker close its
+connection. Each sample links to the release request and carries its attested
+traffic class. Counts describe the database when sampled after release; they
+are not a snapshot taken while the refresh guard was held.
+Content freshness uses the stored text's fetch time. Access freshness uses its
+last successful reconciliation, including revocation. Each compares against
+the configured refresh interval. Missing or future timestamps are unknown.
+For searchable text, index currency requires matching content and title hashes
+for the serving model. A missing serving set or a mismatched body hash proves
+the index is stale. A legacy set with a matching body hash and an unknown title
+hash has unknown currency. Missing content also has unknown currency.
+Empty or whitespace-only text is current once the serving model has no chunks;
+leftover serving chunks are stale until the indexer clears them.
+The aggregate query never reads document text into the telemetry stream.
+
 ## SSRF protection in the web fetcher
 
 Ingest fetches caller-supplied URLs, a textbook SSRF sink: unguarded, `POST /docs` would
@@ -951,3 +1002,36 @@ Generation-time decisions/action items/participants remain separate fields;
 readable content follows current Google edits. Google creation is a single HTML
 conversion and later retries never write that body. Audio stays entirely outside
 this persistence boundary. No durable PDF copy is retained by the platform.
+
+### Recording recovery traces
+
+An accepted meeting may carry an internal trace reference. A retry links
+its own span to that exact acceptance, including after a process restart.
+It carries the accepted traffic class through the writer calls. Older rows
+without a trusted class count as background work during recovery.
+The meeting API omits this reference from responses. Older rows, disabled
+collection and references at least 30 days old produce unlinked work. A
+confirmed catalog save follows the storage commit. Indexing has its own
+result, and an ambiguous Google create remains visible after a later retry.
+A worker that loses its reconciliation lease before committing completion
+reports an unknown outcome. The next eligible scan can resume cleanup.
+
+## Weekly transcription vocabulary ranking
+
+The private [vocabulary job](DEPLOYMENT.md#weekly-transcription-vocabulary-candidates)
+scans all stored chunk text for the served embedding model in one database
+snapshot. If any document with stored chunks lacks that model, the job
+leaves the checkpoint open for a retry. If reindexing has yet to replace a set,
+the job ranks the stored set.
+Source offsets join adjacent chunks and remove overlap before tokenization.
+The job matches whole tokens case-insensitively against the pinned dictionaries,
+drops numbers, ordinals and tokens longer than 256 characters, then selects the top
+fifth of distinct remaining terms rounded up, sorted by descending count and ascending
+normalized key. Choose an observed spelling by descending spelling count and then
+lexical order.
+
+A database transaction holds the job lock and commits the fingerprint, rules,
+ranking and membership differences together. A count or rank change alone
+leaves the membership diff empty. Only selected terms are saved, with no copied
+chunks or source excerpts. The catalog's retrieval path and the meeting service
+do not consume this internal table.

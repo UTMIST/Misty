@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { failureOutcome } from './telemetry.js';
 import { checkOnce } from './helperChecks.js';
 
 const ACTION_TTL_MS = 120000;
@@ -49,11 +50,12 @@ export function combineHelperActions(actions) {
           const beforeEffect = new Map();
           await action.check(beforeEffect);
           replies.push({ ...(await action.execute(beforeEffect)), check: action.check });
-        } catch {
+        } catch (error) {
           replies.push({
             // This content-free failure receipt is safe even when authorization
             // was lost. Successful payloads keep their own delivery checks.
             safeFailure: true,
+            failureResult: failureOutcome(error),
             content: `Action ${index + 1} could not be completed. Earlier actions may have completed; remaining actions were not run. Check the current state before asking again.`,
           });
           break;
@@ -68,11 +70,11 @@ export function combineHelperActions(actions) {
 /** Short-lived, user-bound actions. Claim synchronously before any awaited work. */
 export function createHelperActions() {
   const pending = new Map();
-  function prune() {
-    for (const [id, entry] of pending) if (entry.expires <= Date.now()) pending.delete(id);
+  function prune(now = Date.now()) {
+    for (const [id, entry] of pending) if (entry.expires <= now) pending.delete(id);
   }
   return {
-    add(action) {
+    add(action, onClaim) {
       prune();
       if (
         pending.size >= 500 ||
@@ -83,18 +85,21 @@ export function createHelperActions() {
       const token = randomBytes(18).toString('base64url');
       const expires = Date.now() + ACTION_TTL_MS;
       action.setExpiresAt?.(expires);
-      pending.set(token, { action, expires, presented: false });
+      pending.set(token, { action, expires, presented: false, onClaim });
       return token;
     },
     // Reserve before I/O, then start the user's window once the UI is delivered.
     // Reviewing the same token again must never keep it alive indefinitely.
     presented(token, userId) {
-      if (!this.get(token, userId)) return;
+      const now = Date.now();
+      prune(now);
       const entry = pending.get(token);
-      if (entry.presented) return;
+      if (!entry || entry.action.userId !== userId) return false;
+      if (entry.presented) return true;
       entry.presented = true;
-      entry.expires = Date.now() + ACTION_TTL_MS;
+      entry.expires = now + ACTION_TTL_MS;
       entry.action.setExpiresAt?.(entry.expires);
+      return true;
     },
     get(token, userId) {
       prune();
@@ -103,7 +108,11 @@ export function createHelperActions() {
     },
     take(token, userId) {
       const action = this.get(token, userId);
-      if (action) pending.delete(token);
+      if (action) {
+        const { onClaim } = pending.get(token);
+        pending.delete(token);
+        onClaim?.();
+      }
       return action;
     },
   };

@@ -65,12 +65,13 @@ def create_app() -> FastAPI:
             content={"detail": jsonable_encoder(_sanitize_validation_errors(exc.errors()))},
         )
 
-    from src.api.routers import discovery, fetch as fetch_router, gmail, meeting
+    from src.api.routers import discovery, fetch as fetch_router, github_teams, gmail, meeting
 
     app.include_router(fetch_router.router)
     app.include_router(discovery.router)
     app.include_router(meeting.router)
     app.include_router(gmail.router)
+    app.include_router(github_teams.router)
 
     @app.get("/health")
     def health() -> dict[str, str]:
