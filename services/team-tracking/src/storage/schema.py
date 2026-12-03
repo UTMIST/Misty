@@ -185,6 +185,8 @@ team_google_groups = Table(
     Column("status", Text, nullable=False),
     Column("last_error", Text, nullable=True),
     Column("last_synced_at", DateTime(timezone=True), nullable=True),
+    Column("rejected_additions", ARRAY(Text), nullable=False, server_default=text("'{}'")),
+    Column("roster_checked_at", DateTime(timezone=True), nullable=True),
     Column("pending_changes", JSONB, nullable=False, server_default=text("'[]'::jsonb")),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
     Column("updated_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
@@ -216,4 +218,29 @@ team_github_mappings = Table(
     CheckConstraint(
         "status IN ('pending', 'retryable', 'active', 'inactive')", name="ck_github_mapping_status"
     ),
+)
+
+
+verified_github_identities = Table(
+    "verified_github_identities",
+    metadata,
+    Column(
+        "generation",
+        UUID(as_uuid=True),
+        nullable=False,
+        server_default=text("'00000000-0000-0000-0000-000000000000'::uuid"),
+    ),
+    Column("person_id", UUID(as_uuid=True), ForeignKey("people.id"), primary_key=True),
+    Column("github_id", Text, nullable=True, unique=True),
+    Column("login", Text, nullable=True),
+    Column("verified_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
+    Column("updated_by", Text, nullable=False),
+)
+
+
+retired_github_generations = Table(
+    "retired_github_generations",
+    metadata,
+    Column("person_id", UUID(as_uuid=True), ForeignKey("people.id"), primary_key=True),
+    Column("generation", UUID(as_uuid=True), primary_key=True),
 )

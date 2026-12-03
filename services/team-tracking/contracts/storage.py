@@ -1,3 +1,4 @@
+from contracts.github_identity import VerifiedGitHubIdentity
 from contextlib import AbstractContextManager
 from datetime import date, datetime
 from typing import Protocol
@@ -256,10 +257,13 @@ class StorageAdapter(Protocol):
         last_synced_at: datetime | None,
         actor: str,
         pending_changes: list[PendingGroupChange] | None = None,
+        rejected_additions: list[str] | None = None,
     ) -> TeamGoogleGroup:
         """Insert or overwrite the team's row; every field is replaced as given.
         Omitted pending_changes means an empty list. Persist before each Google
         membership write, and retain unresolved writes across sync attempts.
+        Only a roster readback with known rejected adds sets rejected_additions;
+        bind it to this update and clear it on every other write.
         Raises ValueError('team_id not found') for an unknown team."""
         ...
 
@@ -298,4 +302,27 @@ class StorageAdapter(Protocol):
 
     def deactivate_github_mapping(self, team_id: UUID, *, actor: str) -> GitHubTeamMapping | None:
         """Soft-disable and increment version; never delete a GitHub team."""
+        ...
+
+    def get_verified_github(self, person_id: UUID) -> VerifiedGitHubIdentity | None:
+        """Verified links only, never legacy username identifiers; inactive people return None."""
+        ...
+
+    def set_verified_github(
+        self,
+        person_id: UUID,
+        discord_id: str,
+        github_id: int,
+        login: str,
+        *,
+        generation: UUID,
+        actor: str,
+    ) -> VerifiedGitHubIdentity:
+        """Active person and current Discord link must match. Duplicate accounts conflict.
+        Reconnect may update login for same numeric ID; switching requires unlink first.
+        """
+        ...
+
+    def unlink_verified_github(self, person_id: UUID, *, generation: UUID, actor: str) -> None:
+        """Clear only the matching generation; retain the audited row. Stale deletes are no-ops."""
         ...

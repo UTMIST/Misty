@@ -51,7 +51,7 @@ uv --directory services/connectors --project . run python -m src.mint_key \
 - **stdout** — the plaintext key, shown **once**. Set it as documentation-system's `CONNECTORS_API_KEY`.
 - **stderr** — the JSON object. Append it to connectors' `CONSUMER_KEYS` array.
 
-Then redeploy connectors. **Revoking is the same operation in reverse**: drop the entry from `CONSUMER_KEYS` and redeploy. There is no revoke command, because there is no database.
+Then redeploy connectors. **Revoking is the same operation in reverse**: drop the entry from `CONSUMER_KEYS` and redeploy. There is no API-key revoke command, because API keys are config-seeded.
 
 Verify the token starts with `connectors_`.
 The directory-pinned module form is required for shared `src` imports;
@@ -140,6 +140,10 @@ See the [platform rollout](../../../docs/RAILWAY-DEPLOYMENT.md#meeting-record-pe
 Google's [upload/conversion guide](https://developers.google.com/workspace/drive/api/guides/manage-uploads)
 and [permission inheritance guide](https://developers.google.com/workspace/drive/api/guides/manage-sharing)
 explain the two boundaries enforced here.
+
+## Verified GitHub accounts (#406)
+
+See [the identity/OAuth contract and operations guide](GITHUB-LINKING.md).
 
 ## Managed GitHub team mappings (#405)
 
