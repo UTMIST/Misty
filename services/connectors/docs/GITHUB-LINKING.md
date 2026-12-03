@@ -152,8 +152,9 @@ reconnect or an OAuth exchange that did not reach durable storage. A confirmed
 single-token revocation clears only that token's outcome. If confirmation
 expires, connectors discards the tokens and saves the pending outcome. A later unlink still tells the member to
 revoke manually. The bot explains this privately. Revoke the App authorization
-through GitHub settings if needed. Removed credentials are
-not retained in plaintext as a retry queue.
+through GitHub settings if needed. If the member already removed Misty there,
+the manual step is complete even if the saved outcome still reports pending.
+Removed credentials are not retained in plaintext as a retry queue.
 
 For normal key rotation, stop linking, back up, decrypt/re-encrypt every vault
 record with old/new keys using a controlled offline operation, then switch the

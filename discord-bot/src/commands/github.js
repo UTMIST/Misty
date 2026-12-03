@@ -52,7 +52,7 @@ export default defineCommand({
       if (result.remote_revocation === 'pending') {
         return {
           content:
-            'Misty has unlinked your account. GitHub revocation could not be confirmed; revoke Misty in your GitHub settings.',
+            'Misty has unlinked your account. GitHub revocation could not be confirmed; revoke Misty in your GitHub settings. If you already removed Misty there, you have completed this step.',
           ephemeral: true,
         };
       }

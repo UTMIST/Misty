@@ -7,6 +7,10 @@ export function createGithubLinkClient({ baseUrl, apiKey, fetchImpl }) {
     headers: { 'X-API-Key': apiKey, 'Content-Type': 'application/json' },
     fetchImpl,
     timeoutMs: 20000,
+    async consumeResponse(response, parseJson) {
+      if (!response.ok) throw new Error('GitHub linking unavailable; check status or reconnect');
+      return parseJson(response);
+    },
     networkError: () => new Error('GitHub linking unavailable'),
     parseError: () => new Error('GitHub linking unavailable'),
   });
@@ -14,7 +18,7 @@ export function createGithubLinkClient({ baseUrl, apiKey, fetchImpl }) {
     async request(action, personId, discordId, confirmationCode) {
       if (!['start', 'confirm', 'status', 'unlink'].includes(action))
         throw new Error('Invalid link action');
-      const response = await http.send(`/github/oauth/${action}`, {
+      const result = await http.send(`/github/oauth/${action}`, {
         method: 'POST',
         redirect: 'error',
         body: JSON.stringify({
@@ -23,8 +27,6 @@ export function createGithubLinkClient({ baseUrl, apiKey, fetchImpl }) {
           ...(action === 'confirm' ? { confirmation_code: confirmationCode } : {}),
         }),
       });
-      if (!response.ok) throw new Error('GitHub linking unavailable; check status or reconnect');
-      const result = await http.parseJson(response);
       if (action === 'start') {
         const url = new URL(result.authorize_url);
         if (
