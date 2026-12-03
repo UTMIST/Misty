@@ -581,3 +581,59 @@ def test_expired_confirmation_keeps_revocation_pending_for_later_unlink(
     assert reopened.status(person, "123") == expected
     assert reopened.unlink(person, "123") == expected
     assert attempted_revocations == []
+
+
+def test_unlink_keeps_pending_when_reconnect_replaces_unrevoked_token(system, monkeypatch):
+    service, provider, directory, now, path, key = system
+    person = str(uuid4())
+    issued = []
+    revoked = []
+    exchange = provider.exchange
+
+    def issue_distinct_token(code, verifier):
+        tokens = exchange(code, verifier)
+        token = f"access-{len(issued) + 1}"
+        issued.append(token)
+        return {**tokens, "access_token": token}
+
+    monkeypatch.setattr(provider, "exchange", issue_distinct_token)
+    monkeypatch.setattr(provider, "revoke", revoked.append)
+    link(service, person)
+    link(service, person)
+
+    reopened = GitHubLinking(GitHubVault(str(path), key), provider, directory, clock=lambda: now[0])
+    expected = {"status": "unlinked", "remote_revocation": "pending"}
+    assert reopened.unlink(person, "123") == expected
+    assert issued == ["access-1", "access-2"]
+    assert revoked == ["access-2"]
+    assert reopened.status(person, "123") == expected
+    assert reopened.unlink(person, "123") == expected
+
+
+def test_unlink_keeps_pending_when_profile_fails_after_token_exchange(system, monkeypatch):
+    service, provider, directory, now, path, key = system
+    person = str(uuid4())
+    revoked = []
+
+    def unavailable(token):
+        assert token == "VERY-SECRET-ACCESS"
+        raise GitHubOAuthError("github_unavailable")
+
+    monkeypatch.setattr(provider, "profile", unavailable)
+    monkeypatch.setattr(provider, "revoke", revoked.append)
+    with pytest.raises(GitHubOAuthError, match="github_unavailable"):
+        service.callback(begin(service, person), "code")
+    assert provider.calls == 1
+    reopened = GitHubLinking(GitHubVault(str(path), key), provider, directory, clock=lambda: now[0])
+    assert reopened.unlink(person, "123") == {"status": "unlinked", "remote_revocation": "pending"}
+    assert not revoked
+
+
+def test_unlink_reports_completion_after_revoking_only_issued_token(system, monkeypatch):
+    service, provider, directory, now, path, key = system
+    person = str(uuid4())
+    revoked = []
+    monkeypatch.setattr(provider, "revoke", revoked.append)
+    link(service, person)
+    assert service.unlink(person, "123") == {"status": "unlinked", "remote_revocation": "complete"}
+    assert revoked == ["VERY-SECRET-ACCESS"]

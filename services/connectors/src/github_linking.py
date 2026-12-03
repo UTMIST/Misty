@@ -74,10 +74,8 @@ class GitHubLinking:
             directory_generations=self._generations(row),
             directory_cleanup_pending=True,
         )
-        if status != "revoked" and (
-            row.get("remote_revocation") == "pending"
-            or row.get("access_token")
-            or row.get("status") == "refreshing"
+        if row.get("remote_revocation") == "pending" or (
+            status != "revoked" and (row.get("access_token") or row.get("status") == "refreshing")
         ):
             # Discarding credentials locally does not establish remote revocation.
             result["remote_revocation"] = "pending"
@@ -172,6 +170,16 @@ class GitHubLinking:
         if not pending or pending["expires_at"] <= self.clock() or not code:
             raise GitHubOAuthError("link_expired_or_consumed")
         person_id, discord_id = pending["person_id"], pending["discord_id"]
+        with self.vault.transaction() as tx:
+            current = tx.get("person:" + person_id)
+            if not current or current["generation"] != pending["generation"]:
+                raise GitHubOAuthError("link_binding_changed")
+            prior_uncertainty = current.get("remote_revocation") == "pending"
+            # An exchange can issue a token even if the response or later steps fail.
+            # Persist uncertainty before sending it. Clear only this exchange's
+            # marker once its token is durably tracked.
+            current["remote_revocation"] = "pending"
+            tx.set("person:" + person_id, current)
         tokens = self.provider.exchange(code, pending["verifier"])
         profile = self.provider.profile(tokens["access_token"])
         with self.vault.transaction() as tx:
@@ -201,24 +209,26 @@ class GitHubLinking:
             self.directory.validate(person_id, discord_id)
             confirmation = secrets.token_urlsafe(24)
             link_generation = str(uuid4())
-            tx.set(
-                "person:" + person_id,
-                dict(
-                    **tokens,
-                    **profile,
-                    discord_id=discord_id,
-                    generation=old["generation"] + 1,
-                    link_generation=link_generation,
-                    directory_generations=list(
-                        dict.fromkeys([*self._generations(old), link_generation])
-                    ),
-                    status="awaiting_confirmation",
-                    previously_verified=self._has_verified_claim(old),
-                    confirmation_digest=hashlib.sha256(confirmation.encode()).hexdigest(),
-                    confirmation_expires_at=self.clock() + 300,
-                    confirmation_attempts=0,
+            prior_access = old.get("access_token")
+            lost_prior_token = prior_access is not None and prior_access != tokens["access_token"]
+            row = dict(
+                **tokens,
+                **profile,
+                discord_id=discord_id,
+                generation=old["generation"] + 1,
+                link_generation=link_generation,
+                directory_generations=list(
+                    dict.fromkeys([*self._generations(old), link_generation])
                 ),
+                status="awaiting_confirmation",
+                previously_verified=self._has_verified_claim(old),
+                confirmation_digest=hashlib.sha256(confirmation.encode()).hexdigest(),
+                confirmation_expires_at=self.clock() + 300,
+                confirmation_attempts=0,
             )
+            if prior_uncertainty or lost_prior_token:
+                row["remote_revocation"] = "pending"
+            tx.set("person:" + person_id, row)
         return {"status": "awaiting_confirmation", "confirmation_code": confirmation}
 
     @serialized
@@ -338,6 +348,7 @@ class GitHubLinking:
         self.directory.validate(person_id, discord_id)
         with self.vault.transaction() as tx:
             old = tx.get("person:" + person_id) or {"generation": 0}
+            prior_uncertainty = old.get("remote_revocation") == "pending"
             terminal = self._terminal(old, "unlinked")
             remote = terminal.get("remote_revocation", "complete")
             terminal["remote_revocation"] = remote
@@ -354,11 +365,13 @@ class GitHubLinking:
                 except GitHubOAuthError:
                     pass  # The persisted pending outcome tells the member to revoke manually.
                 else:
-                    remote = "complete"
-                    with self.vault.transaction() as tx:
-                        row = tx.get("person:" + person_id)
-                        row["remote_revocation"] = remote
-                        tx.set("person:" + person_id, row)
+                    # GitHub confirms revocation of this token only.
+                    if not prior_uncertainty:
+                        remote = "complete"
+                        with self.vault.transaction() as tx:
+                            row = tx.get("person:" + person_id)
+                            row["remote_revocation"] = remote
+                            tx.set("person:" + person_id, row)
         return {"status": "unlinked", "remote_revocation": remote}
 
     @serialized

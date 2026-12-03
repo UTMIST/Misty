@@ -138,8 +138,10 @@ revocation failure after unlink does not restore local credentials. The response
 is `{status: "unlinked", remote_revocation: "pending"}` (including an ambiguous GitHub 404 or 422);
 confirmed revocation uses `"complete"`. Misty saves the pending outcome before
 calling GitHub, so status and repeated unlink requests still report uncertainty
-after a failure or restart. If confirmation expires, connectors discards the
-tokens and saves the pending outcome. A later unlink still tells the member to
+after a failure or restart. The same pending outcome covers tokens discarded by
+reconnect or an OAuth exchange that did not reach durable storage. A confirmed
+single-token revocation clears only that token's outcome. If confirmation
+expires, connectors discards the tokens and saves the pending outcome. A later unlink still tells the member to
 revoke manually. The bot explains this privately. Revoke the App authorization
 through GitHub settings if needed. Removed credentials are
 not retained in plaintext as a retry queue.
