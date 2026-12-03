@@ -174,6 +174,13 @@ That last one is your migration progress bar — as consumers move to DB-issued 
 
 ## Managed Google Groups
 
+> **Schema rollback after GitHub linking.** The Groups downgrade to revision 012
+> below applies only when migration 013 is the database head. Once GitHub
+> migrations 014–016 are applied, keep the schema at its current revision for a
+> Groups-only rollback. Use a compatible API and cron build that reverts Groups
+> behavior while retaining GitHub linking. A downgrade to 012 would drop GitHub
+> identity and retired-generation data.
+
 team-tracking creates a Google Group for each team and keeps its members equal to the team's current membership. How it decides membership, and why, is in [ARCHITECTURE.md](ARCHITECTURE.md#managed-google-groups); the consumer-facing endpoints are in [API.md](API.md#team-google-groups). [Google identity setup (#236)](https://github.com/UTMIST/Misty/issues/236) preserves the setup history.
 
 ### Credentials
@@ -380,6 +387,10 @@ Most of these are only worth the work if a compliance requirement forces them.
 Deletes the retired provider's current-state identity rows before removing its registry row.
 Downgrade restores only the registry entry; it does not undo the data cleanup.
 Use a database backup to recover the previous assignments.
+
+## Verified GitHub accounts (#406)
+
+See [the identity/OAuth contract and operations guide](../../connectors/docs/GITHUB-LINKING.md).
 
 ## Managed GitHub team mappings (#405)
 
