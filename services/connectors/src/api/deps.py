@@ -1,4 +1,5 @@
 from functools import lru_cache
+from threading import Lock
 
 from platform_auth import InMemoryKeyStore, key_store_from_config
 
@@ -82,4 +83,36 @@ def get_github_teams():
         organization_id=s.github_organization_id,
         organization=s.github_organization,
         timeout=s.request_timeout_s,
+    )
+
+
+_github_linking_init_lock = Lock()
+
+
+def get_github_linking():
+    # Serialize cache misses so every request in this worker shares one lifecycle lock.
+    with _github_linking_init_lock:
+        return _github_linking()
+
+
+@lru_cache(maxsize=1)
+def _github_linking():
+    from fastapi import HTTPException
+
+    from src.github_linking import GitHubLinking
+    from src.sources.github_directory import HttpGitHubDirectory
+    from src.sources.github_oauth import GitHubOAuth
+    from src.sources.github_vault import GitHubVault
+
+    s = get_settings()
+    if not s.github_oauth_enabled:
+        raise HTTPException(503, "GitHub linking not configured")
+    return GitHubLinking(
+        GitHubVault(s.github_oauth_vault_path, s.github_oauth_vault_key.get_secret_value()),
+        GitHubOAuth(
+            client_id=s.github_oauth_client_id.get_secret_value(),
+            client_secret=s.github_oauth_client_secret.get_secret_value(),
+            callback_url=s.github_oauth_callback_url,
+        ),
+        HttpGitHubDirectory(s.github_directory_url, s.github_directory_api_key.get_secret_value()),
     )

@@ -3,8 +3,9 @@ name: Sync project board
 on:
   issues:
     types: [opened, edited, closed, reopened, assigned, unassigned, labeled, unlabeled, transferred]
-  pull_request_target:
-    types: [opened, edited, reopened, closed, ready_for_review, converted_to_draft, review_requested, review_request_removed, labeled, unlabeled, synchronize]
+  workflow_run:
+    workflows: [Project board PR events]
+    types: [completed]
   pull_request_review:
     types: [submitted, edited, dismissed]
   schedule:
@@ -62,10 +63,7 @@ jobs:
             const { reconcile } = require('./.github/scripts/project-board.cjs');
             const result = await reconcile({
               github,
-              graphql: (query, variables) => github.graphql(query, {
-                ...variables,
-                headers: { authorization: `token ${process.env.PROJECTS_TOKEN}` },
-              }),
+              graphql: getOctokit(process.env.PROJECTS_TOKEN).graphql,
               ...context.repo,
               dryRun: process.env.DRY_RUN === 'true',
               log: (message) => core.info(message),
