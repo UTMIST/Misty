@@ -16,6 +16,17 @@ export class MeetingQnaError extends MeetingUnavailable {
   }
 }
 
+// Measurement spike (#334). `detail` is the service's own content-free text: a
+// provider error code at most.
+export class SpeechSpikeError extends MeetingUnavailable {
+  constructor(status, detail = '') {
+    super(`Speech spike failed (${status})`);
+    this.name = 'SpeechSpikeError';
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
 function validQnaResponse(data) {
   return (
     data &&
@@ -290,5 +301,48 @@ export function createMeetingClient({
     }
   }
 
-  return { encodeFrame, openStream, getTranscript, stop, qna };
+  // Measurement spike (#334): one FIXED synthetic sentence, chosen by index,
+  // as Ogg Opus bytes plus the service's content-free timing headers.
+  async function speechSpike({ sentence, engine }) {
+    let resp;
+    try {
+      resp = await http.send('/spike/speech', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sentence, engine }),
+      });
+    } catch {
+      throw new SpeechSpikeError(503);
+    }
+    if (!resp.ok) {
+      const detail = await resp
+        .json()
+        .then((body) => body?.detail)
+        .catch(() => null);
+      throw new SpeechSpikeError(
+        resp.status,
+        typeof detail === 'string' && /^[\w .:-]{1,120}$/.test(detail) ? detail : '',
+      );
+    }
+    const number = (name) => {
+      const raw = resp.headers.get(name);
+      return raw !== null && /^\d{1,9}$/.test(raw) ? Number(raw) : null;
+    };
+    const packetUs = (resp.headers.get('x-speech-packet-us') ?? '')
+      .split(',')
+      .filter((part) => /^\d{1,9}$/.test(part))
+      .map(Number);
+    return {
+      audio: Buffer.from(await resp.arrayBuffer()),
+      firstByteMs: number('x-speech-first-byte-ms'),
+      totalMs: number('x-speech-total-ms'),
+      characters: number('x-speech-characters'),
+      audioMs: number('x-speech-audio-ms'),
+      packets: number('x-speech-packets'),
+      packetUs,
+      channels: number('x-speech-channels'),
+    };
+  }
+
+  return { encodeFrame, openStream, getTranscript, stop, qna, speechSpike };
 }
