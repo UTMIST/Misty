@@ -1,3 +1,4 @@
+import { answerPublicRepository } from './publicRepository.js';
 import { createGithubLinkClient } from './clients/githubLinkClient.js';
 import { createDirectoryClient } from './clients/directoryClient.js';
 import { createDocClient } from './clients/docClient.js';
@@ -146,17 +147,27 @@ export function createAppContext(config, { poster, notify, postMeetingLink } = {
       tools: createCommandTools({ appContext }),
     },
   ]);
+  async function authenticate(request, principal) {
+    if (!appContext.helperToolsEnabled || !request?.discordUserId || !principal?.person?.id)
+      return false;
+    const current = await resolvePrincipal(appContext.directory, request.discordUserId);
+    return Boolean(
+      current && current.person.active !== false && current.person.id === principal.person.id,
+    );
+  }
   appContext.toolExecutor = createToolExecutor({
     llmClient,
     registry: appContext.toolRegistry,
-    async authenticate(request, principal) {
-      if (!appContext.helperToolsEnabled || !request?.discordUserId || !principal?.person?.id)
-        return false;
-      const current = await resolvePrincipal(appContext.directory, request.discordUserId);
-      return Boolean(
-        current && current.person.active !== false && current.person.id === principal.person.id,
-      );
-    },
+    authenticate,
   });
+  if (config.githubPublicQaEnabled) {
+    appContext.answerPublicRepository = (args) =>
+      answerPublicRepository({
+        ...args,
+        docClient,
+        llmClient,
+        authenticate,
+      });
+  }
   return appContext;
 }
