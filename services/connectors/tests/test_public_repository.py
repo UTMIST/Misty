@@ -141,6 +141,28 @@ def test_denial_before_mcp(settings):
     assert not mcp.calls
 
 
+@pytest.mark.parametrize("matching_source", [True, False])
+def test_named_branch_prioritizes_source_and_omits_unrelated_files(matching_source):
+    files = {f"docs/a{i}.md": "Unrelated setup notes\n" for i in range(4)}
+    files["src/permissions.py"] = (
+        "def authorize_identity(member): return member.active\n"
+        if matching_source
+        else "def parse_file(path): return path\n"
+    )
+    mcp = FakeMcp(files)
+    request = Selection(repository=REPO, terms=["authorize_identity"], branch="topic/slash")
+
+    evidence = asyncio.run(navigate(mcp, request, "topic/slash", SHA, False))
+
+    assert [name for name, _ in mcp.calls] == ["get_repository_tree"] + ["get_file_contents"] * 4
+    assert mcp.calls[1][1]["path"] == "src/permissions.py"
+    assert [item.path for item in evidence.excerpts] == (
+        ["src/permissions.py"] if matching_source else []
+    )
+    if not matching_source:
+        assert any("No matching lines or paths" in warning for warning in evidence.warnings)
+
+
 def test_branch_only_files_and_revocation_before_file():
     mcp = FakeMcp({"topic/guard #1.py": "verify()\n"})
     adapter, requests = provider(mcp)
@@ -210,7 +232,8 @@ def test_truncation_search_pagination_unverified_content_and_symlink():
 
     result = asyncio.run(navigate(fake, selection(), "main", SHA, True))
     assert not result.excerpts
-    assert len(result.warnings) == 4
+    assert len(result.warnings) == 5
+    assert any("No matching lines or paths" in warning for warning in result.warnings)
 
 
 def test_scope_and_bad_body_fail_before_provider(monkeypatch):

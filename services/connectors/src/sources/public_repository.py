@@ -303,8 +303,16 @@ async def navigate(call, selection, branch, commit, default):
     if len(entries) != len({e["path"] for e in inspected if e["type"] != "tree"}):
         warnings.add("Excluded unsupported, sensitive, generated or oversized paths.")
 
+    symbol_parts = {part for term in terms for part in term.split("_") if len(part) >= 3} - set(
+        terms
+    )
+
     def rank(e):
-        return (e["path"] not in hints, -sum(t in e["path"].lower() for t in terms), e["path"])
+        path = PurePosixPath(e["path"].lower())
+        exact = sum(term in str(path) for term in terms)
+        partial = sum(part in str(path) for part in symbol_parts)
+        prose = path.suffix in {".md", ".rst", ".txt"} or path.name == "readme"
+        return (e["path"] not in hints, -exact, -partial, not default and prose, e["path"])
 
     excerpts = []
     selected = sorted(entries.values(), key=rank)[:max_files]
@@ -318,12 +326,14 @@ async def navigate(call, selection, branch, commit, default):
             if err.args != ("tool_unavailable",):
                 raise
             item = None
-        if item:
+        if item is None:
+            warnings.add("A selected file could not supply a verified UTF-8 excerpt.")
+        elif any(term in item.path.lower() or term in item.text.lower() for term in terms):
             excerpts.append(item)
             if item.first_line > 1 or len(item.text.encode()) + 1 < entry["size"]:
                 warnings.add("Long files are represented by selected lines only.")
-        else:
-            warnings.add("A selected file could not supply a verified UTF-8 excerpt.")
+    if not excerpts:
+        warnings.add("No matching lines or paths were found within the read limit.")
     return Evidence(
         repository=repo, branch=branch, commit=commit, excerpts=excerpts, warnings=sorted(warnings)
     )

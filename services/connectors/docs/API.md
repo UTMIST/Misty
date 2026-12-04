@@ -300,9 +300,12 @@ connector key. Both accept JSON and reject additional fields.
 
 Each excerpt contains `path`, Git `blob` SHA, inclusive one-based
 `first_line` and `last_line`, UTF-8 `text` and a percent-encoded commit URL.
-Search supplies default-branch path hints. The connector intersects them with
-eligible regular blobs in the pinned tree and verifies the returned resource
-URI, size and Git blob hash. A branch lookup uses its full head ref, including
+Search supplies default-branch path hints. On other branches, the connector
+ranks names in the pinned tree by search terms and symbol components, giving
+source files priority over prose on a tie. It verifies the returned resource
+URI, size and Git blob hash and returns excerpts whose path or lines match a
+search term. An empty result means the bounded read found no matching evidence.
+A branch lookup uses its full head ref, including
 slashes. A missing head returns 404 `branch_missing`. Denied or removed access
 returns 403, disabled credentials return 503, and upstream or malformed
 responses return 502. No fallback to REST ingestion or another credential occurs.
