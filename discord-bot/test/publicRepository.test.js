@@ -149,6 +149,41 @@ test('existing single-file document URLs stay in the ordinary helper loop', asyn
   assert.deepEqual(repositoryNames('Compare UTMIST/Alpha and UTMIST/Beta.'), ['alpha', 'beta']);
 });
 
+test('disabled repository Q&A and ordinary document and command requests use the helper', async () => {
+  const helper = {
+    helperToolsEnabled: true,
+    helperService: {
+      async prepare() {
+        return { messages: [{ role: 'user', content: 'request' }] };
+      },
+    },
+    toolExecutor: {
+      async run() {
+        return { outcome: 'answer', content: 'ordinary helper' };
+      },
+    },
+  };
+  const enabled = {
+    ...helper,
+    answerPublicRepository: () => assert.fail('public repository route'),
+  };
+  for (const [app, question] of [
+    [helper, 'How does the guard work in UTMIST/Misty?'],
+    [helper, 'Compare UTMIST/Alpha and UTMIST/Beta'],
+    [enabled, 'Could you find the catalog document about UTMIST/Misty?'],
+    [enabled, 'Please save UTMIST/Misty as a document'],
+    [enabled, '/doc search UTMIST/Misty'],
+  ]) {
+    const reply = await prepareHelperReply(
+      app,
+      [{ role: 'user', text: question }],
+      { person: { id: 'active' } },
+      { kind: 'person' },
+    );
+    assert.equal(reply.content, 'ordinary helper');
+  }
+});
+
 test('publication capacity is finite even when every access check succeeds', async () => {
   const flow = setup();
   const reply = await flow.run();

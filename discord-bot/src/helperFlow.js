@@ -95,19 +95,18 @@ export async function prepareHelperReply(
   // cached document text without a fresh authorized read.
   const safeTurns = turns.filter((turn) => turn.role === 'user');
 
-  const question = safeTurns.at(-1)?.text ?? '';
-  const repositories = repositoryNames(question);
-  if (repositories.length) {
-    if (repositories.length !== 1)
+  if (appContext.answerPublicRepository && toolsAvailable(appContext, context)) {
+    const question = safeTurns.at(-1)?.text ?? '';
+    const repositories = repositoryNames(question);
+    if (repositories.length > 1)
       return { content: 'Please ask about one UTMIST repository at a time.' };
-    if (!toolsAvailable(appContext, context) || !appContext.answerPublicRepository)
-      return { content: 'Public repository Q&A is unavailable here.' };
-    return appContext.answerPublicRepository({
-      name: repositories[0],
-      question,
-      principal,
-      request,
-    });
+    if (repositories.length === 1)
+      return appContext.answerPublicRepository({
+        name: repositories[0],
+        question,
+        principal,
+        request,
+      });
   }
 
   if (!toolsAvailable(appContext, context)) {

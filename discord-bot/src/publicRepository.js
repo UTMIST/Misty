@@ -9,8 +9,13 @@ const INCOMPLETE =
   'I could not verify enough repository evidence to answer. Try a narrower question.';
 const REVOKED = 'I could not confirm continued access to the repository. Please ask again.';
 const repositoryPattern = /(?<![\w/])UTMIST\/([\w.-]{1,100})(?![\w./-])/gi;
+const documentRequest =
+  /^(?:please\s+)?(?:find|search(?: for)?|look up|show(?: me)?|open|list|get)\s+(?:(?:the|a|an|all|any|my)\s+)?(?:catalog\b|(?:documents?|docs?|links?|urls?)\s+(?:about|for|on|from|related to|in)\b)/i;
+const actionRequest = /^(?:please\s+)?(?:\/\w+|save|add|ingest|remove|delete|tag|share)\b/i;
 
 export function repositoryNames(text) {
+  const question = text.trimStart().replace(/^(?:can|could|would) you\s+/i, '');
+  if (documentRequest.test(question) || actionRequest.test(question)) return [];
   const named = [
     ...new Set(
       Array.from(text.matchAll(repositoryPattern), (m) =>
