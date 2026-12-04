@@ -74,7 +74,7 @@ from src.storage.schema import (
 )
 from contracts.email import EmailInboxState, EmailStorageError, EmailSubmission
 from contracts.meeting import MeetingRecord
-from src.storage.email import changed_email_submission
+from src.storage.email import changed_email_submission, email_catalog_values
 from src.storage.meeting import changed, catalog_values
 
 
@@ -742,6 +742,22 @@ class PostgresStorageAdapter:
             )
             return EmailSubmission.model_validate(dict(row)) if row else None
 
+    def get_email_submission_by_google_id(self, document_id: str) -> EmailSubmission | None:
+        with self._engine.connect() as conn:
+            row = (
+                conn.execute(
+                    select(email_submissions).where(
+                        or_(
+                            email_submissions.c.google_document_id == document_id,
+                            email_submissions.c.removed_google_document_ids.any(document_id),
+                        )
+                    )
+                )
+                .mappings()
+                .one_or_none()
+            )
+            return EmailSubmission.model_validate(dict(row)) if row else None
+
     def list_email_submissions(
         self,
         *,
@@ -804,16 +820,27 @@ class PostgresStorageAdapter:
         *,
         actor: str,
         now: datetime | None = None,
+        live_at: datetime | None = None,
     ) -> EmailSubmission | None:
         updated = changed_email_submission(submission, values, actor, now=now)
         try:
             with self._engine.begin() as conn:
+                conditions = (
+                    []
+                    if live_at is None
+                    else [
+                        email_submissions.c.create_lease_until > live_at,
+                        email_submissions.c.create_attempt_id == submission.create_attempt_id,
+                        email_submissions.c.removed_at.is_(None),
+                    ]
+                )
                 row = (
                     conn.execute(
                         update(email_submissions)
                         .where(
                             email_submissions.c.submission_id == submission.submission_id,
                             email_submissions.c.version == submission.version,
+                            *conditions,
                         )
                         .values(
                             **updated.model_dump(mode="python", exclude={"pending_payload"}),
@@ -825,8 +852,176 @@ class PostgresStorageAdapter:
                     .one_or_none()
                 )
                 return EmailSubmission.model_validate(dict(row)) if row else None
+        except IntegrityError as exc:
+            raise ValueError("Google document already linked") from exc
         except SQLAlchemyError as exc:
             raise EmailStorageError(f"email storage write failed ({type(exc).__name__})") from None
+
+    def catalog_email_submission(
+        self, submission: EmailSubmission, result, grants, *, expires_at: datetime, actor: str
+    ) -> bool:
+        with self._engine.begin() as conn:
+            row = (
+                conn.execute(
+                    select(email_submissions)
+                    .where(email_submissions.c.submission_id == submission.submission_id)
+                    .with_for_update()
+                )
+                .mappings()
+                .one_or_none()
+            )
+            if (
+                not row
+                or row["version"] != submission.version
+                or row["removed_at"]
+                or not row["google_document_id"]
+            ):
+                return False
+            current = EmailSubmission.model_validate(dict(row))
+            values, body, digest, now = email_catalog_values(current, result, actor)
+            if not grants:
+                values["content_snapshot"] = None
+            doc_id = values["id"]
+            lock_key = int.from_bytes(
+                sha256(f"google-file:{current.google_document_id}".encode()).digest()[:8],
+                signed=True,
+            )
+            conn.execute(select(func.pg_advisory_xact_lock(lock_key)))
+            existing = self._get_doc_by_google_file_id(conn, current.google_document_id)
+            if existing:
+                if existing.purged_at or not existing.active:
+                    raise ValueError("email catalog identity retired")
+                doc_id = existing.id
+                values.pop("id")
+                values.pop("created_at")
+                values.pop("created_by")
+                conn.execute(update(docs).where(docs.c.id == doc_id).values(**values))
+                for table in (doc_grants, doc_tags):
+                    conn.execute(delete(table).where(table.c.doc_id == doc_id))
+                if not (body and grants):
+                    for table in (doc_content, doc_chunks):
+                        conn.execute(delete(table).where(table.c.doc_id == doc_id))
+            else:
+                conn.execute(insert(docs).values(**values))
+            conn.execute(insert(doc_tags).values(doc_id=doc_id, tag="email"))
+            if body and grants:
+                conn.execute(
+                    pg_insert(doc_content)
+                    .values(
+                        doc_id=doc_id,
+                        content_text=body,
+                        content_hash=digest,
+                        fetched_at=now,
+                        updated_at=now,
+                    )
+                    .on_conflict_do_update(
+                        index_elements=[doc_content.c.doc_id],
+                        set_={
+                            "content_text": body,
+                            "content_hash": digest,
+                            "fetched_at": now,
+                            "updated_at": now,
+                        },
+                    )
+                )
+            for grant in grants:
+                conn.execute(
+                    insert(doc_grants).values(
+                        doc_id=doc_id,
+                        **grant.model_dump(),
+                        origin="google_drive",
+                        created_at=now,
+                        created_by=actor,
+                        expires_at=min(expires_at, grant.source_expires_at)
+                        if grant.source_expires_at
+                        else expires_at,
+                    )
+                )
+            updated = changed_email_submission(
+                current,
+                {
+                    "doc_id": doc_id,
+                    "persistence_status": "saved",
+                    "index_pending": bool(body and grants),
+                    "last_error": None,
+                },
+                actor,
+                now=now,
+            )
+            conn.execute(
+                update(email_submissions)
+                .where(email_submissions.c.submission_id == current.submission_id)
+                .values(
+                    **updated.model_dump(mode="python", exclude={"pending_payload"}),
+                    pending_payload=updated.pending_payload,
+                )
+            )
+            return True
+
+    def purge_email_submission_catalog(
+        self, submission_id: UUID, google_document_ids: list[str], *, actor: str
+    ) -> EmailSubmission:
+        with self._engine.begin() as conn:
+            current = self.get_email_submission(submission_id)
+            if current is None or not current.removed_at:
+                raise ValueError("email removal marker required")
+            identities = (
+                set(current.removed_google_document_ids)
+                | set(google_document_ids)
+                | set(current.google_deletions)
+            )
+            if current.google_document_id:
+                identities.add(current.google_document_id)
+            for file_id in sorted(identities):
+                lock_key = int.from_bytes(
+                    sha256(f"google-file:{file_id}".encode()).digest()[:8], signed=True
+                )
+                conn.execute(select(func.pg_advisory_xact_lock(lock_key)))
+            row = (
+                conn.execute(
+                    select(email_submissions)
+                    .where(email_submissions.c.submission_id == submission_id)
+                    .with_for_update()
+                )
+                .mappings()
+                .one()
+            )
+            current = EmailSubmission.model_validate(dict(row))
+            identities.update(current.removed_google_document_ids)
+            predicates = []
+            if current.doc_id is not None:
+                predicates.append(docs.c.id == current.doc_id)
+            if identities:
+                predicates.extend(
+                    func.substring(docs.c.url_normalized, p).in_(identities)
+                    for p in GOOGLE_ID_PATTERNS
+                )
+            matches = (
+                conn.execute(
+                    select(docs.c.id).where(or_(*predicates)).order_by(docs.c.id).with_for_update()
+                )
+                .scalars()
+                .all()
+                if predicates
+                else []
+            )
+            for doc_id in matches:
+                self._purge_doc(conn, doc_id, actor=actor)
+            if identities != set(current.removed_google_document_ids):
+                current = changed_email_submission(
+                    current,
+                    {"removed_google_document_ids": sorted(identities)},
+                    actor,
+                )
+                conn.execute(
+                    update(email_submissions)
+                    .where(email_submissions.c.submission_id == submission_id)
+                    .values(
+                        **current.model_dump(mode="python", exclude={"pending_payload"}),
+                        pending_payload=current.pending_payload,
+                    )
+                )
+            return current
 
     def reserve_email_outbound_send(
         self,
@@ -882,7 +1077,17 @@ class PostgresStorageAdapter:
             deleted = len(
                 conn.execute(
                     delete(email_submissions)
-                    .where(email_submissions.c.created_at <= retention_cutoff)
+                    .where(
+                        email_submissions.c.created_at <= retention_cutoff,
+                        or_(
+                            email_submissions.c.google_document_id.is_(None),
+                            email_submissions.c.google_deleted_at.is_not(None),
+                        ),
+                        ~func.jsonb_path_exists(
+                            email_submissions.c.google_deletions,
+                            literal_column("'$.* ? (@ == \"pending\")'::jsonpath"),
+                        ),
+                    )
                     .returning(email_submissions.c.submission_id)
                 )
                 .scalars()
@@ -1210,6 +1415,17 @@ class PostgresStorageAdapter:
                 ).first()
                 if removed:
                     raise PurgedDocument("meeting was permanently removed")
+                removed_email = conn.execute(
+                    select(email_submissions.c.submission_id).where(
+                        or_(
+                            email_submissions.c.google_document_id == file_id,
+                            email_submissions.c.removed_google_document_ids.any(file_id),
+                        ),
+                        email_submissions.c.removed_at.is_not(None),
+                    )
+                ).first()
+                if removed_email:
+                    raise PurgedDocument("email submission was permanently removed")
                 if skip_existing_google:
                     existing = self._get_doc_by_google_file_id(conn, file_id)
                     if existing is not None:

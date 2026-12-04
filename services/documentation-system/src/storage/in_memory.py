@@ -32,7 +32,7 @@ from src.retrieval import candidate_limit, fuse, keyword_density, validate_searc
 from src.storage.chunks import validate_chunks_for_content, validate_doc_chunks
 from contracts.email import EmailInboxState, EmailSubmission
 from contracts.meeting import MeetingRecord
-from src.storage.email import changed_email_submission
+from src.storage.email import changed_email_submission, email_catalog_values
 from src.storage.meeting import changed, catalog_values
 
 
@@ -362,6 +362,18 @@ class InMemoryStorageAdapter:
             found = self._email_submissions.get(submission_id)
             return found.model_copy(deep=True) if found else None
 
+    def get_email_submission_by_google_id(self, document_id: str) -> EmailSubmission | None:
+        with self._email_lock:
+            return next(
+                (
+                    s.model_copy(deep=True)
+                    for s in self._email_submissions.values()
+                    if s.google_document_id == document_id
+                    or document_id in s.removed_google_document_ids
+                ),
+                None,
+            )
+
     def list_email_submissions(
         self,
         *,
@@ -410,14 +422,107 @@ class InMemoryStorageAdapter:
         *,
         actor: str,
         now: datetime | None = None,
+        live_at: datetime | None = None,
     ) -> EmailSubmission | None:
         with self._email_lock:
             current = self._email_submissions.get(submission.submission_id)
             if current is None or current.version != submission.version:
                 return None
+            if live_at is not None and (
+                current.removed_at
+                or not current.create_lease_until
+                or current.create_lease_until <= live_at
+                or current.create_attempt_id != submission.create_attempt_id
+            ):
+                return None
             updated = changed_email_submission(current, values, actor, now=now)
+            if updated.google_document_id and any(
+                s.submission_id != updated.submission_id
+                and s.google_document_id == updated.google_document_id
+                for s in self._email_submissions.values()
+            ):
+                raise ValueError("Google document already linked")
             self._email_submissions[submission.submission_id] = updated
             return updated.model_copy(deep=True)
+
+    def catalog_email_submission(
+        self, submission: EmailSubmission, result, grants, *, expires_at: datetime, actor: str
+    ) -> bool:
+        with self._email_lock, self._doc_creation_lock:
+            current = self._email_submissions.get(submission.submission_id)
+            if (
+                not current
+                or current.version != submission.version
+                or current.removed_at
+                or not current.google_document_id
+            ):
+                return False
+            values, body, digest, now = email_catalog_values(current, result, actor)
+            doc_id = values.pop("id")
+            existing = self.get_doc_by_google_file_id(current.google_document_id)
+            if existing:
+                if existing.purged_at or not existing.active:
+                    raise ValueError("email catalog identity retired")
+                doc_id = existing.id
+                values.update(created_at=existing.created_at, created_by=existing.created_by)
+            if not grants:
+                values["content_snapshot"] = None
+            self._docs[doc_id] = Doc(id=doc_id, **values)
+            self._tags[doc_id] = {"email"}
+            self._grants[doc_id] = []
+            if body and grants:
+                self.upsert_doc_content(
+                    doc_id, content_text=body, content_hash=digest, fetched_at=now
+                )
+            else:
+                self._content.pop(doc_id, None)
+                self._chunks.pop(doc_id, None)
+            self.replace_source_grants(
+                doc_id,
+                origin="google_drive",
+                grants=grants,
+                synced_at=now,
+                expires_at=expires_at,
+                actor=actor,
+            )
+            self._email_submissions[current.submission_id] = changed_email_submission(
+                current,
+                {
+                    "doc_id": doc_id,
+                    "persistence_status": "saved",
+                    "index_pending": bool(body and grants),
+                    "last_error": None,
+                },
+                actor,
+                now=now,
+            )
+            return True
+
+    def purge_email_submission_catalog(
+        self, submission_id: UUID, google_document_ids: list[str], *, actor: str
+    ) -> EmailSubmission:
+        with self._email_lock, self._doc_creation_lock:
+            current = self._email_submissions.get(submission_id)
+            if current is None or not current.removed_at:
+                raise ValueError("email removal marker required")
+            identities = (
+                set(current.removed_google_document_ids)
+                | set(google_document_ids)
+                | set(current.google_deletions)
+            )
+            if current.google_document_id:
+                identities.add(current.google_document_id)
+            for doc in list(self._docs.values()):
+                if doc.id == current.doc_id or google_file_id(doc.url_normalized) in identities:
+                    self.purge_doc(doc.id, actor=actor)
+            if identities != set(current.removed_google_document_ids):
+                current = changed_email_submission(
+                    current,
+                    {"removed_google_document_ids": sorted(identities)},
+                    actor,
+                )
+                self._email_submissions[submission_id] = current
+            return current.model_copy(deep=True)
 
     def reserve_email_outbound_send(
         self,
@@ -450,7 +555,11 @@ class InMemoryStorageAdapter:
         cleaned = 0
         with self._email_lock:
             for sid, sub in list(self._email_submissions.items()):
-                if sub.created_at <= retention_cutoff:
+                if (
+                    sub.created_at <= retention_cutoff
+                    and (sub.google_document_id is None or sub.google_deleted_at is not None)
+                    and "pending" not in sub.google_deletions.values()
+                ):
                     del self._email_submissions[sid]
                     cleaned += 1
                     continue
@@ -603,6 +712,9 @@ class InMemoryStorageAdapter:
                 meeting = self.get_meeting_by_google_id(file_id)
                 if meeting and meeting.removed_at:
                     raise PurgedDocument("meeting was permanently removed")
+                email_sub = self.get_email_submission_by_google_id(file_id)
+                if email_sub and email_sub.removed_at:
+                    raise PurgedDocument("email submission was permanently removed")
             if skip_existing_google:
                 existing = self.get_doc_by_google_file_id(file_id)
                 if existing is not None:
