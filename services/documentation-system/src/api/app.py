@@ -42,6 +42,9 @@ def create_app(*, freshness_storage: OpenStorage = open_freshness_storage) -> Fa
 
     from src.api.routers import api_keys, discovery, docs, search, sources, meeting_records
 
+    from src.api.routers import public_repository
+
+    app.include_router(public_repository.router)
     app.include_router(discovery.router)
     app.include_router(docs.router)
     app.include_router(sources.router)

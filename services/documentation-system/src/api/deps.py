@@ -121,3 +121,10 @@ def get_embeddings() -> EmbeddingClient:
         settings.llm_api_key.get_secret_value(),
         settings.search_embed_model,
     )
+
+
+def get_public_repositories():
+    from src.fetch.public_repository import HttpPublicRepositories
+
+    s = get_settings()
+    return HttpPublicRepositories(s.connectors_base_url, s.connectors_api_key.get_secret_value())
