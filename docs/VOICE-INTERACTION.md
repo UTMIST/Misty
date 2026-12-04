@@ -44,8 +44,8 @@ These are facts about the current code, not proposals.
 | --- | --- | --- |
 | Only finalized words leave the Transcribe adapter; partial results are dropped. | [`transcribe.py`](../services/meeting/src/stt/transcribe.py) (`consume`) | No provisional speech exists for turn-taking. |
 | Segments are built on read from a 1.5 s pause and a 5 s cap. | [`sessions.py`](../services/meeting/src/sessions.py) (`words_to_segments`) | A segment is a display unit, not a conversational turn. |
-| Each speaker's stream carries speech frames only; silence is never sent. The adapter notes that Transcribe ends a session after 15 s without audio. | [`transcribe.py`](../services/meeting/src/stt/transcribe.py) (`_pump`), [MEETING-RECORDING.md](MEETING-RECORDING.md#data-flow) | A speaker's last words may stay non-final until they speak again. See [F1](#structural-findings). |
-| The WebSocket carries audio and control from bot to service only; the transcript is polled. | [meeting API](../services/meeting/docs/API.md) | Nothing can push an event to the bot. |
+| Each speaker's stream carries speech frames only; silence is never sent. Transcribe ends such an idle stream with a "no new audio was received" error, which the adapter treats as a normal end and reopens on the next speech. | [`transcribe.py`](../services/meeting/src/stt/transcribe.py) (`consume`), [MEETING-RECORDING.md](MEETING-RECORDING.md#data-flow) | A speaker's last words may stay non-final until they speak again. See [F1](#structural-findings). |
+| The WebSocket carries audio and control from bot to service. The one frame the service sends is an optional `session_ready` text receipt after registration. The transcript is polled. | [meeting API](../services/meeting/docs/API.md) | Service-to-bot frames have a precedent, but no event stream exists. |
 | The bot joins self-muted, has no audio player, and skips itself and bots when capturing. | [`recorder.js`](../discord-bot/src/meeting/recorder.js) | Speaking and recording Misty's speech both need explicit new behaviour. |
 | `llm` `/chat` returns one complete completion. | [LLM API](../services/llm/docs/API.md#post-chat) | Time to first audio includes the whole generation. |
 | Q&A runs on a dedicated bounded runner, away from audio ingestion and `/stop`. | [meeting architecture](../services/meeting/docs/ARCHITECTURE.md#live-meeting-qa) | Voice work needs the same isolation. |
@@ -469,7 +469,9 @@ Two placements are open for the owners to decide:
 ### Event contract
 
 Events are small JSON text frames on the existing session WebSocket, in both
-directions. Shapes are illustrative; the implementing change defines them in
+directions. The service already sends one frame this way, the bare
+`session_ready` text receipt, so the direction is not new. Shapes are
+illustrative; the implementing change defines them in
 the [meeting API](../services/meeting/docs/API.md) and keeps both sides in
 step, as the [wire contract](MEETING-RECORDING.md#the-wire-contract-keep-both-sides-in-lock-step)
 requires.
@@ -490,8 +492,9 @@ Rules:
 - No event carries transcript text, answer text, or audio. The bot fetches
   answer text only when the requester runs `/voice answer`, and fetches audio per
   sentence.
-- An older bot ignores the new frames, and a service without voice sends none.
-  Voice is off unless both sides support it.
+- The bot acts only on frames it recognizes, so an older bot ignores the new
+  ones, and a service without voice sends none. Voice is off unless both sides
+  support it.
 - Malformed or unknown frames are skipped, never fatal, in line with the
   existing protocol guidance.
 - The service is the record's authority; the bot is playback's authority.
@@ -572,14 +575,67 @@ already proposed in the
 
 | Step | What it settles | Needs |
 | --- | --- | --- |
-| M1. Trailing finalization | F1. One speaker says a scripted sentence, then stays silent for 20 s. Record the time from last speech to the final words appearing, ten times. Repeat with zero-filled silence sent in real time after speech ends. | Dev slot, AWS, one person, a few minutes of audio |
-| M2. `/qna` baseline | Stage times for the existing answer path. Shared with the open latency item in #225. | Dev slot, `llm` |
+| M1. Trailing finalization | F1. One speaker says a scripted sentence, then stays silent for 20 s. Record the time from last speech to the final words appearing, ten times. Repeat with zero-filled silence sent in real time after speech ends. | Dev instance, measurement PR, one person |
+| M2. `/qna` baseline | Stage times for the existing answer path. Shared with the open latency item in #225. | Dev instance |
 | M3. Offline controller harness | Turn logic against scripted event timelines with fake clock, speech-to-text, model, synthesizer, and player. Becomes the regression suite. | Nothing external |
-| M4. Speech provider spike | Time to first audio and voice quality for the candidate providers on fixed synthetic sentences. | Provider trial accounts, agreed spend |
-| M5. Group-call trial | The targets above and the interaction quality measures below. | Three or four consenting members, the script, agreed spend |
+| M4. Speech provider spike | Time to first audio and voice quality for the candidate providers on fixed synthetic sentences. | Dev instance with Polly and Speak permission; a trial account for any alternative provider |
+| M5. Group-call trial | The targets above and the interaction quality measures below. | Dev instance, a prototype PR, three or four consenting members |
 
-M1 was not run for this document: the authoring environment has no AWS
-credentials or Discord voice access.
+No step has been run yet.
+
+#### Running on the dev instance
+
+The live steps run on the persistent `dev` environment described in
+[pr-previews.md](pr-previews.md). Selecting a pull request deploys its code to
+every service there, with the environment's own provider credentials and its
+own Discord application. A tester needs no personal AWS or model keys.
+
+| Need | On the dev instance |
+| --- | --- |
+| Transcribe and model provider credentials | Already configured on the environment |
+| A Discord bot with voice in a test server | The dev application and its dedicated server |
+| Deploying measurement code | Select a PR with the **Preview Discord PR** workflow, run from `staging`. Repository write access is enough |
+| Reading results | Not provided. The services have no public address, so `/transcript` cannot be polled from outside. See below |
+| Polly | To confirm: `polly:SynthesizeSpeech` on the meeting service's AWS identity |
+| Speak permission for the dev bot | To confirm: Misty has never spoken, so her invite may not include it |
+| A linked account for the tester | To confirm: `/record start` needs one in the dev directory |
+
+What the selector requires and does:
+
+- The PR is open, targets `staging`, comes from this repository, and carries
+  the preview support. A draft PR qualifies.
+- One PR is live at a time. Switching disconnects the dev bot and restarts
+  every backend, so stop recordings first and tell anyone else using it.
+- Databases persist across selections. Migrations run forward and are not
+  reversed.
+
+Getting numbers out, since nothing outside can call the services:
+
+| Route | Needs | Use for |
+| --- | --- | --- |
+| Back through Discord: the service returns content-free timing with the stop response, as it already does for the audio-drain outcome, and the bot shows it privately to the person who stopped the recording | Nothing beyond the measurement PR | M1, M4 |
+| Existing telemetry spans, which already cover the `/qna` request and its model call | `TELEMETRY_ENABLED` set on the dev services, and read access to the environment's logs | M2 stage times |
+| Discord's own timestamps, from the command to the reply | Nothing | M2 end to end |
+
+Order of work:
+
+1. **Confirm the environment boots current code.** Select a PR that carries
+   current `staging` and changes no behaviour. Start a recording, speak, stop,
+   and confirm minutes arrive. This also shows whether the tester is linked.
+2. **Check F1 with no code.** Say one scripted sentence, stay silent, and ask
+   `/qna` what was last said at 3 s, 8 s, and 20 s. `/qna` reads only finalized
+   speech, so a sentence that is missing at 3 s and present later confirms F1.
+   This gives a yes or no, not a number.
+3. **Open a measurement PR.** A draft off `staging`, never merged, that records
+   for each Transcribe result whether it was partial or final and the time
+   since audio was last sent on that stream. Counts and milliseconds only.
+   Select it and run M1 and M2.
+4. **Add the speech spike to the same PR.** A test-server-only command that
+   synthesizes fixed synthetic sentences and plays them in the dev voice
+   channel. It gives M4's time to first audio, lets people hear the voice, and
+   settles the three Discord behaviours listed under
+   [Not yet verified](#not-yet-verified).
+5. **M5 runs here later**, on the prototype's PR.
 
 **Group-call script for M5.** Fifteen minutes, scripted roles, synthetic
 content, each scenario repeated at least five times:
@@ -974,7 +1030,7 @@ are from [CODE-OWNERSHIP.md](CODE-OWNERSHIP.md).
 
 | # | Work | Zone | Depends on |
 | --- | --- | --- | --- |
-| 1 | M1 and M2 measurements with timing instrumentation | `services/meeting`, `discord-bot` | Dev slot access, agreed spend |
+| 1 | Measurement PR for M1, M2, and M4, run on the dev instance and not merged | `services/meeting`, `discord-bot` | The dev instance booting current `staging`; agreed spend |
 | 2 | Provisional-result listener in the Transcribe adapter, canonical path unchanged | `services/meeting` | — |
 | 3 | Interaction controller as pure logic, with the M3 harness | `services/meeting` | 2 |
 | 4 | Bidirectional turn events on the session WebSocket and their API documentation | `services/meeting` and `discord-bot`, deliberately one change | 3 |
@@ -982,7 +1038,7 @@ are from [CODE-OWNERSHIP.md](CODE-OWNERSHIP.md).
 | 6 | Voice output surface: player, floor check, publish gate, local stop, self-mute indicator, activation and thinking sounds, `/voice` commands | `discord-bot` | 4, 5 |
 | 7 | Assistant events in the transcript, minutes input, Q&A snapshot, PDF, and saved record | `services/meeting`; `services/documentation-system` if the record schema changes | 3 |
 | 8 | Voice option, notices, and voice-off control | `discord-bot` | The access design's notice work |
-| 9 | M5 group-call trial and agreement on targets | — | 1–8 on the dev slot |
+| 9 | M5 group-call trial and agreement on targets | — | 1–8 on the dev instance |
 | 10 | Document-grounded spoken answers | `services/documentation-system`, `services/meeting`, `discord-bot` | #226; a channel-context re-check for document ids |
 | 11 | Stretch: detect and ignore incidental wake phrases | `services/meeting` | 3; the M5 error rates |
 
@@ -1011,6 +1067,8 @@ Coordination:
 - Echo rates with participants on open speakers.
 - Retention and training terms for answer text at each speech provider.
 - Transcribe's price tier for our region and volume.
+- That the dev instance still boots current `staging`, that its AWS identity
+  may call Polly, and that its bot may speak in the test server.
 
 ## References
 
