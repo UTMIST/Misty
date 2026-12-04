@@ -669,3 +669,10 @@ and stable organization ID before enabling management. See the
 The private collector reads environment logs by service UUID. Configure its
 viewer credential, checkpoints and expiry separately from the application.
 [Collection runbook](OBSERVABILITY-COLLECTION.md)
+
+### Public GitHub repository Q&A
+
+Deploy the pinned MCP binary with connectors, migrate the catalog, provision
+the separate read App and scoped keys, set the approved daily reservation
+budget, then enable the Discord pilot flag. The staging measurements and
+disable controls are in the [catalog rollout](../services/documentation-system/docs/DEPLOYMENT.md#public-repository-qa).
