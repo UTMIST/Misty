@@ -204,8 +204,12 @@ class DocsEmailClient:
         try:
             return EmailPollResult.model_validate(resp.json())
         except (ValueError, ValidationError):
+            # The API already attested completion of this exact run_id via
+            # X-Misty-Email-Poll-Completed above, so this run is finished even
+            # if a rolling-version response body fails validation; fail the run
+            # and alert the monitor, but release the guard so the next poll runs.
             raise EmailPollError(
-                f"POST {POLL_PATH} returned invalid response shape", uncertain=True
+                f"POST {POLL_PATH} returned invalid response shape", uncertain=False
             ) from None
 
 

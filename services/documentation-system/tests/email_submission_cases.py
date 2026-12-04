@@ -760,8 +760,10 @@ class EmailSubmissionCases:
                 gmail.fail_inspect.add(mid)
 
         accepted_total = 0
-        for _ in range(30):
-            res = svc.poll(limit=25, max_pages=1, actor="email-poller")
+        # Batch size smaller than the 25-message Gmail page forces mid-page
+        # continuation via page-local scan_deferred_ids across all 21 pages.
+        for _ in range(70):
+            res = svc.poll(limit=10, max_pages=1, actor="email-poller")
             accepted_total += res.accepted
             if not res.has_more:
                 break

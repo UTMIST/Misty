@@ -738,7 +738,7 @@ def test_email_poll_runner_releases_guard_on_completed_failures_and_resumes_pagi
     assert events_no_hdr == ["POST:guard"]
     assert mon_no_hdr[-1].endswith("/fail")
 
-    # 10. Malformed 200 response retains the guard even with a completion header.
+    # 10. Malformed 200 response with matching completion header fails the run but releases the guard.
     events_bad_200: list[str] = []
 
     def handler_bad_200(request: httpx.Request) -> httpx.Response:
@@ -764,8 +764,8 @@ def test_email_poll_runner_releases_guard_on_completed_failures_and_resumes_pagi
         ),
     )
     assert code == 2
-    assert summary["guard_released"] is False
-    assert events_bad_200 == ["POST:guard"]
+    assert summary["guard_released"] is True
+    assert events_bad_200 == ["POST:guard", "DELETE:guard"]
 
 
 def test_run_poll_recovers_deferred_first_message_across_two_scheduled_runs():
@@ -878,3 +878,71 @@ def test_run_poll_persistent_inspection_failures_do_not_starve_healthy_messages(
     assert storage.is_email_message_processed(MAILBOX, "msg_p_3")
     assert storage.is_email_message_processed(MAILBOX, "msg_p_4")
     assert not storage.is_email_message_processed(MAILBOX, "msg_p_0")
+
+
+@pytest.mark.parametrize(
+    ("header_mode", "expect_released"),
+    [
+        ("matching", True),
+        ("missing", False),
+        ("mismatched", False),
+    ],
+)
+def test_run_poll_invalid_200_body_releases_guard_only_when_completion_attested(
+    header_mode: str, expect_released: bool
+):
+    """A rolling-version 200 with invalid body releases the guard only if run_id completion was attested."""
+    guard_events: list[str] = []
+    monitor_events: list[str] = []
+
+    def api_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api-keys/self":
+            return httpx.Response(200, json={"name": "poller", "scopes": ["emails:write"]})
+        if request.method == "POST" and "/poll-runs/" in request.url.path:
+            guard_events.append("acquire")
+            return httpx.Response(200, json={"run_id": request.url.path.rsplit("/", 1)[-1]})
+        if request.method == "DELETE" and "/poll-runs/" in request.url.path:
+            guard_events.append("release")
+            return httpx.Response(200, json={"run_id": request.url.path.rsplit("/", 1)[-1]})
+        if request.method == "POST" and request.url.path.endswith("/poll"):
+            run_id = request.url.params.get("run_id", "")
+            headers: dict[str, str] = {}
+            if header_mode == "matching":
+                headers["X-Misty-Email-Poll-Completed"] = run_id
+            elif header_mode == "mismatched":
+                headers["X-Misty-Email-Poll-Completed"] = str(uuid4())
+            # Simulate a rolling-version API adding an extra counter field rejected by StrictModel.
+            return httpx.Response(
+                200,
+                headers=headers,
+                json={"listed": 1, "complete": True, "has_more": False, "unexpected_counter": 1},
+            )
+        return httpx.Response(404)
+
+    def monitor_handler(request: httpx.Request) -> httpx.Response:
+        monitor_events.append(request.url.path)
+        return httpx.Response(200)
+
+    env = {
+        "DOCS_BASE_URL": "http://docs.local",
+        "DOCS_API_KEY": "doc_test_key",
+        "EMAIL_POLL_MONITOR_URL": "https://hc-ping.com/11111111-1111-1111-1111-111111111111",
+    }
+    with (
+        httpx.Client(transport=httpx.MockTransport(api_handler)) as api_client,
+        httpx.Client(transport=httpx.MockTransport(monitor_handler)) as mon_client,
+    ):
+        code, summary = run_poll(
+            ["--require-monitor"],
+            env=env,
+            http_client=api_client,
+            monitor_client=mon_client,
+        )
+
+    assert code == 2
+    assert summary["error"] is not None
+    assert any(u.endswith("/fail") for u in monitor_events)
+    if expect_released:
+        assert guard_events == ["acquire", "release"]
+    else:
+        assert guard_events == ["acquire"]

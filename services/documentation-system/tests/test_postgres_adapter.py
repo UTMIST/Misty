@@ -1042,7 +1042,9 @@ def test_email_submission_storage_error_omits_private_mail_parameters(adapter):
     )
     try:
         with blocker.begin() as conn:
-            conn.execute(text("LOCK TABLE email_submissions IN ACCESS EXCLUSIVE MODE"))
+            # EXCLUSIVE allows the preliminary SELECT (ACCESS SHARE) to finish
+            # and blocks the INSERT (ROW EXCLUSIVE) carrying private mail fields.
+            conn.execute(text("LOCK TABLE email_submissions IN EXCLUSIVE MODE"))
             timed_adapter = PostgresStorageAdapter(timed)
             try:
                 timed_adapter.put_email_submission(sub)
