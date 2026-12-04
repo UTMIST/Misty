@@ -350,7 +350,7 @@ Alembic manages the Postgres schema; migrations are written by hand and kept in 
 - **`011_remove_retired_provider.py`** — removes the retired provider and its identifiers. Downgrade restores only the provider vocabulary; see the [backup/recovery caveat](DEPLOYMENT.md#registry-cleanup-migration-011).
 - **`013_group_rejected_additions.py`** — records verified omissions for individual access.
 
-Apply with `uv run alembic upgrade head`; roll back with `uv run alembic downgrade base`.
+Apply with `uv run python -m alembic upgrade head`; roll back with `uv run python -m alembic downgrade base`.
 
 ## Extending the system
 
