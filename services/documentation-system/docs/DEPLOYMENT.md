@@ -996,8 +996,9 @@ are separate work.
    generation from `public_repositories`. Remove a stale enrollment before
    reenrolling a renamed repo. Never substitute new IDs under an old generation.
 3. Add `github-public:read` to the bot's catalog credential, preserving existing
-   document scopes. Enable `HELPER_TOOLS_ENABLED` and `GITHUB_PUBLIC_QA_ENABLED`
-   on the selected Discord bot only.
+   document scopes. Verify the LLM service supports the
+   [`single_attempt` chat option](../../llm/docs/API.md#post-chat) before enabling
+   `HELPER_TOOLS_ENABLED` and `GITHUB_PUBLIC_QA_ENABLED` on the selected Discord bot.
 4. Set `GITHUB_QA_RESERVATION_CENTS` to an upper bound on one answer at the
    selected model's current rates. Include 40,000 input and 8,000 output tokens
    (including reasoning), plus marginal hosting. For prices in dollars per million

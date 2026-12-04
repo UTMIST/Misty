@@ -54,7 +54,8 @@ function setup({
           },
         },
         llmClient: {
-          async chat({ messages, tools, system }) {
+          async chat({ messages, tools, system, singleAttempt }) {
+            assert.equal(singleAttempt, true);
             assert.deepEqual(
               tools.map((x) => x.name),
               ['read_public_repository'],

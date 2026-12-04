@@ -79,6 +79,7 @@ class LLMRequest:
     max_tokens: int = 16000
     thinking: bool = True
     tools: list[LLMTool] = field(default_factory=list)
+    single_attempt: bool = False
 
 
 @dataclass

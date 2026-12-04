@@ -48,6 +48,7 @@ Text sent upstream must be valid UTF-8; invalid text is rejected before a provid
 | `model` | string \| null | `LLM_MODEL` | OpenAI accepts `gpt-6.1-sol` and `gpt-6.2-sol`. Bedrock accepts `claude-sonnet-4-6` and `claude-opus-4-6`. |
 | `max_tokens` | int | `16000` | `16`–`64000` for OpenAI; `1`–`64000` for Bedrock. Includes reasoning tokens. |
 | `thinking` | bool \| null | `THINKING_DEFAULT` | Both OpenAI models use medium reasoning for `true` and low for `false`. Bedrock toggles thinking on/off. `null` uses the server default. |
+| `single_attempt` | bool | `false` | Disable SDK retries for this call, including after timeouts or ambiguous failures. OpenAI already uses one attempt. |
 | `tools` | tool definitions \| null | `null` | Optional client-executed tools. Omitted, `null`, and `[]` mean no tool definitions; at most 32 definitions. |
 
 `model` is validated against the catalog in `contracts/models.py`, including compatibility with `LLM_PROVIDER`. Unknown or incompatible models return **422** before inference. The default is `gpt-6.1-sol` on `openai`; there is no cross-provider fallback.

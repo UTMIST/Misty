@@ -157,6 +157,7 @@ def chat(
         model=body.model,
         max_tokens=body.max_tokens,
         thinking=thinking,
+        single_attempt=body.single_attempt,
         tools=[
             LLMTool(name=tool.name, input_schema=tool.input_schema, description=tool.description)
             for tool in body.tools or []

@@ -183,6 +183,7 @@ export async function answerPublicRepository({
           if (modelInput + upper > 40000) throw new Error('input budget');
           const response = await llmClient.chat({
             ...args,
+            singleAttempt: true,
             signal: AbortSignal.any([args.signal, lifetime]),
           });
           const used = response.usage?.input_tokens;
