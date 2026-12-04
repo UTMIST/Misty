@@ -287,3 +287,31 @@ creation or was definitively rejected; missing/invalid metadata never authorizes
 a retry. Auxiliary organization/child-list 404s use `inspection_unavailable`,
 not the numeric-team `not_found` code. See the directory
 [recovery contract](../../team-tracking/docs/GITHUB-TEAMS.md#uncertain-operations-and-recovery).
+
+## Public GitHub repository operations
+
+The catalog calls these internal endpoints with a `github-public:read`
+connector key. Both accept JSON and reject additional fields.
+
+| Operation | Input | Success |
+|---|---|---|
+| `POST /github/public/check` | `organization_id`, `repository_id` (positive integers), `name` (local repo name) | 204 after a fresh installation-access and public-visibility check |
+| `POST /github/public/read` | `repository` (same three fields), optional `branch`, and `terms` (1–8 ASCII words of up to 64 letters, digits or underscores) | Repository, resolved branch, commit, verified excerpts and coverage warnings |
+
+Each excerpt contains `path`, Git `blob` SHA, inclusive one-based
+`first_line` and `last_line`, UTF-8 `text` and a percent-encoded commit URL.
+Search supplies default-branch path hints. The connector intersects them with
+eligible regular blobs in the pinned tree and verifies the returned resource
+URI, size and Git blob hash. A branch lookup uses its full head ref, including
+slashes. A missing head returns 404 `branch_missing`. Denied or removed access
+returns 403, disabled credentials return 503, and upstream or malformed
+responses return 502. No fallback to REST ingestion or another credential occurs.
+
+The per-read limits are 55 seconds, 16 provider attempts (each direct GitHub
+request or MCP tool invocation counts), 5,000 inspected tree entries, four
+regular files, 256 KiB per file and 1 MiB total source. A truncated tree may
+trade one file call for a targeted subtree. Each excerpt contains up to 16
+complete lines and 1,400 UTF-8 bytes. Checks have a separate two-attempt ceiling.
+Attempts are charged before dispatch and recorded in the content-free audit
+field `github_provider_attempts`. Exhaustion returns 429. No rate-limit wait
+or automatic tool retry is scheduled.

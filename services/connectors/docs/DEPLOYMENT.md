@@ -146,3 +146,32 @@ See [the identity/OAuth contract and operations guide](GITHUB-LINKING.md).
 ## Managed GitHub team mappings (#405)
 
 See [the HTTP contract, adoption policy and recovery guide](../../team-tracking/docs/GITHUB-TEAMS.md).
+
+## Public repository reader
+
+Connectors hosts the official GitHub MCP server v1.10.1 as a disposable stdio
+child in its own container. The Dockerfile pins the multi-platform image digest.
+The child receives only the freshly minted installation token and exposes
+`search_code`, `get_repository_tree`, and `get_file_contents` in read-only
+mode. The Python client negotiates MCP 2025-06-18, checks the server version,
+and discards child diagnostics. Review all three wire formats and rerun
+`tests/test_public_repository.py` with `GITHUB_MCP_TEST_BINARY` pointing at the
+matching official binary before changing the pin. That test runs all three
+operations against a loopback fake using a synthetic installation token.
+[Upstream implementation](https://github.com/github/github-mcp-server/tree/fcdd664099f957c4a7dc183d9381cef191e8c8a9/pkg/github)
+
+Register a dedicated UTMIST GitHub App available only on this account. Give it
+Contents read and Metadata read, disable webhooks, and install on selected
+repositories. Configure the four `GITHUB_READ_*` values in the connector secret
+store. The private key is the multiline PEM. Keep this App separate from OAuth,
+the single-file fetch PAT, and the GitHub team-management credential. Each
+token request explicitly restricts repository IDs and permissions. The
+installation-repositories endpoint must return exactly the intended public repo
+under the configured organization ID and UTMIST login.
+[Installation access](https://docs.github.com/en/rest/apps/installations#list-repositories-accessible-to-the-app-installation)
+
+To rotate, generate a second private key on the same App, replace the PEM,
+redeploy connectors, run the authenticated check against an enrolled pilot
+repository, then delete the old key in GitHub. On suspected compromise, suspend
+the installation first. To disable the provider remove all four read settings
+together and redeploy. See the [catalog rollout](../../documentation-system/docs/DEPLOYMENT.md#public-repository-qa).
