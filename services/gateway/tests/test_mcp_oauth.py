@@ -1,5 +1,6 @@
 """MCP sign-in end to end: /authorize → login page → /token → /mcp, against fakes."""
 
+import asyncio
 import base64
 from datetime import timedelta
 import hashlib
@@ -10,6 +11,8 @@ from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
 from fastapi.testclient import TestClient
+from mcp.server.auth.provider import AuthorizationParams, AuthorizeError
+from pydantic import AnyUrl
 import pytest
 
 from src import cli
@@ -20,7 +23,7 @@ from src.api.hashing import generate_key
 from src.config import CLAUDE_CODE_CLIENT_ID, LOOPBACK_REDIRECT_HOSTS, Settings, get_settings
 from src.api.middleware import RedactSecretQueries
 from src.mcp_server.login import COOKIE, CSP
-from src.mcp_server.oauth import token_hash
+from src.mcp_server.oauth import MistyOAuthProvider, token_hash
 from src.storage.in_memory import InMemoryStorageAdapter
 from test_email_login import EMAIL, PERSON_ID, Directory, Verification
 
@@ -100,7 +103,7 @@ def env(monkeypatch):
     get_settings.cache_clear()
 
 
-def authorize(client, **overrides):
+def authorize_params(**overrides) -> dict:
     params = {
         "response_type": "code",
         "client_id": CLAUDE_CODE_CLIENT_ID,
@@ -111,7 +114,11 @@ def authorize(client, **overrides):
         "resource": RESOURCE,
         **overrides,
     }
-    return client.get("/authorize", params={k: v for k, v in params.items() if v is not None})
+    return {k: v for k, v in params.items() if v is not None}
+
+
+def authorize(client, **overrides):
+    return client.get("/authorize", params=authorize_params(**overrides))
 
 
 def open_login_page(client, **overrides):
@@ -398,14 +405,87 @@ def test_resource_must_be_this_gateways_mcp(env, resource):
     [
         {"code_challenge": "too-short"},
         {"code_challenge": "x" * 42 + "!"},
-        {"state": "s" * 513},
     ],
-    ids=["short-challenge", "bad-alphabet", "long-state"],
+    ids=["short-challenge", "bad-alphabet"],
 )
 def test_malformed_authorize_input_is_refused_before_storing(env, overrides):
     response = authorize(env.client, **overrides)
     assert response.status_code == 302
     assert parse_qs(urlsplit(response.headers["location"]).query)["error"] == ["invalid_request"]
+    assert env.store._mcp_requests == {}
+
+
+@pytest.mark.parametrize(
+    "state",
+    ["s" * 513, "nul\x00state", "del\x7fstate"],
+    ids=["too-long", "nul", "del"],
+)
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_malformed_state_is_refused_without_echoing_it(env, state, method):
+    params = authorize_params(state=state)
+    if method == "GET":
+        response = env.client.get("/authorize", params=params)
+    else:
+        response = env.client.post("/authorize", data=params)
+    # Answered directly: the SDK's error redirect would carry the state back.
+    assert response.status_code == 400
+    assert "location" not in response.headers
+    assert response.json()["error"] == "invalid_request"
+    assert state not in response.text
+    assert len(response.content) < 200
+    assert env.store._mcp_requests == {}
+
+
+def test_longest_printable_state_is_accepted(env):
+    state = "".join(chr(c) for c in range(0x20, 0x7F))
+    state = (state * 6)[:512]
+    response = authorize(env.client, state=state)
+    assert response.status_code == 302
+    assert response.headers["location"].startswith(f"{ORIGIN}/mcp/login?request=")
+
+
+@pytest.mark.parametrize(
+    "states", [["agent-state", "s" * 513], ["s" * 513, "agent-state"]], ids=["last", "first"]
+)
+def test_a_malformed_copy_of_state_is_refused_wherever_it_is(env, states):
+    # The SDK reads one copy and echoes it; the guard must not check another.
+    params = [(k, v) for k, v in authorize_params(state=None).items()]
+    response = env.client.get("/authorize", params=params + [("state", s) for s in states])
+    assert response.status_code == 400
+    assert "location" not in response.headers
+    assert env.store._mcp_requests == {}
+
+
+def test_authorize_by_form_post_signs_in(env):
+    # The state guard reads the body before the SDK does; the SDK must still get all of it.
+    response = env.client.post("/authorize", data=authorize_params(state="posted-state"))
+    assert response.status_code == 302, response.text
+    assert env.client.get(response.headers["location"]).status_code == 303
+    assert submit_email(env.client).status_code == 303
+    callback = parse_qs(urlsplit(submit_code(env.client).headers["location"]).query)
+    assert callback["state"] == ["posted-state"]
+
+
+def test_the_provider_never_stores_a_malformed_state(env):
+    # Behind the route guard, so called directly: storage must never see one.
+    provider = MistyOAuthProvider(
+        get_settings(), storage=lambda: env.store, directory=lambda: env.directory
+    )
+    params = AuthorizationParams(
+        state="nul\x00state",
+        scopes=[],
+        code_challenge=CHALLENGE,
+        redirect_uri=AnyUrl(REDIRECT),
+        redirect_uri_provided_explicitly=True,
+        resource=RESOURCE,
+    )
+
+    async def attempt():
+        client = await provider.get_client(CLAUDE_CODE_CLIENT_ID)
+        await provider.authorize(client, params)
+
+    with pytest.raises(AuthorizeError):
+        asyncio.run(attempt())
     assert env.store._mcp_requests == {}
 
 
@@ -426,6 +506,17 @@ def test_refresh_for_another_resource_keeps_the_token(env):
     assert refused.json()["error"] == "invalid_target"
     assert mcp_status(env.client, issued["access_token"]) == 200
     assert refresh(env.client, issued["refresh_token"]).status_code == 200
+
+
+@pytest.mark.parametrize("other", ["last", "first"])
+def test_another_resource_anywhere_in_a_token_request_is_refused(env, other):
+    # The SDK reads one copy of `resource`; every copy must name this /mcp.
+    targets = [RESOURCE, "https://other.example/mcp"]
+    if other == "first":
+        targets.reverse()
+    refused = exchange(env.client, sign_in(env.client), resource=targets)
+    assert refused.status_code == 400
+    assert refused.json()["error"] == "invalid_target"
 
 
 # --- refresh, reuse and revocation ------------------------------------------
@@ -480,6 +571,7 @@ def test_reuse_of_any_spent_refresh_token_revokes_the_session(env):
 def test_reuse_within_grace_is_refused_but_keeps_the_session(env):
     first = tokens(env)
     second = refresh(env.client, first["refresh_token"]).json()
+    env.clock.advance(seconds=10)
     race = refresh(env.client, first["refresh_token"])
     assert race.status_code == 400
     assert race.json()["error"] == "invalid_grant"
@@ -490,7 +582,7 @@ def test_reuse_within_grace_is_refused_but_keeps_the_session(env):
 def test_reuse_after_grace_revokes_the_session(env):
     first = tokens(env)
     second = refresh(env.client, first["refresh_token"]).json()
-    env.clock.advance(seconds=11)
+    env.clock.advance(seconds=10, microseconds=1)
     assert refresh(env.client, first["refresh_token"]).status_code == 400
     assert mcp_status(env.client, second["access_token"]) == 401
     assert refresh(env.client, second["refresh_token"]).status_code == 400
@@ -551,12 +643,29 @@ def test_admin_command_revokes_all_of_a_persons_sessions(env, monkeypatch, capsy
 def test_tokens_from_another_environment_are_refused(env):
     from mcp_sessions import issue_tokens
 
-    access, _, _ = issue_tokens(env.store, environment="misty:production", resource=RESOURCE)
+    access, refresh_token, _ = issue_tokens(
+        env.store, environment="misty:production", resource=RESOURCE
+    )
     assert mcp_status(env.client, access) == 401
+    assert refresh(env.client, refresh_token).json()["error"] == "invalid_grant"
     access, _, _ = issue_tokens(env.store, resource="https://other.example/mcp")
     assert mcp_status(env.client, access) == 401
     access, _, _ = issue_tokens(env.store, resource=RESOURCE)
     assert mcp_status(env.client, access) == 200
+
+
+def test_codes_from_another_environment_are_refused(env):
+    from mcp_sessions import issue_code
+
+    code = issue_code(
+        env.store,
+        PERSON_ID,
+        environment="misty:production",
+        resource=RESOURCE,
+        redirect_uri=REDIRECT,
+        code_challenge=CHALLENGE,
+    )
+    assert exchange(env.client, code).json()["error"] == "invalid_grant"
 
 
 # --- #331 email login reuse -------------------------------------------------
@@ -662,6 +771,22 @@ def test_login_page_without_a_live_request_is_expired(env):
     assert submit_email(env.client).status_code == 400
 
 
+def test_an_expired_sign_in_cookie_is_cleared(env):
+    open_login_page(env.client)
+    env.clock.advance(minutes=11)
+    response = env.client.get("/mcp/login")
+    assert response.status_code == 400
+    assert "max-age=0" in response.headers["set-cookie"].lower()
+
+
+def test_an_overlong_landing_handle_never_reaches_storage(env, monkeypatch):
+    def unexpected(*args):
+        raise AssertionError("an overlong handle reached storage")
+
+    monkeypatch.setattr(env.store, "rekey_mcp_auth_request", unexpected)
+    assert env.client.get("/mcp/login", params={"request": "a" * 129}).status_code == 400
+
+
 def test_a_login_link_cannot_be_finished_twice(env):
     sign_in(env.client)
     assert env.client.get("/mcp/login").status_code == 400
@@ -676,6 +801,22 @@ def test_landing_spends_the_address_bar_handle(env):
     # The handle that passed through the address bar (and any log) is dead.
     env.client.cookies.clear()
     assert env.client.get(login).status_code == 400
+
+
+def test_a_spent_landing_link_keeps_the_newer_sign_in(env):
+    old = authorize(env.client, state="first-agent").headers["location"]
+    env.client.get(old)
+    open_login_page(env.client)
+    cookie = env.client.cookies.get(COOKIE)
+    # Revisiting the first agent's (now spent) link must not end the newer one.
+    revisited = env.client.get(old)
+    assert revisited.status_code == 400
+    assert "set-cookie" not in revisited.headers
+    assert env.client.cookies.get(COOKIE) == cookie
+    assert submit_email(env.client).status_code == 303
+    callback = submit_code(env.client)
+    assert callback.status_code == 303
+    assert parse_qs(urlsplit(callback.headers["location"]).query)["state"] == ["agent-state"]
 
 
 def test_an_older_tab_cannot_continue_a_newer_sign_in(env):

@@ -35,7 +35,7 @@ otherwise every route below answers `404`. `<origin>` is `GATEWAY_PUBLIC_URL`.
 |---|---|
 | `GET /.well-known/oauth-protected-resource/mcp` | RFC 9728 document: resource `<origin>/mcp`, authorization server `<origin>`. |
 | `GET /.well-known/oauth-authorization-server` | RFC 8414 document. Issuer `<origin>`; S256 only; public clients (`none`); client ID metadata documents; no registration endpoint. |
-| `GET /authorize` | Authorization-code request. Requires an allowlisted `client_id`, a `redirect_uri` registered for it on `localhost` or `127.0.0.1` (any port), `code_challenge_method=S256` with a 43-character base64url `code_challenge`, `state` of at most 512 characters if sent, and `resource=<origin>/mcp`. Unknown clients and bad redirects get a direct `400`; other errors redirect to the client with `error` (`invalid_target` for a wrong or missing resource, `invalid_request` for a malformed challenge or state). Nothing is stored for a refused request. Success redirects to the login page. |
+| `GET /authorize` | Authorization-code request. Requires an allowlisted `client_id`, a `redirect_uri` registered for it on `localhost` or `127.0.0.1` (any port), `code_challenge_method=S256` with a 43-character base64url `code_challenge`, `state` of at most 512 printable ASCII characters if sent, and `resource=<origin>/mcp`. Unknown clients, bad redirects and any other `state` get a direct `400` that does not repeat the state; other errors redirect to the client with `error` (`invalid_target` for a wrong or missing resource, `invalid_request` for a malformed challenge). Nothing is stored for a refused request. Success redirects to the login page. |
 | `GET /mcp/login`, `POST /mcp/login/email`, `/code`, `/restart` | The browser login page (HTML). |
 | `POST /token` | `authorization_code` (with the PKCE `code_verifier`) or `refresh_token` grant. Returns `access_token`, `refresh_token`, `token_type=Bearer`, `expires_in`. `resource` is optional; any value other than `<origin>/mcp` gets `400 invalid_target` before the code is spent or the refresh token rotated. Other errors use RFC 6749 bodies, mostly `invalid_grant`. |
 | `POST /revoke` | RFC 7009. Either token ends the whole session. Always `200` for a known client. |
@@ -59,8 +59,9 @@ access log shows `/mcp/login?[redacted]`. Every login-page response sends
 same-origin `Origin` (or `Sec-Fetch-Site: same-origin`) and otherwise get `403`.
 Each form carries the ID of the sign-in it was shown for. One browser holds one
 pending sign-in, so starting a second replaces the cookie; a post from the
-older tab gets `409` and changes nothing. The page shows nothing a
-visitor typed. It runs [email login](#email-login) under the app name `mcp` with
+older tab gets `409` and changes nothing. Reopening a spent `?request=` link
+shows the expired page and leaves a newer sign-in's cookie in place. The page
+shows nothing a visitor typed. It runs [email login](#email-login) under the app name `mcp` with
 the caller's IP from the same `X-Real-IP` rule as the edge limit, so the per-IP
 and per-mailbox limits are shared with other apps while the per-app budget is
 MCP's own, and a challenge started here cannot be confirmed through `/v1/auth`.
@@ -222,7 +223,8 @@ identities; leave room for issuer checks and size shared-IP traffic separately.
 This is a request budget, not a measured throughput guarantee. Increasing it does
 not extend how long a retired member can retain access.
 
-Missing/invalid key → 401; missing scope → 403; body receive deadline → 408;
+Missing/invalid key → 401; missing scope, or a key named `mcp` (reserved for
+MCP sign-in) → 403; body receive deadline → 408;
 oversized body → 413; invalid input → 422; disabled login or unavailable upstream → 503.
 
 ### Compute integration responsibilities

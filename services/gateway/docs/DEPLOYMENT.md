@@ -116,7 +116,12 @@ exist only when `MCP_ENABLED` and `EMAIL_LOGIN_ENABLED` are both true.
    its client ID metadata document URL and loopback redirect URIs into the JSON
    object; the gateway never fetches the document, so re-check it when a client
    changes its sign-in.
-4. Set `MCP_ENABLED=true` (with the `DOC_*` settings) and redeploy.
+4. Check that no key is named `mcp`: the login page files its challenges and
+   quotas under that name, so the gateway refuses `/v1/auth` to such a key
+   (`403`), and `gateway-keys issue` no longer accepts it. If `gateway-keys list`
+   shows one, issue its consumer a replacement under another name, switch the
+   consumer over, then `gateway-keys revoke` the old key.
+5. Set `MCP_ENABLED=true` (with the `DOC_*` settings) and redeploy.
 
 To end all of one person's MCP sessions (their agents get `401` and must sign in
 again):

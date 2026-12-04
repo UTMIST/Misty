@@ -68,8 +68,9 @@ AUTH_REQUEST_TTL = policy.TTL
 CODE_TTL = timedelta(seconds=60)
 # base64url of a SHA-256 digest, unpadded (RFC 7636 §4.2).
 S256_CHALLENGE = re.compile(r"[A-Za-z0-9_-]{43}")
-# Echoed back to the agent's callback; far above what real clients send.
-MAX_STATE_LENGTH = 512
+# Echoed back to the agent's callback, so bounded and limited to the
+# printable ASCII RFC 6749 allows (which also keeps NUL out of the text column).
+VALID_STATE = re.compile(r"[\x20-\x7e]{0,512}")
 
 _audit_state: ContextVar[dict | None] = ContextVar("mcp_audit_state", default=None)
 
@@ -209,8 +210,9 @@ class MistyOAuthProvider:
         # redeemed, and state is echoed back to the agent.
         if not S256_CHALLENGE.fullmatch(params.code_challenge):
             raise AuthorizeError("invalid_request", "code_challenge must be an S256 challenge")
-        if params.state is not None and len(params.state) > MAX_STATE_LENGTH:
-            raise AuthorizeError("invalid_request", "state is too long")
+        if params.state is not None and not VALID_STATE.fullmatch(params.state):
+            # _AuthorizeState answers this first; kept so storage never sees one.
+            raise AuthorizeError("invalid_request", "state is malformed")
         handle = secrets.token_urlsafe(32)
         now = policy.now()
         request = McpAuthRequest(
@@ -457,6 +459,62 @@ class _RevocationHandler:
         return Response(status_code=200, headers=headers)
 
 
+async def _read_form(scope: Scope, receive: Receive):
+    """Read the form once and return it with a receive that replays the body."""
+    body = await Request(scope, receive).body()
+
+    def replay() -> Receive:
+        sent = False
+
+        async def receive_again():
+            nonlocal sent
+            if sent:
+                return await receive()
+            sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        return receive_again
+
+    try:
+        form = await Request(scope, replay()).form()
+    except Exception:
+        # Unparseable: the SDK handler answers it in its own format.
+        form = None
+    return form, replay()
+
+
+class _AuthorizeState:
+    """Refuse a malformed `state` before the SDK's /authorize handler runs.
+
+    The SDK echoes `state` into every error redirect, including the one for a
+    rejected state, so a bad value is answered here directly, without a
+    redirect and without repeating it.
+    """
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        if scope["method"] == "POST":
+            form, receive = await _read_form(scope, receive)
+            states = form.getlist("state") if form is not None else []
+        else:
+            states = Request(scope).query_params.getlist("state")
+        if any(not isinstance(s, str) or not VALID_STATE.fullmatch(s) for s in states):
+            response = JSONResponse(
+                {
+                    "error": "invalid_request",
+                    "error_description": "state must be at most 512 printable ASCII characters",
+                },
+                status_code=400,
+                headers={"Cache-Control": "no-store"},
+            )
+            return await response(scope, receive, send)
+        await self.app(scope, receive, send)
+
+
 class _TokenTarget:
     """Refuse a token request naming any other resource (RFC 8707 §2.2).
 
@@ -472,25 +530,8 @@ class _TokenTarget:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or scope["method"] != "POST":
             return await self.app(scope, receive, send)
-        body = await Request(scope, receive).body()
-
-        def replay() -> Receive:
-            sent = False
-
-            async def receive_again():
-                nonlocal sent
-                if sent:
-                    return await receive()
-                sent = True
-                return {"type": "http.request", "body": body, "more_body": False}
-
-            return receive_again
-
-        try:
-            targets = (await Request(scope, replay()).form()).getlist("resource")
-        except Exception:
-            # Unparseable: the SDK handler answers it in its own format.
-            targets = []
+        form, receive = await _read_form(scope, receive)
+        targets = form.getlist("resource") if form is not None else []
         if any(
             not isinstance(target, str) or not self.provider.is_this_resource(target)
             for target in targets
@@ -504,7 +545,7 @@ class _TokenTarget:
                 headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
             )
             return await response(scope, receive, send)
-        await self.app(scope, replay(), send)
+        await self.app(scope, receive, send)
 
 
 def sign_in_routes(provider: MistyOAuthProvider) -> list[Route]:
@@ -532,16 +573,17 @@ def sign_in_routes(provider: MistyOAuthProvider) -> list[Route]:
         ),
     }
     routes = [replacements.get(route.path, route) for route in routes]
-    # Bounded by its own body limit, since it reads the body before the SDK does.
+    # Each guard reads the body before the SDK does, so it gets its own body limit.
+    guards = {"/authorize": _AuthorizeState, "/token": lambda app: _TokenTarget(app, provider)}
     routes = [
         Route(
             route.path,
             endpoint=RequestBodyLimitMiddleware(
-                _TokenTarget(route.app, provider), DEFAULT_MAX_REQUEST_BODY_SIZE
+                guards[route.path](route.app), DEFAULT_MAX_REQUEST_BODY_SIZE
             ),
             methods=route.methods,
         )
-        if route.path == "/token"
+        if route.path in guards
         else route
         for route in routes
     ]

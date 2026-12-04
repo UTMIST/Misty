@@ -75,6 +75,23 @@ def _issuer() -> str:
     return f"misty:{get_settings().gateway_env}"
 
 
+def _login_key(scope: str):
+    """require_scope, refusing a key named like the MCP login page.
+
+    Challenges and quotas are filed under the key's name, and `mcp` is the
+    browser sign-in's. `gateway-keys issue` refuses the name; this covers a key
+    issued before it was reserved, which must be reissued under another name.
+    """
+    authenticated = require_scope(scope)
+
+    def check(key: AuthedKey = Depends(authenticated)) -> AuthedKey:
+        if key.name == policy.MCP_APP_NAME:
+            raise HTTPException(403, "this key's name is reserved; reissue it under another name")
+        return key
+
+    return check
+
+
 def _enabled():
     if not get_settings().email_login_enabled:
         raise HTTPException(503, "email login unavailable")
@@ -225,7 +242,7 @@ def start(
     payload: EmailStartIn,
     background: BackgroundTasks,
     response: Response,
-    key: AuthedKey = Depends(require_scope("auth:email")),
+    key: AuthedKey = Depends(_login_key("auth:email")),
     storage: StorageAdapter = Depends(get_storage),
     directory: DirectoryClient = Depends(get_directory),
     verification: VerificationClient = Depends(get_verification),
@@ -253,7 +270,7 @@ def start(
 def confirm(
     payload: EmailConfirmIn,
     response: Response,
-    key: AuthedKey = Depends(require_scope("auth:email")),
+    key: AuthedKey = Depends(_login_key("auth:email")),
     storage: StorageAdapter = Depends(get_storage),
     directory: DirectoryClient = Depends(get_directory),
     verification: VerificationClient = Depends(get_verification),
@@ -274,7 +291,7 @@ def confirm(
 @router.get("/issuer", response_model=IssuerOut)
 def issuer(
     response: Response,
-    key: AuthedKey = Depends(require_scope("auth:status")),
+    key: AuthedKey = Depends(_login_key("auth:status")),
     storage: StorageAdapter = Depends(get_storage),
 ) -> IssuerOut:
     _quota(storage, key.name, "status")
@@ -287,7 +304,7 @@ def issuer(
 def status(
     person_id: UUID,
     response: Response,
-    key: AuthedKey = Depends(require_scope("auth:status")),
+    key: AuthedKey = Depends(_login_key("auth:status")),
     storage: StorageAdapter = Depends(get_storage),
     directory: DirectoryClient = Depends(get_directory),
 ) -> PersonStatusOut:

@@ -118,12 +118,19 @@ def _code_form(auth: McpAuthRequest, notice: str = "") -> str:
     )
 
 
-def _expired() -> HTMLResponse:
+def _expired(*, clear_cookie: bool = True) -> HTMLResponse:
+    # Clear the cookie only when it is the one that failed: a spent landing
+    # link says nothing about a newer sign-in this browser may hold.
+    headers = (
+        {"Set-Cookie": f"{COOKIE}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax"}
+        if clear_cookie
+        else None
+    )
     return _page(
         "Sign-in link expired",
         _message("Go back to your coding agent and start signing in again."),
         status=400,
-        headers={"Set-Cookie": f"{COOKIE}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax"},
+        headers=headers,
     )
 
 
@@ -192,7 +199,7 @@ def show(request: Request, storage: StorageAdapter = Depends(get_storage)) -> Re
         if len(handle) > 128 or not storage.rekey_mcp_auth_request(
             token_hash(handle), token_hash(fresh), policy.now()
         ):
-            return _expired()
+            return _expired(clear_cookie=False)
         response = RedirectResponse(LOGIN_PATH, status_code=303, headers=SECURITY_HEADERS)
         response.set_cookie(
             COOKIE,
