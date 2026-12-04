@@ -50,6 +50,10 @@ class StorageAdapter(Protocol):
 
     def get_mcp_auth_request(self, handle_hash: str, now: datetime) -> McpAuthRequest | None: ...
 
+    def rekey_mcp_auth_request(self, handle_hash: str, new_handle_hash: str, now: datetime) -> bool:
+        """Single-use: replace a live request's handle, so the old one stops working."""
+        ...
+
     def attach_mcp_challenge(self, handle_hash: str, challenge_id: UUID, now: datetime) -> bool:
         """Point a live pending request at the email challenge just started."""
         ...
@@ -91,7 +95,7 @@ class StorageAdapter(Protocol):
     def find_mcp_refresh(
         self, refresh_hash: str, environment: str, now: datetime
     ) -> McpRefreshMatch | None:
-        """Match a live session's current refresh token, or the one it rotated away."""
+        """Match a live session's current refresh token, or any token it has spent."""
         ...
 
     def rotate_mcp_refresh(
@@ -103,7 +107,10 @@ class StorageAdapter(Protocol):
         access_expires_at: datetime,
         now: datetime,
     ) -> McpSession | None:
-        """Compare-and-set on the current refresh token; one concurrent rotation wins."""
+        """Compare-and-set on the current refresh token; one concurrent rotation wins.
+
+        The spent token is kept, with `now`, until the session ends.
+        """
         ...
 
     def revoke_mcp_session(self, session_id: UUID) -> bool:

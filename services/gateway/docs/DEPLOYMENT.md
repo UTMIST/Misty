@@ -104,9 +104,9 @@ Requires [email login](#enable-email-login) to be working first; sign-in routes
 exist only when `MCP_ENABLED` and `EMAIL_LOGIN_ENABLED` are both true.
 
 1. Apply gateway migration **003** via the normal pre-deploy step. It adds the
-   `mcp_auth_requests` and `mcp_sessions` tables and changes nothing else.
-   Readiness checks them. If a staging database is ever restored from a
-   production copy, delete both tables' rows; sessions are bound to
+   `mcp_auth_requests`, `mcp_sessions` and `mcp_spent_refresh` tables and
+   changes nothing else. Readiness checks them. If a staging database is ever
+   restored from a production copy, delete their rows; sessions are bound to
    `misty:production` and would not authenticate in staging, but they should not
    be carried around.
 2. Set `GATEWAY_PUBLIC_URL` to the gateway's public `https://` origin (no path).

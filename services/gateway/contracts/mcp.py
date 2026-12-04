@@ -44,12 +44,12 @@ class McpSession(BaseModel):
     code_challenge: str | None = None
     code_expires_at: datetime | None = None
     access_expires_at: datetime | None = None
-    rotated_at: datetime | None = None
 
 
 class McpRefreshMatch(BaseModel):
-    """A refresh token lookup: the current token, or the one it replaced."""
+    """A refresh token lookup: the session's current token, or one it already spent."""
 
     model_config = ConfigDict(extra="forbid")
     session: McpSession
-    current: bool
+    # When this token was rotated away; None while it is the current one.
+    spent_at: datetime | None = None

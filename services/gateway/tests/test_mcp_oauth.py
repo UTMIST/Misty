@@ -5,6 +5,7 @@ from datetime import timedelta
 import hashlib
 import json
 import logging
+import re
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
@@ -16,8 +17,9 @@ from src import login_policy as policy
 from src.api import deps
 from src.api.app import create_app
 from src.api.hashing import generate_key
-from src.config import CLAUDE_CODE_CLIENT_ID, Settings, get_settings
-from src.mcp_server.login import COOKIE
+from src.config import CLAUDE_CODE_CLIENT_ID, LOOPBACK_REDIRECT_HOSTS, Settings, get_settings
+from src.api.middleware import RedactSecretQueries
+from src.mcp_server.login import COOKIE, CSP
 from src.mcp_server.oauth import token_hash
 from src.storage.in_memory import InMemoryStorageAdapter
 from test_email_login import EMAIL, PERSON_ID, Directory, Verification
@@ -130,12 +132,20 @@ def open_login_page(client, **overrides):
     return page
 
 
-def submit_email(client, email=EMAIL):
-    return client.post("/mcp/login/email", data={"email": email}, headers=SAME_ORIGIN)
+def shown_for(client) -> str:
+    """The sign-in the page currently shown in this browser belongs to."""
+    found = re.search(r'name="request" value="([^"]+)"', client.get("/mcp/login").text)
+    return found.group(1) if found else ""
 
 
-def submit_code(client, code="123456"):
-    return client.post("/mcp/login/code", data={"code": code}, headers=SAME_ORIGIN)
+def submit_email(client, email=EMAIL, bound_to=None):
+    data = {"email": email, "request": shown_for(client) if bound_to is None else bound_to}
+    return client.post("/mcp/login/email", data=data, headers=SAME_ORIGIN)
+
+
+def submit_code(client, code="123456", bound_to=None):
+    data = {"code": code, "request": shown_for(client) if bound_to is None else bound_to}
+    return client.post("/mcp/login/code", data=data, headers=SAME_ORIGIN)
 
 
 def sign_in(client, **overrides) -> str:
@@ -153,7 +163,7 @@ def sign_in(client, **overrides) -> str:
     return query["code"][0]
 
 
-def exchange(client, code, verifier=VERIFIER, redirect_uri=REDIRECT):
+def exchange(client, code, verifier=VERIFIER, redirect_uri=REDIRECT, **extra):
     return client.post(
         "/token",
         data={
@@ -162,17 +172,19 @@ def exchange(client, code, verifier=VERIFIER, redirect_uri=REDIRECT):
             "redirect_uri": redirect_uri,
             "client_id": CLAUDE_CODE_CLIENT_ID,
             "code_verifier": verifier,
+            **extra,
         },
     )
 
 
-def refresh(client, token):
+def refresh(client, token, **extra):
     return client.post(
         "/token",
         data={
             "grant_type": "refresh_token",
             "refresh_token": token,
             "client_id": CLAUDE_CODE_CLIENT_ID,
+            **extra,
         },
     )
 
@@ -381,6 +393,41 @@ def test_resource_must_be_this_gateways_mcp(env, resource):
     assert query["error"] == ["invalid_target"]
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"code_challenge": "too-short"},
+        {"code_challenge": "x" * 42 + "!"},
+        {"state": "s" * 513},
+    ],
+    ids=["short-challenge", "bad-alphabet", "long-state"],
+)
+def test_malformed_authorize_input_is_refused_before_storing(env, overrides):
+    response = authorize(env.client, **overrides)
+    assert response.status_code == 302
+    assert parse_qs(urlsplit(response.headers["location"]).query)["error"] == ["invalid_request"]
+    assert env.store._mcp_requests == {}
+
+
+@pytest.mark.parametrize("target", ["https://other.example/mcp", f"{ORIGIN}/v1", "not a url"])
+def test_token_exchange_for_another_resource_keeps_the_code(env, target):
+    code = sign_in(env.client)
+    refused = exchange(env.client, code, resource=target)
+    assert refused.status_code == 400
+    assert refused.json()["error"] == "invalid_target"
+    # Refused before the code was spent.
+    assert exchange(env.client, code, resource=RESOURCE).status_code == 200
+
+
+def test_refresh_for_another_resource_keeps_the_token(env):
+    issued = tokens(env)
+    refused = refresh(env.client, issued["refresh_token"], resource="https://other.example/mcp")
+    assert refused.status_code == 400
+    assert refused.json()["error"] == "invalid_target"
+    assert mcp_status(env.client, issued["access_token"]) == 200
+    assert refresh(env.client, issued["refresh_token"]).status_code == 200
+
+
 # --- refresh, reuse and revocation ------------------------------------------
 
 
@@ -417,6 +464,17 @@ def test_refresh_during_a_directory_outage_keeps_the_session(env):
     assert refresh(env.client, issued["refresh_token"]).status_code == 503
     del env.directory.get_person
     assert refresh(env.client, issued["refresh_token"]).status_code == 200
+
+
+def test_reuse_of_any_spent_refresh_token_revokes_the_session(env):
+    oldest = tokens(env)
+    middle = refresh(env.client, oldest["refresh_token"]).json()
+    newest = refresh(env.client, middle["refresh_token"]).json()
+    env.clock.advance(minutes=1)
+    # Two rotations later, the oldest token still leads back to its session.
+    assert refresh(env.client, oldest["refresh_token"]).status_code == 400
+    assert mcp_status(env.client, newest["access_token"]) == 401
+    assert refresh(env.client, newest["refresh_token"]).status_code == 400
 
 
 def test_reuse_within_grace_is_refused_but_keeps_the_session(env):
@@ -607,6 +665,77 @@ def test_login_page_without_a_live_request_is_expired(env):
 def test_a_login_link_cannot_be_finished_twice(env):
     sign_in(env.client)
     assert env.client.get("/mcp/login").status_code == 400
+
+
+def test_landing_spends_the_address_bar_handle(env):
+    login = authorize(env.client).headers["location"]
+    handle = parse_qs(urlsplit(login).query)["request"][0]
+    landing = env.client.get(login)
+    assert landing.status_code == 303
+    assert env.client.cookies.get(COOKIE) not in (None, handle)
+    # The handle that passed through the address bar (and any log) is dead.
+    env.client.cookies.clear()
+    assert env.client.get(login).status_code == 400
+
+
+def test_an_older_tab_cannot_continue_a_newer_sign_in(env):
+    open_login_page(env.client)
+    first = shown_for(env.client)
+    open_login_page(env.client, state="second-agent")
+    second = shown_for(env.client)
+    assert first != second
+    stale = submit_email(env.client, bound_to=first)
+    assert stale.status_code == 409
+    assert env.verification.sent == {}
+    assert submit_email(env.client, bound_to=second).status_code == 303
+    assert submit_code(env.client, bound_to=first).status_code == 409
+    callback = submit_code(env.client, bound_to=second)
+    assert callback.status_code == 303
+    assert parse_qs(urlsplit(callback.headers["location"]).query)["state"] == ["second-agent"]
+
+
+def test_form_post_without_its_sign_in_is_refused(env):
+    open_login_page(env.client)
+    assert submit_email(env.client, bound_to="").status_code == 409
+
+
+def test_access_log_never_shows_the_sign_in_handle():
+    record = logging.LogRecord(
+        "uvicorn.access",
+        logging.INFO,
+        __file__,
+        0,
+        '%s - "%s %s HTTP/%s" %d',
+        ("192.0.2.10:5000", "GET", "/mcp/login?request=secret-handle", "1.1", 303),
+        None,
+    )
+    assert RedactSecretQueries().filter(record)
+    assert "secret-handle" not in record.getMessage()
+    assert "/mcp/login?[redacted]" in record.getMessage()
+    other = logging.LogRecord(
+        "uvicorn.access",
+        logging.INFO,
+        __file__,
+        0,
+        "%s %s %s",
+        ("c", "GET", "/v1/resolve?x=1"),
+        None,
+    )
+    RedactSecretQueries().filter(other)
+    assert other.getMessage() == "c GET /v1/resolve?x=1"
+
+
+def test_every_accepted_callback_host_is_allowed_by_the_page_policy():
+    for host in LOOPBACK_REDIRECT_HOSTS:
+        assert f"http://{host}:*" in CSP
+
+
+@pytest.mark.parametrize(
+    "redirect", ["http://[::1]/callback", "http://127.0.0.2/callback", "http://example.com/cb"]
+)
+def test_config_refuses_callbacks_the_page_policy_would_block(redirect):
+    with pytest.raises(ValueError):
+        Settings(_env_file=None, mcp_allowed_clients={CLAUDE_CODE_CLIENT_ID: [redirect]})
 
 
 # --- audit ------------------------------------------------------------------

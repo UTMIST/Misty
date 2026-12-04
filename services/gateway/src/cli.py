@@ -18,6 +18,7 @@ from uuid import UUID
 
 from sqlalchemy import create_engine
 
+from src import login_policy as policy
 from src.api.hashing import generate_key
 from src.config import get_settings
 from src.storage.postgres import PostgresStorageAdapter
@@ -28,6 +29,11 @@ def _adapter() -> PostgresStorageAdapter:
 
 
 def cmd_issue(args: argparse.Namespace) -> int:
+    if args.name.strip().lower() == policy.MCP_APP_NAME:
+        # Login challenges and quotas are keyed by app name; this one is the
+        # MCP login page's, and a key sharing it could act on its sign-ins.
+        print(f"error: the key name {args.name!r} is reserved for MCP sign-in", file=sys.stderr)
+        return 1
     plaintext, prefix, key_hash = generate_key()
     try:
         key = _adapter().create_api_key(

@@ -1,9 +1,11 @@
 """The browser login page for MCP sign-in, using #331's email login under app `mcp`.
 
 /authorize (src/mcp_server/oauth.py) stores the agent's request and sends the
-browser here with a one-time handle. The first visit moves that handle into a
-cookie, so the address bar no longer carries it and only this browser can
-finish the sign-in. The member then enters their email and the emailed code;
+browser here with a one-time handle. The first visit spends that handle and
+puts a fresh one in a cookie, so the value that passed through the address bar
+(and any log of it) is dead, and only this browser can finish the sign-in.
+Each form names the sign-in it was shown for, so an older tab cannot continue
+a newer authorization that replaced its cookie. The member then enters their email and the emailed code;
 on success the browser is sent back to the agent's loopback address with a
 short-lived authorization code (never a token).
 
@@ -14,6 +16,7 @@ after the response, exactly as on /v1/auth/email/start.
 from datetime import timedelta
 from html import escape
 from ipaddress import ip_address
+import secrets
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -23,6 +26,7 @@ from pydantic import ValidationError
 from starlette.background import BackgroundTask
 
 from mcp.server.auth.provider import construct_redirect_uri
+from platform_auth.telemetry import trace_headers
 
 from contracts.directory import DirectoryClient
 from contracts.login import EmailStartIn, VerificationClient
@@ -32,18 +36,19 @@ from src import login_policy as policy
 from src.api.deps import get_directory, get_storage, get_verification
 from src.api.ratelimit import client_identity
 from src.api.routers.email_login import _deliver, confirm_login, start_login
-from src.config import get_settings
+from src.config import LOOPBACK_REDIRECT_HOSTS, get_settings
 from src.mcp_server.oauth import CODE_TTL, LOGIN_APP_NAME, LOGIN_PATH, new_secret, token_hash
 
 router = APIRouter(prefix=LOGIN_PATH, include_in_schema=False)
 
 COOKIE = "__Host-misty_mcp_login"
 # No scripts at all. form-action must also allow the loopback callback,
-# because browsers apply it to the redirect that follows a form post.
+# because browsers apply it to the redirect that follows a form post; it is
+# built from the same host list the client configuration is checked against.
 CSP = (
     "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; "
-    "frame-ancestors 'none'; "
-    "form-action 'self' http://localhost:* http://127.0.0.1:* http://[::1]:*"
+    "frame-ancestors 'none'; form-action 'self' "
+    + " ".join(f"http://{host}:*" for host in LOOPBACK_REDIRECT_HOSTS)
 )
 SECURITY_HEADERS = {
     "Cache-Control": "no-store",
@@ -81,26 +86,35 @@ def _client_label(request: McpAuthRequest) -> str:
     return urlsplit(request.client_id).hostname or "your coding agent"
 
 
+def _bound(auth: McpAuthRequest) -> str:
+    # Not a secret (the cookie is): it only says which sign-in this form belongs to.
+    return f'<input type="hidden" name="request" value="{escape(str(auth.id))}">'
+
+
 def _email_form(auth: McpAuthRequest, notice: str = "") -> str:
     return (
         _message(f"Sign in to use Misty from {_client_label(auth)}.")
         + notice
         + f'<form method="post" action="{LOGIN_PATH}/email">'
-        '<label for="email">Your Misty email</label>'
+        + _bound(auth)
+        + '<label for="email">Your Misty email</label>'
         '<input id="email" name="email" type="email" autocomplete="email" required maxlength="254">'
         "<button type=submit>Email me a code</button></form>"
     )
 
 
-def _code_form(notice: str = "") -> str:
+def _code_form(auth: McpAuthRequest, notice: str = "") -> str:
     return (
-        notice + f'<form method="post" action="{LOGIN_PATH}/code">'
-        '<label for="code">Six-digit code</label>'
+        notice
+        + f'<form method="post" action="{LOGIN_PATH}/code">'
+        + _bound(auth)
+        + '<label for="code">Six-digit code</label>'
         '<input id="code" name="code" inputmode="numeric" autocomplete="one-time-code"'
         ' pattern="[0-9]{6}" maxlength="6" required>'
         "<button type=submit>Sign in</button></form>"
         f'<form method="post" action="{LOGIN_PATH}/restart">'
-        "<button type=submit>Use a different email or send a new code</button></form>"
+        + _bound(auth)
+        + "<button type=submit>Use a different email or send a new code</button></form>"
     )
 
 
@@ -142,6 +156,18 @@ def _pending(request: Request, storage: StorageAdapter) -> tuple[str, McpAuthReq
     return (handle, auth) if auth is not None else None
 
 
+def _superseded() -> HTMLResponse:
+    # The cookie now belongs to a newer sign-in; leave it for that tab.
+    return _page(
+        "This sign-in page is out of date",
+        _message(
+            "A newer sign-in was started in this browser. Finish it in its own tab, "
+            "or start signing in again from your coding agent."
+        ),
+        status=409,
+    )
+
+
 def _limited(request: Request, exc: HTTPException, back: str) -> HTMLResponse:
     if exc.status_code == 429:
         _audit(request, reason="rate_limited")
@@ -161,15 +187,16 @@ def show(request: Request, storage: StorageAdapter = Depends(get_storage)) -> Re
     handle = request.query_params.get("request")
     if handle is not None:
         # First visit from /authorize: move the handle out of the address bar.
-        if (
-            len(handle) > 128
-            or storage.get_mcp_auth_request(token_hash(handle), policy.now()) is None
+        # Spend the address-bar handle and keep only a fresh one, in the cookie.
+        fresh = secrets.token_urlsafe(32)
+        if len(handle) > 128 or not storage.rekey_mcp_auth_request(
+            token_hash(handle), token_hash(fresh), policy.now()
         ):
             return _expired()
         response = RedirectResponse(LOGIN_PATH, status_code=303, headers=SECURITY_HEADERS)
         response.set_cookie(
             COOKIE,
-            handle,
+            fresh,
             max_age=int(policy.TTL.total_seconds()),
             path="/",
             secure=True,
@@ -183,13 +210,14 @@ def show(request: Request, storage: StorageAdapter = Depends(get_storage)) -> Re
     _, auth = pending
     if auth.challenge_id is None:
         return _page("Sign in to Misty", _email_form(auth))
-    return _page("Check your email", _code_form(_message(CHECK_EMAIL)))
+    return _page("Check your email", _code_form(auth, _message(CHECK_EMAIL)))
 
 
 @router.post("/email")
 def submit_email(
     request: Request,
     email: str = Form(default=""),
+    bound_to: str = Form(default="", alias="request"),
     storage: StorageAdapter = Depends(get_storage),
     directory: DirectoryClient = Depends(get_directory),
     verification: VerificationClient = Depends(get_verification),
@@ -200,6 +228,8 @@ def submit_email(
     if pending is None:
         return _expired()
     handle, auth = pending
+    if bound_to != str(auth.id):
+        return _superseded()
     client_ip = _client_ip(request)
     if client_ip is None:
         return _page("Sign-in unavailable", _message("Please try again later."), status=503)
@@ -219,7 +249,16 @@ def submit_email(
         return _expired()
     # Same response whether or not the address is a member; mail goes after it.
     background = (
-        BackgroundTask(_deliver, challenge, storage, directory, verification) if deliver else None
+        BackgroundTask(
+            _deliver,
+            challenge,
+            storage,
+            directory,
+            verification,
+            trace_headers().get("traceparent"),
+        )
+        if deliver
+        else None
     )
     return RedirectResponse(
         LOGIN_PATH, status_code=303, headers=SECURITY_HEADERS, background=background
@@ -227,13 +266,19 @@ def submit_email(
 
 
 @router.post("/restart")
-def restart(request: Request, storage: StorageAdapter = Depends(get_storage)) -> Response:
+def restart(
+    request: Request,
+    bound_to: str = Form(default="", alias="request"),
+    storage: StorageAdapter = Depends(get_storage),
+) -> Response:
     if not _same_origin(request):
         return _page("Sign-in refused", _message("Open this page from your coding agent."), 403)
     pending = _pending(request, storage)
     if pending is None:
         return _expired()
     _, auth = pending
+    if bound_to != str(auth.id):
+        return _superseded()
     return _page("Sign in to Misty", _email_form(auth))
 
 
@@ -241,6 +286,7 @@ def restart(request: Request, storage: StorageAdapter = Depends(get_storage)) ->
 def submit_code(
     request: Request,
     code: str = Form(default=""),
+    bound_to: str = Form(default="", alias="request"),
     storage: StorageAdapter = Depends(get_storage),
     directory: DirectoryClient = Depends(get_directory),
     verification: VerificationClient = Depends(get_verification),
@@ -251,12 +297,14 @@ def submit_code(
     if pending is None:
         return _expired()
     handle, auth = pending
+    if bound_to != str(auth.id):
+        return _superseded()
     if auth.challenge_id is None:
         return _page("Sign in to Misty", _email_form(auth))
     client_ip = _client_ip(request)
     if client_ip is None:
         return _page("Sign-in unavailable", _message("Please try again later."), status=503)
-    wrong = _code_form(_message("That code is wrong or has expired.", "error"))
+    wrong = _code_form(auth, _message("That code is wrong or has expired.", "error"))
     code = code.strip()
     if not (len(code) == 6 and code.isascii() and code.isdigit()):
         # Like /v1/auth's 422: a malformed code spends no guess.
@@ -275,7 +323,7 @@ def submit_code(
         if exc.status_code == 400:
             _audit(request, reason="invalid_code", client_id=auth.client_id)
             return _page("Check your email", wrong, status=400)
-        return _limited(request, exc, _code_form())
+        return _limited(request, exc, _code_form(auth))
 
     settings = get_settings()
     now = policy.now()

@@ -18,6 +18,7 @@ from src.storage.schema import (
     login_limits,
     mcp_auth_requests,
     mcp_sessions,
+    mcp_spent_refresh,
 )
 
 logger = logging.getLogger("gateway.storage")
@@ -203,6 +204,20 @@ class PostgresStorageAdapter:
             ).one_or_none()
         return McpAuthRequest.model_validate(dict(row._mapping)) if row is not None else None
 
+    def rekey_mcp_auth_request(self, handle_hash, new_handle_hash, now):
+        with self._engine.begin() as conn:
+            return (
+                conn.execute(
+                    update(mcp_auth_requests)
+                    .where(
+                        mcp_auth_requests.c.handle_hash == handle_hash,
+                        mcp_auth_requests.c.expires_at > now,
+                    )
+                    .values(handle_hash=new_handle_hash)
+                ).rowcount
+                == 1
+            )
+
     def attach_mcp_challenge(self, handle_hash, challenge_id, now):
         with self._engine.begin() as conn:
             return (
@@ -275,23 +290,22 @@ class PostgresStorageAdapter:
         return _session(row)
 
     def find_mcp_refresh(self, refresh_hash, environment, now):
+        live = (mcp_sessions.c.environment == environment, mcp_sessions.c.expires_at > now)
         with self._engine.connect() as conn:
             row = conn.execute(
-                select(*_SESSION_COLUMNS, mcp_sessions.c.refresh_hash).where(
-                    or_(
-                        mcp_sessions.c.refresh_hash == refresh_hash,
-                        mcp_sessions.c.prev_refresh_hash == refresh_hash,
-                    ),
-                    mcp_sessions.c.environment == environment,
-                    mcp_sessions.c.expires_at > now,
-                )
+                select(*_SESSION_COLUMNS).where(mcp_sessions.c.refresh_hash == refresh_hash, *live)
+            ).one_or_none()
+            if row is not None:
+                return McpRefreshMatch(session=_session(row))
+            row = conn.execute(
+                select(*_SESSION_COLUMNS, mcp_spent_refresh.c.spent_at)
+                .join(mcp_spent_refresh, mcp_spent_refresh.c.session_id == mcp_sessions.c.id)
+                .where(mcp_spent_refresh.c.refresh_hash == refresh_hash, *live)
             ).one_or_none()
         if row is None:
             return None
-        fields = {k: v for k, v in row._mapping.items() if k != "refresh_hash"}
-        return McpRefreshMatch(
-            session=McpSession.model_validate(fields), current=row.refresh_hash == refresh_hash
-        )
+        fields = {k: v for k, v in row._mapping.items() if k != "spent_at"}
+        return McpRefreshMatch(session=McpSession.model_validate(fields), spent_at=row.spent_at)
 
     def rotate_mcp_refresh(
         self, session_id, refresh_hash, new_access_hash, new_refresh_hash, access_expires_at, now
@@ -307,12 +321,17 @@ class PostgresStorageAdapter:
                 .values(
                     access_hash=new_access_hash,
                     refresh_hash=new_refresh_hash,
-                    prev_refresh_hash=refresh_hash,
                     access_expires_at=access_expires_at,
-                    rotated_at=now,
                 )
                 .returning(*_SESSION_COLUMNS)
             ).one_or_none()
+            if row is not None:
+                # Same transaction: the winner's spent token is recorded or nothing is.
+                conn.execute(
+                    insert(mcp_spent_refresh).values(
+                        refresh_hash=refresh_hash, session_id=session_id, spent_at=now
+                    )
+                )
         return _session(row)
 
     def revoke_mcp_session(self, session_id):
@@ -337,6 +356,7 @@ class PostgresStorageAdapter:
                 conn.execute(select(login_limits.c.bucket).limit(1))
                 conn.execute(select(mcp_sessions.c.id).limit(1))
                 conn.execute(select(mcp_auth_requests.c.id).limit(1))
+                conn.execute(select(mcp_spent_refresh.c.refresh_hash).limit(1))
         except SQLAlchemyError:
             return False
         return True

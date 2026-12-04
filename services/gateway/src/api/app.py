@@ -14,6 +14,7 @@ from src.api.middleware import (
     AuditLogMiddleware,
     LoginBodyLimitMiddleware,
     LoginBoundaryMiddleware,
+    redact_access_log,
 )
 from src.api.ratelimit import ClientRateLimitMiddleware
 from src.api.readiness import ReadinessProbe
@@ -26,6 +27,7 @@ logger = logging.getLogger("gateway")
 
 def create_app() -> FastAPI:
     verify_production_secrets()
+    redact_access_log()
     app = FastAPI(
         title="UTMIST gateway",
         version="0.1.0",

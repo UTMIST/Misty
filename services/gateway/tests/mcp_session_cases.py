@@ -66,6 +66,14 @@ class McpSessionStorageCases:
         assert adapter.get_mcp_auth_request(h("other"), NOW) is None
         assert adapter.get_mcp_auth_request(h("handle"), request.expires_at) is None
 
+    def test_rekey_spends_the_old_handle_once(self, adapter):
+        request = pending(adapter)
+        assert adapter.rekey_mcp_auth_request(h("handle"), h("fresh"), NOW)
+        assert adapter.get_mcp_auth_request(h("handle"), NOW) is None
+        assert adapter.get_mcp_auth_request(h("fresh"), NOW) == request
+        assert not adapter.rekey_mcp_auth_request(h("handle"), h("again"), NOW)
+        assert not adapter.rekey_mcp_auth_request(h("fresh"), h("late"), request.expires_at)
+
     def test_attach_challenge_only_to_a_live_request(self, adapter):
         request = pending(adapter)
         challenge = uuid4()
@@ -144,17 +152,39 @@ class McpSessionStorageCases:
             later + timedelta(hours=1),
             later,
         )
-        assert rotated.rotated_at == later
+        assert rotated.id == item.id
         assert adapter.get_mcp_session_by_access(h("access-a"), ENV, later) is None
         assert adapter.get_mcp_session_by_access(h("access-b"), ENV, later).id == item.id
-        assert adapter.find_mcp_refresh(h("refresh-b"), ENV, later).current is True
+        assert adapter.find_mcp_refresh(h("refresh-b"), ENV, later).spent_at is None
         old = adapter.find_mcp_refresh(h("refresh-a"), ENV, later)
-        assert old.current is False and old.session.rotated_at == later
+        assert old.session.id == item.id and old.spent_at == later
         # The retired token can never rotate again.
         assert (
             adapter.rotate_mcp_refresh(item.id, h("refresh-a"), h("x"), h("y"), later, later)
             is None
         )
+
+    def test_every_spent_refresh_token_is_kept_until_the_session_ends(self, adapter):
+        item = signed_in(adapter)
+        times = [NOW + timedelta(minutes=m) for m in (1, 2, 3)]
+        tokens = ["refresh-a", "refresh-b", "refresh-c", "refresh-d"]
+        for spent, new, at in zip(tokens, tokens[1:], times):
+            assert adapter.rotate_mcp_refresh(
+                item.id, h(spent), h(f"access-{new}"), h(new), at + timedelta(hours=1), at
+            )
+        for spent, at in zip(tokens, times):
+            match = adapter.find_mcp_refresh(h(spent), ENV, times[-1])
+            assert match.session.id == item.id and match.spent_at == at
+        assert adapter.find_mcp_refresh(h("refresh-d"), ENV, times[-1]).spent_at is None
+        assert adapter.revoke_mcp_session(item.id)
+        for token in tokens:
+            assert adapter.find_mcp_refresh(h(token), ENV, times[-1]) is None
+
+    def test_spent_tokens_go_with_a_persons_sessions(self, adapter):
+        item = signed_in(adapter)
+        adapter.rotate_mcp_refresh(item.id, h("refresh-a"), h("x"), h("y"), NOW, NOW)
+        assert adapter.revoke_mcp_person_sessions(item.person_id) == 1
+        assert adapter.find_mcp_refresh(h("refresh-a"), ENV, NOW) is None
 
     def test_concurrent_rotation_has_one_winner(self, adapter):
         item = signed_in(adapter)

@@ -13,6 +13,7 @@ email code is confirmed), never from the agent.
 from contextvars import ContextVar
 from datetime import datetime, timedelta
 from hashlib import sha256
+import re
 import secrets
 from typing import Callable
 from urllib.parse import urlsplit
@@ -58,13 +59,17 @@ from contracts.mcp import McpAuthRequest
 from contracts.storage import StorageAdapter
 from src import login_policy as policy
 from src.api.routers.email_login import _eligible
-from src.config import Settings, is_loopback_host
+from src.config import LOOPBACK_REDIRECT_HOSTS, Settings
 
 # The app name #331's email login files MCP sign-ins under.
-LOGIN_APP_NAME = "mcp"
+LOGIN_APP_NAME = policy.MCP_APP_NAME
 LOGIN_PATH = "/mcp/login"
 AUTH_REQUEST_TTL = policy.TTL
 CODE_TTL = timedelta(seconds=60)
+# base64url of a SHA-256 digest, unpadded (RFC 7636 §4.2).
+S256_CHALLENGE = re.compile(r"[A-Za-z0-9_-]{43}")
+# Echoed back to the agent's callback; far above what real clients send.
+MAX_STATE_LENGTH = 512
 
 _audit_state: ContextVar[dict | None] = ContextVar("mcp_audit_state", default=None)
 
@@ -103,7 +108,7 @@ class _AuditScope:
 def redirect_allowed(requested: str, registered: list[str]) -> bool:
     """Exact match, except that a loopback redirect may use any port (RFC 8252 §7.3)."""
     target = urlsplit(requested)
-    if target.scheme != "http" or not is_loopback_host(target.hostname) or target.fragment:
+    if target.scheme != "http" or target.hostname not in LOOPBACK_REDIRECT_HOSTS or target.fragment:
         return False
     try:
         target.port
@@ -144,8 +149,8 @@ class MistyAuthorizationCode(AuthorizationCode):
 class MistyRefreshToken(RefreshToken):
     session_id: UUID
     person_id: UUID
-    current: bool
-    rotated_at: datetime | None = None
+    # When this token was rotated away; None while it is the session's current one.
+    spent_at: datetime | None = None
 
 
 def _timestamp(value: datetime) -> int:
@@ -188,7 +193,7 @@ class MistyOAuthProvider:
 
     # --- authorization -----------------------------------------------------
 
-    def _is_this_resource(self, resource: str | None) -> bool:
+    def is_this_resource(self, resource: str | None) -> bool:
         try:
             requested = str(AnyHttpUrl(resource or ""))
         except ValidationError:
@@ -198,8 +203,14 @@ class MistyOAuthProvider:
     async def authorize(
         self, client: OAuthClientInformationFull, params: AuthorizationParams
     ) -> str:
-        if not self._is_this_resource(params.resource):
+        if not self.is_this_resource(params.resource):
             raise AuthorizeError("invalid_target", "resource must be this gateway's /mcp")
+        # Checked before anything is stored: a bad challenge could never be
+        # redeemed, and state is echoed back to the agent.
+        if not S256_CHALLENGE.fullmatch(params.code_challenge):
+            raise AuthorizeError("invalid_request", "code_challenge must be an S256 challenge")
+        if params.state is not None and len(params.state) > MAX_STATE_LENGTH:
+            raise AuthorizeError("invalid_request", "state is too long")
         handle = secrets.token_urlsafe(32)
         now = policy.now()
         request = McpAuthRequest(
@@ -306,8 +317,7 @@ class MistyOAuthProvider:
             subject=str(session.person_id),
             session_id=session.id,
             person_id=session.person_id,
-            current=match.current,
-            rotated_at=session.rotated_at,
+            spent_at=match.spent_at,
         )
 
     async def exchange_refresh_token(
@@ -319,14 +329,14 @@ class MistyOAuthProvider:
         storage = self._storage()
         now = policy.now()
         session_id = str(refresh_token.session_id)
-        if not refresh_token.current:
+        if refresh_token.spent_at is not None:
             grace = timedelta(seconds=self._settings.mcp_refresh_grace_seconds)
-            if refresh_token.rotated_at is not None and now - refresh_token.rotated_at <= grace:
+            if now - refresh_token.spent_at <= grace:
                 # Two windows refreshing at once: the loser gets an error but
                 # the session survives, so it can read the winner's tokens.
                 audit(mcp_event="refresh_race", client_id=client.client_id, session_id=session_id)
             else:
-                # An old refresh token reused later is treated as stolen.
+                # Any spent refresh token reused later is treated as stolen.
                 await run_in_threadpool(storage.revoke_mcp_session, refresh_token.session_id)
                 audit(
                     mcp_event="refresh_reuse_revoked",
@@ -447,6 +457,56 @@ class _RevocationHandler:
         return Response(status_code=200, headers=headers)
 
 
+class _TokenTarget:
+    """Refuse a token request naming any other resource (RFC 8707 §2.2).
+
+    The SDK's token handler ignores the `resource` parameter, so this runs
+    first: a mismatched target is answered before the code is spent or the
+    refresh token rotated. Omitting `resource` keeps the session's own /mcp.
+    """
+
+    def __init__(self, app: ASGIApp, provider: MistyOAuthProvider):
+        self.app = app
+        self.provider = provider
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["method"] != "POST":
+            return await self.app(scope, receive, send)
+        body = await Request(scope, receive).body()
+
+        def replay() -> Receive:
+            sent = False
+
+            async def receive_again():
+                nonlocal sent
+                if sent:
+                    return await receive()
+                sent = True
+                return {"type": "http.request", "body": body, "more_body": False}
+
+            return receive_again
+
+        try:
+            targets = (await Request(scope, replay()).form()).getlist("resource")
+        except Exception:
+            # Unparseable: the SDK handler answers it in its own format.
+            targets = []
+        if any(
+            not isinstance(target, str) or not self.provider.is_this_resource(target)
+            for target in targets
+        ):
+            response = JSONResponse(
+                {
+                    "error": "invalid_target",
+                    "error_description": "resource must be this gateway's /mcp",
+                },
+                status_code=400,
+                headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+            )
+            return await response(scope, receive, send)
+        await self.app(scope, replay(), send)
+
+
 def sign_in_routes(provider: MistyOAuthProvider) -> list[Route]:
     """Discovery documents plus /authorize, /token and /revoke. No registration."""
     routes = create_auth_routes(
@@ -472,6 +532,19 @@ def sign_in_routes(provider: MistyOAuthProvider) -> list[Route]:
         ),
     }
     routes = [replacements.get(route.path, route) for route in routes]
+    # Bounded by its own body limit, since it reads the body before the SDK does.
+    routes = [
+        Route(
+            route.path,
+            endpoint=RequestBodyLimitMiddleware(
+                _TokenTarget(route.app, provider), DEFAULT_MAX_REQUEST_BODY_SIZE
+            ),
+            methods=route.methods,
+        )
+        if route.path == "/token"
+        else route
+        for route in routes
+    ]
     # Built from strings, like the issuer above: the SDK helper would advertise
     # the authorization server as "<issuer>/", which strict clients reject.
     resource_metadata = ProtectedResourceMetadataHandler(

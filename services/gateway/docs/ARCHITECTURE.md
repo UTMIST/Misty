@@ -140,27 +140,40 @@ store, below.
 The gateway is both the MCP resource server and its OAuth authorization server.
 `src/mcp_server/oauth.py` implements the SDK's `OAuthAuthorizationServerProvider`
 over the storage Protocol; the SDK's handlers parse requests, enforce S256 PKCE,
-and format errors. Three things are the gateway's own: the discovery documents
-(built from strings, because the SDK would advertise the issuer with a trailing
-`/`), `/revoke` (the SDK's handler requires a `client_secret` that public clients
-never send), and `MistyClient`, which accepts a registered loopback redirect on
-any port (RFC 8252) and ignores requested scopes.
+and format errors. The gateway adds its own: the discovery documents (built from
+strings, because the SDK would advertise the issuer with a trailing `/`),
+`/revoke` (the SDK's handler requires a `client_secret` that public clients never
+send), a check in front of `/token` that refuses a `resource` other than this
+`/mcp` (the SDK's handler ignores the parameter), and `MistyClient`, which accepts
+a registered loopback redirect on any port (RFC 8252) and ignores requested
+scopes. The provider validates the S256 challenge and bounds `state` before
+storing a pending request. `LOOPBACK_REDIRECT_HOSTS` in `src/config.py` is the
+single list of callback hosts: client configuration is checked against it and the
+login page's `form-action` policy is built from it.
 
 Identity only ever comes from the session. `src/mcp_server/login.py` is the one
 place a session is created: after #331's `confirm_login` succeeds under app name
 `mcp`. The email-login start/confirm logic lives in
 `src/api/routers/email_login.py` as `start_login`/`confirm_login`, which take the
 app name directly; the `/v1/auth` handlers are thin wrappers that pass `key.name`.
-They still raise `HTTPException`, which the login page turns into HTML.
+They still raise `HTTPException`, which the login page turns into HTML. The
+browser handle from `/authorize` is spent on first use and replaced by a cookie
+value (`rekey_mcp_auth_request`), so the copy in the address bar, browser history
+or a proxy log is worthless; Uvicorn's access log also drops the query for
+`/mcp/login`. Forms carry the pending request's ID so a stale tab cannot act on
+a newer authorization that replaced its cookie.
 
 Storage keeps a pending row per `/authorize` (`mcp_auth_requests`) and one row per
 sign-in (`mcp_sessions`), holding SHA-256 hashes of the browser handle, the
-authorization code, the current access and refresh tokens, and the previous
-refresh token. Random 32-byte values do not need a slow hash, and every `/mcp`
+authorization code and the current access and refresh tokens. Every refresh
+token a session rotates away goes into `mcp_spent_refresh` with its rotation time,
+and is deleted with the session (`ON DELETE CASCADE`), so reuse of any spent
+token, however old, is traced to its session. Random 32-byte values do not need a slow hash, and every `/mcp`
 call looks one up. Each transition is a single conditional statement: completing
 a pending request deletes it in the same transaction that inserts the session;
-redeeming a code and rotating a refresh token are compare-and-set updates, so
-two concurrent attempts cannot both get tokens. Deleting the session row is the
+redeeming a code and rotating a refresh token are compare-and-set updates (the
+winning rotation records its spent token in the same transaction), so two
+concurrent attempts cannot both get tokens. Deleting the session row is the
 only revocation mechanism and ends everything it issued. New `/authorize`
 requests prune expired requests, expired sessions and unredeemed codes.
 

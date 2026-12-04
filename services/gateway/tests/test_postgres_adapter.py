@@ -33,12 +33,19 @@ def engine():
 
 @pytest.fixture
 def adapter(engine):
-    from src.storage.schema import login_challenges, login_limits, mcp_auth_requests, mcp_sessions
+    from src.storage.schema import (
+        login_challenges,
+        login_limits,
+        mcp_auth_requests,
+        mcp_sessions,
+        mcp_spent_refresh,
+    )
 
     with engine.begin() as conn:
         conn.execute(delete(api_keys))
         conn.execute(delete(login_challenges))
         conn.execute(delete(login_limits))
+        conn.execute(delete(mcp_spent_refresh))
         conn.execute(delete(mcp_sessions))
         conn.execute(delete(mcp_auth_requests))
     return PostgresStorageAdapter(engine)

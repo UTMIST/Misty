@@ -1,4 +1,4 @@
-"""MCP sign-in: pending authorizations and sessions (hashes only).
+"""MCP sign-in: pending authorizations, sessions and spent refresh tokens (hashes only).
 
 Revision ID: 003
 Revises: 002
@@ -53,14 +53,26 @@ def upgrade() -> None:
         sa.Column("access_hash", sa.Text, nullable=True, unique=True),
         sa.Column("access_expires_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("refresh_hash", sa.Text, nullable=True, unique=True),
-        sa.Column("prev_refresh_hash", sa.Text, nullable=True, unique=True),
-        sa.Column("rotated_at", sa.DateTime(timezone=True), nullable=True),
     )
     op.create_index("ix_mcp_sessions_person_id", "mcp_sessions", ["person_id"])
     op.create_index("ix_mcp_sessions_expires_at", "mcp_sessions", ["expires_at"])
+    op.create_table(
+        "mcp_spent_refresh",
+        sa.Column("refresh_hash", sa.Text, primary_key=True),
+        sa.Column(
+            "session_id",
+            UUID(as_uuid=True),
+            sa.ForeignKey("mcp_sessions.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
+        sa.Column("spent_at", sa.DateTime(timezone=True), nullable=False),
+    )
+    op.create_index("ix_mcp_spent_refresh_session_id", "mcp_spent_refresh", ["session_id"])
 
 
 def downgrade() -> None:
+    op.drop_index("ix_mcp_spent_refresh_session_id", table_name="mcp_spent_refresh")
+    op.drop_table("mcp_spent_refresh")
     op.drop_index("ix_mcp_sessions_expires_at", table_name="mcp_sessions")
     op.drop_index("ix_mcp_sessions_person_id", table_name="mcp_sessions")
     op.drop_table("mcp_sessions")

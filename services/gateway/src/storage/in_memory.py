@@ -23,8 +23,10 @@ class InMemoryStorageAdapter:
         self._hashes: dict[UUID, str] = {}
         self._mcp_lock = Lock()
         self._mcp_requests: dict[str, McpAuthRequest] = {}
-        # session id -> (session, {"code": .., "access": .., "refresh": .., "prev_refresh": ..})
+        # session id -> (session, {"code": .., "access": .., "refresh": ..})
         self._mcp_sessions: dict[UUID, tuple[McpSession, dict[str, str | None]]] = {}
+        # spent refresh hash -> (session id, spent at); dropped with its session.
+        self._mcp_spent: dict[str, tuple[UUID, datetime]] = {}
 
     def _spend(self, limits: list[policy.Limit], now: datetime) -> bool:
         for key, maximum, _ in limits:
@@ -105,12 +107,26 @@ class InMemoryStorageAdapter:
                 if s.expires_at > now
                 and not (h["access"] is None and (s.code_expires_at or now) <= now)
             }
+            self._mcp_drop_orphans()
             self._mcp_requests[handle_hash] = request.model_copy()
+
+    def _mcp_drop_orphans(self) -> None:
+        # Postgres cascades this from the session row.
+        self._mcp_spent = {k: v for k, v in self._mcp_spent.items() if v[0] in self._mcp_sessions}
 
     def get_mcp_auth_request(self, handle_hash, now):
         with self._mcp_lock:
             item = self._mcp_requests.get(handle_hash)
             return item.model_copy() if item is not None and item.expires_at > now else None
+
+    def rekey_mcp_auth_request(self, handle_hash, new_handle_hash, now):
+        with self._mcp_lock:
+            item = self._mcp_requests.get(handle_hash)
+            if item is None or item.expires_at <= now:
+                return False
+            del self._mcp_requests[handle_hash]
+            self._mcp_requests[new_handle_hash] = item
+            return True
 
     def attach_mcp_challenge(self, handle_hash, challenge_id, now):
         with self._mcp_lock:
@@ -126,7 +142,7 @@ class InMemoryStorageAdapter:
             if item is None or item.expires_at <= now:
                 return False
             del self._mcp_requests[handle_hash]
-            hashes = {"code": code_hash, "access": None, "refresh": None, "prev_refresh": None}
+            hashes = {"code": code_hash, "access": None, "refresh": None}
             self._mcp_sessions[session.id] = (session.model_copy(), hashes)
             return True
 
@@ -176,14 +192,17 @@ class InMemoryStorageAdapter:
 
     def find_mcp_refresh(self, refresh_hash, environment, now):
         with self._mcp_lock:
-            for field, current in (("refresh", True), ("prev_refresh", False)):
-                found = self._mcp_find(field, refresh_hash)
-                if found is not None:
-                    session, _ = found
-                    if session.environment != environment or session.expires_at <= now:
-                        return None
-                    return McpRefreshMatch(session=session.model_copy(), current=current)
-            return None
+            spent_at = None
+            found = self._mcp_find("refresh", refresh_hash)
+            if found is None and refresh_hash in self._mcp_spent:
+                session_id, spent_at = self._mcp_spent[refresh_hash]
+                found = self._mcp_sessions.get(session_id)
+            if found is None:
+                return None
+            session, _ = found
+            if session.environment != environment or session.expires_at <= now:
+                return None
+            return McpRefreshMatch(session=session.model_copy(), spent_at=spent_at)
 
     def rotate_mcp_refresh(
         self, session_id, refresh_hash, new_access_hash, new_refresh_hash, access_expires_at, now
@@ -195,27 +214,24 @@ class InMemoryStorageAdapter:
             session, hashes = found
             if hashes["refresh"] != refresh_hash or session.expires_at <= now:
                 return None
-            session = session.model_copy(
-                update={"access_expires_at": access_expires_at, "rotated_at": now}
-            )
-            hashes = {
-                **hashes,
-                "access": new_access_hash,
-                "refresh": new_refresh_hash,
-                "prev_refresh": refresh_hash,
-            }
+            session = session.model_copy(update={"access_expires_at": access_expires_at})
+            hashes = {**hashes, "access": new_access_hash, "refresh": new_refresh_hash}
             self._mcp_sessions[session_id] = (session, hashes)
+            self._mcp_spent[refresh_hash] = (session_id, now)
             return session.model_copy()
 
     def revoke_mcp_session(self, session_id):
         with self._mcp_lock:
-            return self._mcp_sessions.pop(session_id, None) is not None
+            removed = self._mcp_sessions.pop(session_id, None) is not None
+            self._mcp_drop_orphans()
+            return removed
 
     def revoke_mcp_person_sessions(self, person_id):
         with self._mcp_lock:
             doomed = [k for k, (s, _) in self._mcp_sessions.items() if s.person_id == person_id]
             for key in doomed:
                 del self._mcp_sessions[key]
+            self._mcp_drop_orphans()
             return len(doomed)
 
     def is_ready(self) -> bool:

@@ -1,5 +1,4 @@
 from functools import lru_cache
-from ipaddress import ip_address
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -20,13 +19,11 @@ DEFAULT_MCP_CLIENTS = {
 }
 
 
-def is_loopback_host(host: str | None) -> bool:
-    if host == "localhost":
-        return True
-    try:
-        return ip_address((host or "").strip("[]")).is_loopback
-    except ValueError:
-        return False
+# The only callback hosts accepted, in config and on /authorize. The login
+# page's form-action policy is built from this list, so a registered callback
+# is always one the browser may follow. (IPv6 literals are left out: CSP source
+# expressions cannot name them reliably.)
+LOOPBACK_REDIRECT_HOSTS = ("localhost", "127.0.0.1")
 
 
 class Settings(BaseSettings):
@@ -116,8 +113,10 @@ class Settings(BaseSettings):
                 raise ValueError("each MCP client needs at least one redirect URI")
             for redirect in redirects:
                 target = urlsplit(redirect)
-                if target.scheme != "http" or not is_loopback_host(target.hostname):
-                    raise ValueError("MCP client redirect URIs must be http loopback addresses")
+                if target.scheme != "http" or target.hostname not in LOOPBACK_REDIRECT_HOSTS:
+                    raise ValueError(
+                        "MCP client redirect URIs must be http://localhost or http://127.0.0.1"
+                    )
                 if target.fragment:
                     raise ValueError("MCP client redirect URIs must not have a fragment")
         return value

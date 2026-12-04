@@ -32,6 +32,17 @@ def test_issue_reports_a_duplicate_name_without_a_traceback(monkeypatch, capsys)
     assert captured.out.strip() == ""
 
 
+@pytest.mark.parametrize("name", ["mcp", "MCP", " mcp "])
+def test_issue_refuses_the_mcp_login_app_name(monkeypatch, capsys, name):
+    def unexpected_store():
+        pytest.fail("a reserved name must be refused before connecting to storage")
+
+    monkeypatch.setattr(cli, "_adapter", unexpected_store)
+    assert cli.main(["issue", "--name", name, "--scopes", "auth:email"]) == 1
+    captured = capsys.readouterr()
+    assert "reserved" in captured.err and captured.out == ""
+
+
 @pytest.mark.parametrize("scopes", [[], ["--scopes"], ["--scopes", "admin"], ["--scopes", "typo"]])
 def test_issue_rejects_missing_or_unknown_scopes_before_storage(monkeypatch, scopes):
     def unexpected_store():
