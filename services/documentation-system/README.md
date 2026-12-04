@@ -258,7 +258,7 @@ The service is built around three swappable Protocols, so no concrete dependency
 
 - **`StorageAdapter`** (`contracts/storage.py`) — persistence for docs, sources, and API keys. Two implementations: `InMemoryStorageAdapter` (tests) and `PostgresStorageAdapter` (production). Swapping to Postgres in Task 15 required zero changes to `src/ingest.py` or the routers.
 - **`Fetcher`** (`contracts/fetcher.py`) — `fetch(url) -> FetchResult`. `FetcherRegistry` maps a `source_id` to a concrete fetcher (`web.py` in-process; `connectors.py` for `github` and the Google sources). Fetch-disabled sources skip fetching; `requires_auth` alone does not disable it. Enabled sources without a registered fetcher produce a warning. The web fetcher applies SSRF egress protection (http/https scheme allowlist, public-address validation that blocks private/reserved/link-local/CGN/metadata IPs, per-hop redirect revalidation, pinned connections) and rejects a blocked or malformed URL as a `BlockedURLError` (a `FetchError` subclass). Fetch failures raise `FetchError`, which `ingest_doc` catches and turns into a warning — a doc is still created with the URL as its title.
-- **`DirectoryClient`** (`contracts/directory.py`) — resolves owner labels, verified email identities, active memberships, and only membership-synced Google Group mappings. Owner-label outages degrade; an outage during ACL reconciliation aborts the whole reconciliation so a partial result can never revoke or broaden access.
+- **`DirectoryClient`** (`contracts/directory.py`) — resolves owner labels, verified email identities, active memberships, and managed Google Group mappings with [verified source access](../team-tracking/docs/ARCHITECTURE.md#individual-access-after-rejected-additions). Owner-label outages degrade; an outage during ACL reconciliation aborts the whole reconciliation so a partial result can never revoke or broaden access.
 
 ## Auth model
 
@@ -310,6 +310,7 @@ Machine-readable OpenAPI schema: `GET /openapi.json`. Interactive Swagger UI: `G
 | `SEARCH_EMBED_MODEL` | `openai-embed-3-small` | Neutral embedding alias; `openai-embed-3-large` is also supported at 1536 dimensions |
 | `EMBED_MODEL` | unset | Re-embed target; while it names another model, indexing also builds that model's sets beside the served ones. See [re-embedding](docs/DEPLOYMENT.md#re-embedding-after-a-model-change-209) |
 | `EMBED_MAX_REQUEST_CHARS` | `400000` | Indexing request character budget; keep at or below the LLM service's limit |
+| `SEARCH_OUTCOME_AUDIT_ENABLED` | `false` | Add a bounded search outcome to the existing restricted request audit. See [search outcomes](docs/API.md#search-outcomes). |
 | `SEARCH_MIN_COSINE` | `0.3` | Absolute vector relevance floor, greater than 0 and at most 1; complete keyword matches qualify independently |
 
 The directory key additionally needs `channels:read` for channel search. See

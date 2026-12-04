@@ -138,6 +138,7 @@ Set these per environment (staging vs production) per service.
 | `CONNECTORS_API_KEY` | — | a `connectors` consumer key with the `fetch` scope — see step 4b | — |
 | `LLM_BASE_URL` | — | `http://${{llm.RAILWAY_PRIVATE_DOMAIN}}:${{llm.PORT}}` | — |
 | `LLM_API_KEY` | — | an `llm` consumer key with the `embed` scope — see step 4b | — |
+| Search diagnostics | — | `SEARCH_OUTCOME_AUDIT_ENABLED=false` by default. Enable for the selected catalog deployment. | — |
 | retrieval model | — | `SEARCH_EMBED_MODEL=openai-embed-3-small`, `SEARCH_MIN_COSINE=0.3`; indexing defaults to the search model — see [retrieval rollout](../services/documentation-system/docs/DEPLOYMENT.md#authorized-retrieval) | — |
 | source ACL cadence | — | `SOURCE_ACCESS_REFRESH_AFTER_HOURS=24`, `SOURCE_ACCESS_MAX_AGE_HOURS=48` | — |
 | `CODE_HMAC_SECRET` | — | — | a strong random secret |
@@ -602,6 +603,12 @@ copies. Follow the [service runbook](../services/documentation-system/docs/DISCO
 for all settings, schedule, monitoring, recovery, member instructions and the separate
 production activation gate. Keep #292's existing-document refresh scheduled as well.
 
+## Weekly transcription vocabulary
+
+The documentation-system image also supports the optional staging
+[weekly vocabulary candidate job](../services/documentation-system/docs/DEPLOYMENT.md#weekly-transcription-vocabulary-candidates).
+Configure it as a dedicated scheduled service after verifying the first run.
+
 ## Meeting record persistence
 
 Deploy order for the durable Google Doc path:
@@ -642,6 +649,22 @@ from save failures and recover after a bot restart; see the bot's
 for failed, inaccessible or unsafe-ACL records. Meeting removal uses an internal
 atomic catalog purge with restoration guards; no public generic catalog-purge
 endpoint is exposed.
+
+## Verified GitHub linking (#406)
+
+Apply directory migrations 014 through 016 after PR #403's migration 013.
+Stop linking and drain old workers before deploying the directory and connector
+together. Attach a connector-owned persistent
+volume, provision its encryption key and GitHub App OAuth credentials, then enable
+linking and register `/github`. Expose only the fixed callback and signed webhook
+paths through an HTTPS ingress with query logging disabled. Keep one worker.
+See [the complete setup and recovery guide](../services/connectors/docs/GITHUB-LINKING.md).
+
+## Managed GitHub team mapping (#405)
+
+Apply directory migration 012, then configure the separate connector/admin keys
+and stable organization ID before enabling management. See the
+[service runbook](../services/team-tracking/docs/GITHUB-TEAMS.md).
 
 ## Telemetry pilot
 

@@ -112,6 +112,20 @@ class PersonUpdate(BaseModel):
         return _normalize_email(v) if v is not None else None
 
 
+class PrimaryEmailLookup(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    email: str = Field(min_length=1, max_length=320, repr=False)
+
+    @field_validator("email")
+    @classmethod
+    def normalize(cls, value):
+        email = _normalize_email(value)
+        if not email or "\x00" in email:
+            raise ValueError("email must be nonblank and contain no NUL")
+        return email
+
+
 class PersonSearch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -277,6 +291,20 @@ class TeamGoogleGroup(DirectoryBase):
     last_error: str | None = None
     last_synced_at: datetime | None = None
     pending_changes: list[PendingGroupChange] = Field(default_factory=list)
+    # Internal evidence for person reads. A legacy API/cron write changes updated_at
+    # without clearing these columns, so only an exact row version can authorize.
+    rejected_additions: list[str] = Field(default_factory=list, exclude=True)
+    roster_checked_at: datetime | None = Field(default=None, exclude=True)
+
+    @property
+    def permits_individual_lookup(self) -> bool:
+        return bool(
+            self.status == "failed"
+            and self.group_name
+            and not self.pending_changes
+            and self.rejected_additions
+            and self.roster_checked_at == self.updated_at
+        )
 
 
 class ApiKey(DirectoryBase):

@@ -149,11 +149,14 @@ export function wireDiscordClient(client, { commands, appContext }) {
         newState.channelId &&
         newState.channelId !== oldState?.channelId
       ) {
-        const channel =
-          newState.channel ?? newState.guild?.channels?.cache?.get(newState.channelId);
-        if (channel) {
-          appContext.meetingSurface?.updateVoiceChannel?.(newState.guild.id, channel);
-        }
+        const channel = newState.channel ??
+          newState.guild.channels?.cache?.get(newState.channelId) ?? {
+            id: newState.channelId,
+            guild: newState.guild,
+          };
+        Promise.resolve(
+          appContext.meetingSurface?.updateVoiceChannel?.(newState.guild.id, channel),
+        ).catch(() => console.error('Could not finish recording after voice channel move'));
       }
       onVoiceStateUpdate(oldState, newState);
       onMeetingPrompt(oldState, newState);

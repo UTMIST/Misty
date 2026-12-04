@@ -105,11 +105,11 @@ def test_migration_008_preserves_vector_owned_by_another_role(engine, monkeypatc
     # owners without changing the main test database's privileges or objects.
     name = f"migration_008_{uuid4().hex}"
     admin_engine = create_engine(engine.url.set(database=name))
-    migration_url = engine.url.set(database=name, username=name, password="migration_test_only")
+    migration_url = engine.url.set(database=name, username=name, password="migration@test/only")
     migration_engine = create_engine(migration_url)
     cfg = _alembic_cfg()
     with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as admin:
-        admin.execute(text(f"CREATE ROLE {name} LOGIN PASSWORD 'migration_test_only'"))
+        admin.execute(text(f"CREATE ROLE {name} LOGIN PASSWORD 'migration@test/only'"))
         try:
             admin.execute(text(f"CREATE DATABASE {name} OWNER {name}"))
             with admin_engine.begin() as conn:

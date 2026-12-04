@@ -1,5 +1,6 @@
 """Portable search API and query-embedding boundary; no service implementations."""
 
+from dataclasses import dataclass
 from math import isfinite
 import struct
 from typing import Literal, Protocol
@@ -79,6 +80,13 @@ class ChunkCitation(BaseModel):
     start_offset: int
     end_offset: int
     source_content_hash: str
+
+
+@dataclass
+class SearchIndexCoverage:
+    """Optional per-call observation. Unknown until the authorized storage read finishes."""
+
+    status: Literal["complete", "incomplete", "unverified"] = "unverified"
 
 
 class SearchHit(BaseModel):

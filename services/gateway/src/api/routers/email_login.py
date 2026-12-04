@@ -1,12 +1,16 @@
 import logging
 from asyncio import sleep
+from contextlib import contextmanager
+from functools import wraps
 from datetime import timedelta
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response
 from starlette.concurrency import run_in_threadpool
 
-from contracts.directory import DirectoryClient
+from platform_auth.telemetry import active_span, span, trace_headers
+
+from contracts.directory import DirectoryClient, DirectoryTimeout, DirectoryUnavailable
 from contracts.login import (
     EmailConfirmIn,
     EmailConfirmOut,
@@ -15,8 +19,11 @@ from contracts.login import (
     IssuerOut,
     LoginChallenge,
     PersonStatusOut,
+    VerificationCheckRejected,
     VerificationClient,
     VerificationRateLimited,
+    VerificationTimeout,
+    VerificationUnavailable,
 )
 from contracts.storage import StorageAdapter
 from src import login_policy as policy
@@ -26,6 +33,42 @@ from src.config import get_settings
 
 logger = logging.getLogger("gateway.login")
 router = APIRouter(prefix="/v1/auth", tags=["email login"])
+
+
+def _upstream_outcome(exc):
+    return "timeout" if isinstance(exc, (DirectoryTimeout, VerificationTimeout)) else "unavailable"
+
+
+@contextmanager
+def _component(operation, **options):
+    with span(operation, service="gateway", **options) as call:
+        try:
+            yield call
+        except VerificationRateLimited:
+            call.outcome("cooldown")
+            raise
+        except (DirectoryUnavailable, VerificationUnavailable) as exc:
+            call.outcome(_upstream_outcome(exc))
+            raise
+        except HTTPException as exc:
+            call.outcome(
+                {400: "denied", 429: "rate_limited", 503: "unavailable"}.get(
+                    exc.status_code, "failed"
+                )
+            )
+            raise
+
+
+def _operation(name):
+    def observe(handler):
+        @wraps(handler)
+        def wrapped(*args, **kwargs):
+            with _component(name):
+                return handler(*args, **kwargs)
+
+        return wrapped
+
+    return observe
 
 
 def _issuer() -> str:
@@ -53,8 +96,6 @@ def _eligible(person: dict | None, email: str | None = None) -> UUID | None:
     if person is None:
         return None
     # Reject malformed upstream data, including truthy strings for active.
-    from contracts.directory import DirectoryUnavailable
-
     try:
         if not isinstance(person, dict) or not isinstance(person.get("id"), str):
             raise ValueError()
@@ -70,21 +111,32 @@ def _eligible(person: dict | None, email: str | None = None) -> UUID | None:
 
 def _send_and_activate(challenge, storage, directory, verification):
     if policy.now() >= challenge.expires_at:
-        return
-    person_id = _eligible(directory.get_person_by_email(challenge.email), challenge.email)
-    if person_id is None or policy.now() >= challenge.expires_at:
-        return
-    verification.request_code(f"gateway-login:{challenge.id}", challenge.email)
-    storage.activate_login(challenge.id, person_id, policy.now())
+        return "expired"
+    with _component("login.directory") as call:
+        person_id = _eligible(directory.get_person_by_email(challenge.email), challenge.email)
+        if person_id is None:
+            call.outcome("ineligible")
+            return "ineligible"
+    if policy.now() >= challenge.expires_at:
+        return "expired"
+    with _component("login.send"):
+        verification.request_code(f"gateway-login:{challenge.id}", challenge.email)
+    return "success" if storage.activate_login(challenge.id, person_id, policy.now()) else "expired"
 
 
-async def _deliver(challenge, storage, directory, verification):
+async def _deliver(challenge, storage, directory, verification, parent=None):
+    with _component("login.delivery", parent=parent) as call:
+        call.outcome(await _attempt_delivery(challenge, storage, directory, verification))
+
+
+async def _attempt_delivery(challenge, storage, directory, verification):
     # Runs after the generic response has been sent. Upstream latency and failures
     # must not disclose account existence. No retries after ambiguous delivery.
     for attempt in range(2):
         try:
-            await run_in_threadpool(_send_and_activate, challenge, storage, directory, verification)
-            return
+            return await run_in_threadpool(
+                _send_and_activate, challenge, storage, directory, verification
+            )
         except VerificationRateLimited as exc:
             # Only an explicit pre-send throttle is safe to retry. Keep the same
             # challenge and quota reservation; never wait in a worker thread.
@@ -94,11 +146,14 @@ async def _deliver(challenge, storage, directory, verification):
             ):
                 await sleep(exc.retry_after)
                 continue
+            result = "cooldown"
+        except (DirectoryUnavailable, VerificationUnavailable) as exc:
+            result = _upstream_outcome(exc)
         except Exception:
             # Exceptions may carry URLs, SQL parameters or provider response bodies.
-            pass
+            result = "failed"
         logger.warning("email login delivery failed")
-        return
+        return result
 
 
 def start_login(
@@ -142,18 +197,30 @@ def confirm_login(
         raise invalid
     # Unknown/inactive/pending challenges take the same private verification
     # path: otherwise latency or an outage's 400/503 difference reveals members.
-    email = verification.confirm_code(f"gateway-login:{challenge.id}", code)
+    with _component("login.check") as call:
+        try:
+            email = verification.confirm_code(f"gateway-login:{challenge.id}", code)
+            if email is None:
+                call.outcome("denied")
+        except VerificationCheckRejected as exc:
+            call.outcome(exc.reason)
+            email = None
     if challenge.person_id is None or email != challenge.email:
         raise invalid
-    person_id = _eligible(directory.get_person(str(challenge.person_id)), challenge.email)
+    with _component("login.directory") as call:
+        person_id = _eligible(directory.get_person(str(challenge.person_id)), challenge.email)
+        if person_id != challenge.person_id:
+            call.outcome("ineligible")
     if person_id != challenge.person_id:
         raise invalid
-    if not storage.redeem_login(challenge.id, app_name, policy.now()):
-        raise invalid
+    with _component("login.redeem"):
+        if not storage.redeem_login(challenge.id, app_name, policy.now()):
+            raise invalid
     return person_id, challenge.email
 
 
 @router.post("/email/start", response_model=EmailStartOut, status_code=202)
+@_operation("login.start")
 def start(
     payload: EmailStartIn,
     background: BackgroundTasks,
@@ -166,11 +233,23 @@ def start(
     challenge, deliver = start_login(key.name, payload.email, str(payload.client_ip), storage)
     response.headers["Cache-Control"] = "no-store"
     if deliver:
-        background.add_task(_deliver, challenge, storage, directory, verification)
+        background.add_task(
+            _deliver,
+            challenge,
+            storage,
+            directory,
+            verification,
+            trace_headers().get("traceparent"),
+        )
+        if call := active_span():
+            call.outcome("accepted")
+    elif call := active_span():
+        call.outcome("rate_limited")
     return EmailStartOut(challenge_id=challenge.id, issuer=_issuer())
 
 
 @router.post("/email/confirm", response_model=EmailConfirmOut)
+@_operation("login.confirm")
 def confirm(
     payload: EmailConfirmIn,
     response: Response,
@@ -204,6 +283,7 @@ def issuer(
 
 
 @router.get("/people/{person_id}/status", response_model=PersonStatusOut)
+@_operation("login.status")
 def status(
     person_id: UUID,
     response: Response,
@@ -213,6 +293,8 @@ def status(
 ) -> PersonStatusOut:
     _quota(storage, key.name, "status")
     response.headers["Cache-Control"] = "no-store"
-    return PersonStatusOut(
-        active=_eligible(directory.get_person(str(person_id))) == person_id, issuer=_issuer()
-    )
+    with _component("login.directory") as call:
+        active = _eligible(directory.get_person(str(person_id))) == person_id
+        if not active:
+            call.outcome("ineligible")
+    return PersonStatusOut(active=active, issuer=_issuer())

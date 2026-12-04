@@ -1,6 +1,10 @@
+import { discardBody, readResponseJson } from './httpClient.js';
+import { traceHeaders } from '../telemetry.js';
+
 export class LlmUnavailable extends Error {
-  constructor(message) {
+  constructor(message, kind = 'failed') {
     super(message);
+    this.kind = kind;
     this.name = 'LlmUnavailable';
   }
 }
@@ -33,29 +37,44 @@ export function createLlmClient({ baseUrl, apiKey, fetchImpl = fetch, timeoutMs 
       if (Array.isArray(tools) && tools.length > 0) body.tools = tools;
 
       const controller = new AbortController();
-      const abort = () => controller.abort();
+      const abort = () => controller.abort(signal.reason);
+      const failureKind = () => {
+        if (!controller.signal.aborted) return 'failed';
+        return controller.signal.reason?.name === 'TimeoutError' ? 'timeout' : 'cancelled';
+      };
       signal?.addEventListener('abort', abort, { once: true });
       if (signal?.aborted) abort();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const timer = setTimeout(
+        () => controller.abort(new DOMException('Model request timed out', 'TimeoutError')),
+        timeoutMs,
+      );
       try {
         let resp;
         try {
           resp = await fetchImpl(`${baseUrl}/chat`, {
             method: 'POST',
-            headers,
+            headers: { ...headers, ...traceHeaders() },
+            redirect: 'error',
             body: JSON.stringify(body),
             signal: controller.signal,
           });
         } catch {
-          throw new LlmUnavailable('network error reaching llm service');
+          throw new LlmUnavailable('network error reaching llm service', failureKind());
         }
-        if (!resp.ok) throw new LlmUnavailable(`llm service returned ${resp.status}`);
+        if (!resp.ok) {
+          await discardBody(resp);
+          throw new LlmUnavailable(
+            `llm service returned ${resp.status}`,
+            resp.status === 504 ? 'timeout' : 'failed',
+          );
+        }
         let data;
         try {
-          data = await resp.json();
+          data = await readResponseJson(resp, controller.signal);
         } catch {
-          throw new LlmUnavailable('malformed llm response');
+          throw new LlmUnavailable('malformed llm response', failureKind());
         }
+        if (typeof data?.content !== 'string') throw new LlmUnavailable('malformed llm response');
         return {
           content: data.content,
           model: data.model,

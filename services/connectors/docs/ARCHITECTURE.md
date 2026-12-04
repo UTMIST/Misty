@@ -175,7 +175,7 @@ editor API responses/exports remain exempt. `MediaIoBaseDownload` alone would
 not provide this protection: an ignored Range request can make it buffer the
 whole response before returning a chunk.
 
-## Why no persistence
+## Why no source-content persistence
 
 Caching fetched content here would mean deciding invalidation policy on behalf of every consumer, and holding document text in a service whose entire authorization story is "the caller already checked." Consumers that want a cache own it — documentation-system stores its own content snapshots, with its own staleness rules.
 
@@ -187,7 +187,7 @@ SDK enters the API layer. Each request lists one page of direct shares or one
 folder's immediate children. Format classification uses the same `EXTRACTORS` and
 `text/*` fallback as fetch. Discovery returns no ACLs or content and cannot authorize
 a member. The external catalog runner owns traversal, checkpoints and scheduling;
-connectors remains stateless. See [API](API.md#post-discovergoogle) and the
+the discovery path remains stateless. See [API](API.md#post-discovergoogle) and the
 [discovery runbook](../../documentation-system/docs/DISCOVERY.md).
 
 ## Meeting writes
@@ -195,7 +195,7 @@ connectors remains stateless. See [API](API.md#post-discovergoogle) and the
 `contracts/meeting.py` is the injected writer boundary; only
 `src/sources/meeting_google.py` imports Google OAuth/upload clients.
 `src/api/deps.py` wires it separately from read-only source fetching. Each call
-uses a fresh HTTP transport. Its `_execute()` calls `request.execute(num_retries=0)`
+uses a fresh HTTP transport. Its OAuth transport sends mutations through HTTPX with redirects disabled so a lost response cannot replay a Drive write. Its `_execute()` calls `request.execute(num_retries=0)`
 and raises `MeetingWriteError` with an `uncertain` flag; shared ACL-read errors are
 also translated to that writer contract. Do not substitute read-source errors:
 the writer router returns content-free `{code, uncertain}` details, and callers
@@ -204,3 +204,19 @@ in-memory HTML upload converted in the same Drive create operation; no empty Doc
 is published and retries never replace a human-edited body. See the
 [durable record architecture](../../../docs/MEETING-RECORDING.md#durable-records)
 and [writer API](API.md#meeting-writer-googledocs).
+
+### Recording writer timings
+
+With shared telemetry enabled, the Google meeting writer times a create,
+search or share operation locally. The internal request context ends at
+connectors. A transport failure with an uncertain result is marked ambiguous
+so recording recovery can search for the existing document. Event fields
+contain no Google resource IDs, audience, document content or credentials.
+
+## Verified GitHub accounts (#406)
+
+See [the identity/OAuth contract and operations guide](GITHUB-LINKING.md).
+
+## Managed GitHub team mappings (#405)
+
+See [the HTTP contract, adoption policy and recovery guide](../../team-tracking/docs/GITHUB-TEAMS.md).

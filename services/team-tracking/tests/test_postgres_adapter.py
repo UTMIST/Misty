@@ -1,4 +1,5 @@
 import contextlib
+import logging
 import threading
 from datetime import date
 from uuid import uuid4
@@ -45,6 +46,53 @@ def test_create_and_get_person(adapter):
     assert fetched is not None
     assert fetched.display_name == "Alex"
     assert fetched.primary_email == "alex@utmist.ca"
+
+
+def test_email_lookup_http_privacy_on_postgres(adapter, clean_db, monkeypatch, caplog, capsys):
+    from fastapi.testclient import TestClient
+
+    from src.api.app import create_app
+    from src.api.deps import _default_engine
+    from src.config import get_settings
+
+    canary = f"lookup-{uuid4().hex}@example.invalid"
+    missing = f"absent-{uuid4().hex}@example.invalid"
+    adapter.create_person(PersonCreate(display_name="Fixture", primary_email=canary), actor="seed")
+    monkeypatch.setenv("API_KEY", "test-key")
+    monkeypatch.setenv("PGOPTIONS", "-c lock_timeout=250ms")
+    get_settings.cache_clear()
+    _default_engine.cache_clear()
+    caplog.clear()
+    capsys.readouterr()
+    try:
+        with (
+            caplog.at_level(logging.DEBUG, logger="sqlalchemy.engine"),
+            TestClient(create_app(), headers={"X-API-Key": "test-key"}) as client,
+        ):
+
+            def lookup(**body):
+                return client.post("/people/by-email", json=body)
+
+            found = lookup(email=canary)
+            assert found.status_code == 200 and found.json()["primary_email"] == canary
+            absent = lookup(email=missing)
+            invalid = lookup(email=canary, **{missing: canary})
+            # Another connection holds the table while the real lookup binds the address.
+            with clean_db.begin() as blocker:
+                blocker.execute(text("LOCK TABLE people IN ACCESS EXCLUSIVE MODE"))
+                failed = lookup(email=canary)
+            assert (absent.status_code, invalid.status_code, failed.status_code) == (404, 422, 503)
+            assert failed.json() == {"detail": "lookup unavailable"}
+            assert lookup(email=canary).status_code == 200
+        output = capsys.readouterr()
+        assert "SELECT people." in caplog.text
+        assert "team_tracking.audit" in caplog.text or '"/people/by-email"' in output.out
+        for address in (canary, missing):
+            assert address not in caplog.text + output.out + output.err
+            assert address not in absent.text + invalid.text + failed.text
+    finally:
+        _default_engine().dispose()
+        _default_engine.cache_clear()
 
 
 def test_email_uniqueness_case_insensitive(adapter):
@@ -793,3 +841,52 @@ def test_pg_stale_sync_in_another_process_cannot_readd_a_revoked_member(clean_db
     state = api.get_team_google_group(team.id)
     assert groups.members[state.group_name] == {}
     assert (state.status, state.updated_by) == ("synced", "api")
+
+
+def test_pg_rejected_additions_are_bound_to_the_writing_sync(clean_db):
+    from test_google_groups import FakeGroups, _member, _team
+    from contracts.groups import MembershipIdentityRejected
+    from src.google_groups import sync_team, synced_groups_containing
+
+    storage = PostgresStorageAdapter(clean_db)
+    team = _team(storage)
+    confirmed = _member(storage, team, "confirmed@example.test")
+    groups = FakeGroups()
+    sync_team(storage, groups, team.id, actor="initial")
+    missing = _member(storage, team, "missing@outlook.com")
+
+    def reject(name, email):
+        assert email == missing.primary_email
+        raise MembershipIdentityRejected("definite rejection")
+
+    groups.add_member = reject
+    state = sync_team(storage, groups, team.id, actor="test")
+    fresh = PostgresStorageAdapter(clean_db)
+    assert fresh.get_team_google_group(team.id) == state
+    assert [
+        g.team_id
+        for g in synced_groups_containing(fresh, groups, confirmed, include_individual=True)
+    ] == [team.id]
+
+    # An older API or cron writer only knows the pre-012 columns.
+    with clean_db.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE team_google_groups SET updated_at = updated_at + interval '1 second', last_error = 'list failed' WHERE team_id = :id"
+            ),
+            {"id": team.id},
+        )
+    assert not fresh.get_team_google_group(team.id).permits_individual_lookup
+    assert synced_groups_containing(fresh, groups, confirmed, include_individual=True) == []
+
+
+def test_github_mapping_contract(adapter):
+    from github_mapping_contract import check_github_mapping_contract
+
+    check_github_mapping_contract(adapter)
+
+
+def test_verified_github_identity_contract(adapter):
+    from github_identity_contract import check_github_identity_contract
+
+    check_github_identity_contract(adapter)

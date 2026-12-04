@@ -86,8 +86,9 @@ function buttonId(messages, label) {
     .find((b) => b.label === label)?.custom_id;
 }
 
-test('mixed mention and name/email removals share private review and execute once', async () => {
+test('mixed mention and name/email removals share private review and execute once', async (t) => {
   const f = fixture();
+  const issueToken = t.mock.method(f.ctx.helperActions, 'add');
   f.message.guildId = 'guild';
   f.message.author.createDM = async () => assert.fail('Thread actions must not open a DM');
   const admin = { id: 'admin', active: true, access_level: 'admin' };
@@ -137,12 +138,15 @@ test('mixed mention and name/email removals share private review and execute onc
   await sendHelperReply(f.send, result, { message: f.message, appContext: f.ctx });
   assert.equal(active.size, 2);
   assert.equal(f.privateMessages.length, 0);
-  assert.doesNotMatch(
-    JSON.stringify(f.publicMessages),
-    /Alex|Sam|Infrastructure|example.org|p1|p2/,
-  );
   const reviewId = buttonId(f.publicMessages, 'Review privately');
-  assert.ok(reviewId);
+  assert.equal(issueToken.mock.callCount(), 1);
+  const issued = issueToken.mock.calls[0].result;
+  assert.match(issued, /^[A-Za-z0-9_-]{24}$/);
+  assert.equal(reviewId, `helper:review:${issued}`);
+  const publicFields = JSON.stringify(f.publicMessages, (key, value) =>
+    key === 'custom_id' && value === reviewId ? 'helper:review' : value,
+  );
+  assert.doesNotMatch(publicFields, /Alex|Sam|Infrastructure|example\.org|p1|p2/);
   const intruder = button(reviewId, 'intruder');
   await f.handlers.interactionCreate(intruder);
   assert.doesNotMatch(JSON.stringify(intruder.replies), /Alex|Sam/);
@@ -535,6 +539,138 @@ for (const limit of ['requester', 'global']) {
     assert.doesNotMatch(JSON.stringify(f.publicMessages), /permissions|expired/i);
   });
 }
+
+for (const surface of ['read button', 'review button', 'private preview']) {
+  test(`${surface} only counts a usable action at delivery`, async (t) => {
+    let now = 0;
+    t.mock.method(Date, 'now', () => now);
+    for (const elapsed of [119999, 120000]) {
+      const f = fixture();
+      const sent = [];
+      f.action.confirm = surface !== 'read button';
+      const deliver = async (payload) => {
+        sent.push(payload);
+        if (payload.components?.length) now += elapsed;
+      };
+      if (surface === 'private preview') {
+        f.message.author.createDM = async () => ({ send: deliver });
+      } else {
+        f.message.guildId = 'guild';
+      }
+      const result = await sendHelperReply(
+        deliver,
+        { action: f.action },
+        {
+          message: f.message,
+          appContext: f.ctx,
+        },
+      );
+      const token = sent
+        .find((p) => p.components)
+        ?.components[0].components[0].custom_id.split(':')[2];
+      assert.ok(token);
+      assert.equal(Boolean(f.ctx.helperActions.get(token, 'owner')), elapsed < 120000);
+      assert.equal(result, elapsed < 120000 ? 'action' : 'timeout');
+      assert.equal(sent.filter((p) => p.components?.length).length, 1);
+      assert.equal(f.executed(), 0);
+    }
+  });
+}
+
+test('a button claimed before its send acknowledgement counts as delivered', async (t) => {
+  const f = fixture();
+  f.message.guildId = 'guild';
+  f.action.confirm = false;
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
+  const result = await sendHelperReply(
+    async (payload) => {
+      await f.handlers.interactionCreate(button(buttonId([payload], 'View privately')));
+      now += 120000;
+    },
+    { action: f.action },
+    { message: f.message, appContext: f.ctx },
+  );
+  assert.equal(f.executed(), 1);
+  assert.equal(result, 'action');
+});
+
+test('delivery acknowledgement and expiry extension use one clock observation', async (t) => {
+  let readings;
+  t.mock.method(Date, 'now', () => readings?.shift() ?? (readings ? 120000 : 0));
+  for (const direct of [false, true]) {
+    const f = fixture();
+    readings = null;
+    f.action.confirm = direct;
+    let token;
+    const send = async (payload) => {
+      if (payload.components) {
+        token = payload.components[0].components[0].custom_id.split(':')[2];
+        readings = [119999, 120000];
+      }
+    };
+    if (direct) f.message.author.createDM = async () => ({ send });
+    else f.message.guildId = 'guild';
+    const result = await sendHelperReply(
+      send,
+      { action: f.action },
+      {
+        message: f.message,
+        appContext: f.ctx,
+      },
+    );
+    assert.equal(result, 'action');
+    assert.equal(f.ctx.helperActions.get(token, 'owner'), f.action);
+  }
+});
+
+test('a real click establishes button delivery even when the acknowledgement fails', async () => {
+  for (const claimed of [false, true]) {
+    const f = fixture();
+    f.message.guildId = 'guild';
+    f.action.confirm = false;
+    const notices = [];
+    const result = await sendHelperReply(
+      async (payload) => {
+        if (!payload.components) return notices.push(payload.content);
+        if (claimed)
+          await f.handlers.interactionCreate(button(buttonId([payload], 'View privately')));
+        throw new DOMException('acknowledgement lost', 'TimeoutError');
+      },
+      { action: f.action },
+      { message: f.message, appContext: f.ctx },
+    );
+    assert.equal(result, claimed ? 'action' : 'timeout');
+    assert.equal(notices.length, claimed ? 0 : 1);
+    assert.equal(f.executed(), claimed ? 1 : 0);
+  }
+});
+
+test('a read whose reservation expires before its claim reports timeout', async (t) => {
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
+  for (const guild of [true, false]) {
+    for (const elapsed of [119999, 120000]) {
+      const f = fixture();
+      f.action.confirm = false;
+      if (guild) {
+        f.message.guildId = 'guild';
+        f.action.publicRead = true;
+        f.action.execute = async () => ({ publicReply: { payload: { content: 'read' } } });
+      }
+      f.action.check = async () => {
+        now = elapsed;
+      };
+      now = 0;
+      const result = await sendHelperReply(
+        f.send,
+        { action: f.action },
+        { message: f.message, appContext: f.ctx },
+      );
+      assert.equal(result, elapsed < 120000 ? 'action' : 'timeout');
+    }
+  }
+});
 
 for (const clickAfter of [119999, 120000]) {
   test(`confirmation uses the presentation clock after slow generation and preview (click +${clickAfter}ms)`, async (t) => {

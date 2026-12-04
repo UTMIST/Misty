@@ -1,6 +1,7 @@
 """The same chunk persistence assertions run in both adapter suites."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from functools import partial
 from uuid import uuid4
 
 import pytest
@@ -8,7 +9,10 @@ import pytest
 from contracts.types import MAX_CHUNK_CHARS, DocChunk, SourceGrant
 from contracts.visibility import Actor, DENY, SEE_ALL
 from src.content import content_hash
-from tests.fake_embedder import FAKE_MODEL
+from contracts.vocabulary import VocabularyRunBusy, VocabularySnapshotIncomplete
+from src.indexing import index_doc
+from src.vocabulary import rank_snapshot
+from tests.fake_embedder import FAKE_MODEL, FakeEmbedder
 
 LARGE_MODEL = "text-embedding-3-large"
 
@@ -50,6 +54,162 @@ def make_doc(adapter):
 
 
 class ChunkStorageCases:
+    def test_freshness_counts_each_eligible_doc_once_and_uses_stored_content(self, adapter):
+        now = datetime.now(timezone.utc)
+        since = now - timedelta(days=1)
+        docs = [make_doc(adapter) for _ in range(4)]
+        current, old, never, retired = docs
+        adapter.update_doc(retired.id, {"active": False}, actor="test")
+        for doc, stamp in ((current, now), (old, since)):
+            adapter.upsert_doc_content(
+                doc.id,
+                content_text="abc def",
+                content_hash=content_hash("abc def"),
+                fetched_at=stamp,
+            )
+            adapter.replace_doc_chunks(
+                doc.id,
+                [
+                    make_chunk(text="abc", source_text="abc def"),
+                    make_chunk(ordinal=1, start=4, text="def", source_text="abc def"),
+                ],
+            )
+        # This title makes the old set stale; fetching metadata does not freshen its stored bytes.
+        adapter.update_doc(old.id, {"title": "changed", "fetched_at": now}, actor="test")
+        adapter.replace_source_grants(
+            old.id,
+            origin="google_drive",
+            grants=[],
+            synced_at=now,
+            expires_at=now + timedelta(days=1),
+            actor="test",
+        )
+        expected = {
+            "eligible": 3,
+            "content_current": 1,
+            "content_unknown": 1,
+            "index_current": 1,
+            "index_unknown": 1,
+            "access_current": 1,
+            "access_unknown": 2,
+        }
+        assert adapter.source_freshness(["web"], FAKE_MODEL, since, now) == expected
+        assert adapter.source_freshness([], FAKE_MODEL, since, now) == dict.fromkeys(expected, 0)
+
+    def test_legacy_index_with_a_known_body_change_is_stale(self, adapter):
+        now = datetime.now(timezone.utc)
+        doc = self._with_content(adapter, "original")
+        adapter.replace_doc_chunks(doc.id, [make_chunk(text="original", source_title_hash=None)])
+
+        def index_counts():
+            counts = adapter.source_freshness(["web"], FAKE_MODEL, now - timedelta(days=1), now)
+            return counts["index_current"], counts["index_unknown"]
+
+        assert index_counts() == (0, 1)
+        adapter.upsert_doc_content(
+            doc.id, content_text="updated", content_hash=content_hash("updated"), fetched_at=now
+        )
+        assert index_counts() == (0, 0)
+
+    @pytest.mark.parametrize("blank", ["", " \t\r\n", "\u3000\u2028\x1c\x85"])
+    def test_blank_text_freshness_matches_empty_index(self, adapter, blank):
+        now = datetime.now(timezone.utc)
+        doc = self._with_content(adapter, blank)
+
+        def index_counts():
+            counts = adapter.source_freshness(["web"], FAKE_MODEL, now - timedelta(days=1), now)
+            return counts["eligible"], counts["index_current"], counts["index_unknown"]
+
+        assert index_counts() == (1, 1, 0)
+        # A set left behind when a refresh replaced searchable text with blanks
+        # stays stale until the normal indexer removes it without a paid call.
+        adapter.replace_doc_chunks(doc.id, [make_chunk(source_text="previous text")])
+        assert index_counts() == (1, 0, 0)
+        embedder = FakeEmbedder()
+        assert index_doc(doc.id, storage=adapter, embedder=embedder).status == "cleared"
+        assert not embedder.calls
+        assert index_counts() == (1, 1, 0)
+        visible = blank + "x"
+        adapter.upsert_doc_content(
+            doc.id, content_text=visible, content_hash=content_hash(visible), fetched_at=now
+        )
+        assert index_counts() == (1, 0, 0)
+
+    def test_weekly_vocabulary_records_one_model_and_retries_failed_week(self, adapter):
+        doc = make_doc(adapter)
+        source = "UTMIST UTMIST"
+        model = "text-embedding-3-small"
+        adapter.replace_doc_chunks(
+            doc.id, [make_chunk(text="IgnoreOtherModel", embedding_model=LARGE_MODEL)]
+        )
+        adapter.upsert_doc_content(
+            doc.id, content_text=source, content_hash=content_hash(source), fetched_at=None
+        )
+        assert adapter.replace_doc_chunks_if_current(
+            doc.id,
+            content_hash(source),
+            [make_chunk(text=source)],
+            expected_title_hash=content_hash(doc.title),
+        )
+        # A newly fetched body can differ from the stored index. Rank stored chunks.
+        adapter.upsert_doc_content(
+            doc.id, content_text="new body", content_hash=content_hash("new body"), fetched_at=None
+        )
+        week = date(2026, 11, 23)
+        rank = partial(rank_snapshot, excluded=set(), rule_versions={"ranking": "test"})
+
+        def interrupted(chunks, previous):
+            assert next(iter(chunks)).text == source
+            # A second invocation cannot change the checkpoint mid-run.
+            with pytest.raises(VocabularyRunBusy):
+                adapter.record_vocabulary_week(week, model, rank)
+            raise RuntimeError("interrupted")
+
+        with pytest.raises(RuntimeError, match="interrupted"):
+            adapter.record_vocabulary_week(week, model, interrupted)
+        first = adapter.record_vocabulary_week(week, model, rank)
+        assert [(c.key, c.count) for c in first.candidates] == [("utmist", 2)]
+        assert first.additions == ["utmist"] and first.removals == []
+        assert adapter.record_vocabulary_week(week, model, interrupted) is None
+
+        adapter.replace_doc_chunks(doc.id, [make_chunk(text="UTMIST UTMIST UTMIST")])
+        second = adapter.record_vocabulary_week(week + timedelta(days=7), model, rank)
+        assert [(c.key, c.count) for c in second.candidates] == [("utmist", 3)]
+        assert second.snapshot_id != first.snapshot_id
+        assert second.additions == second.removals == []
+
+        adapter.replace_doc_chunks(doc.id, [make_chunk(text="EigenAI")])
+        third = adapter.record_vocabulary_week(week + timedelta(days=14), model, rank)
+        assert third.additions == ["eigenai"] and third.removals == ["utmist"]
+
+    def test_weekly_vocabulary_retries_incomplete_model_cutovers(self, adapter):
+        week = date(2026, 11, 23)
+        model = "text-embedding-3-small"
+        rank = partial(rank_snapshot, excluded=set(), rule_versions={})
+        assert not adapter.record_vocabulary_week(week - timedelta(days=7), model, rank).candidates
+
+        first, second = make_doc(adapter), make_doc(adapter)
+        adapter.replace_doc_chunks(first.id, [make_chunk(text="Scene3")])
+        adapter.replace_doc_chunks(second.id, [make_chunk(text="EigenAI EigenAI")])
+        original = adapter.record_vocabulary_week(week, model, rank)
+        assert original.additions == ["eigenai"]
+
+        week += timedelta(days=7)
+        adapter.replace_doc_chunks(
+            first.id, [make_chunk(text="Scene3", embedding_model=LARGE_MODEL)]
+        )
+        with pytest.raises(VocabularySnapshotIncomplete):
+            adapter.record_vocabulary_week(week, LARGE_MODEL, rank)
+
+        adapter.replace_doc_chunks(
+            second.id, [make_chunk(text="EigenAI EigenAI", embedding_model=LARGE_MODEL)]
+        )
+        with pytest.raises(VocabularySnapshotIncomplete):
+            adapter.record_vocabulary_week(week, model, rank)
+        retry = adapter.record_vocabulary_week(week, LARGE_MODEL, rank)
+        assert retry.additions == retry.removals == []
+        assert [candidate.key for candidate in retry.candidates] == ["eigenai"]
+
     def test_chunk_round_trip_with_unicode_offsets_and_order(self, adapter):
         doc = make_doc(adapter)
         source = "α😀\r\nUTMIST CPSIF"

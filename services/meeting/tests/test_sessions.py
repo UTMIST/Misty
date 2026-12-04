@@ -1088,3 +1088,38 @@ def test_stop_shares_the_first_drain_observation_with_concurrent_callers(disconn
     first, second = asyncio.run(scenario())
     assert second is first
     assert first.audio_drain == ("disconnected" if disconnect_first else "confirmed")
+
+
+@pytest.mark.parametrize("immediate", [True, False])
+def test_disconnect_teardown_preserves_speech_while_stop_is_flushing(immediate, monkeypatch):
+    from src.api.routers.meetings import _discard_after_grace, _schedule_disconnect_teardown
+    from src.config import get_settings
+
+    async def scenario():
+        flushing = asyncio.Event()
+        release = asyncio.Event()
+
+        class FlushingStream(FakeTranscriptionStream):
+            async def aclose(self):
+                flushing.set()
+                await release.wait()
+                return [] if self.aborted else await super().aclose()
+
+        stream = FlushingStream([{"text": "last words", "start_ms": 0}])
+        registry = SessionRegistry(_make_deps([stream]))
+        session = registry.create("claimed", "guild")
+        session.feed("1", "alice", _pcm(20), ts_ms=0)
+        session.mark_audio_complete(disconnected=True)
+        stopping = asyncio.create_task(session.stop())
+        await flushing.wait()
+        if immediate:
+            monkeypatch.setattr(get_settings(), "disconnect_grace_s", 0)
+            _schedule_disconnect_teardown(registry, session, "claimed")
+        else:
+            await _discard_after_grace(registry, session, "claimed", 0)
+        release.set()
+        result = await stopping
+        assert "last words" in result.transcript
+        assert registry.get("claimed") is None
+
+    asyncio.run(scenario())
