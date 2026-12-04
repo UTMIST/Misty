@@ -16,6 +16,7 @@ from contracts.types import (
     SourceGrant,
 )
 from contracts.visibility import ActorContext, RetrievalContext, SEE_ALL
+from contracts.public_repository import Enrollment
 from contracts.meeting import MeetingRecord
 from contracts.fetcher import FetchResult
 from contracts.vocabulary import BuildVocabularySnapshot, VocabularySnapshot
@@ -59,6 +60,11 @@ class ExistingGoogleDoc(Exception):
 class StorageAdapter(Protocol):
     """Stable contract between the service and persistence. Concrete adapters
     (Postgres, in-memory) implement these with identical semantics."""
+
+    def enroll_repository(self, enrollment: Enrollment) -> Enrollment: ...
+    def get_repository(self, name: str) -> Enrollment | None: ...
+    def remove_repository(self, name: str, generation: UUID) -> bool: ...
+    def reserve_repository_spend(self, day: date, cents: int, cap: int) -> bool: ...
 
     def record_vocabulary_week(
         self, week: date, model: str, build: BuildVocabularySnapshot

@@ -1037,3 +1037,19 @@ ranking and membership differences together. A count or rank change alone
 leaves the membership diff empty. Only selected terms are saved, with no copied
 chunks or source excerpts. The catalog's retrieval path and the meeting service
 do not consume this internal table.
+
+### Public repository authorization
+
+The catalog checks an enrolled generation before and after retrieval. Connectors
+checks the stable IDs and current public visibility using a repo-restricted
+installation token. The bot repeats the catalog check for continuations and
+delivery. Removing and reenrolling a repo invalidates earlier generations.
+The final check and each Discord send are separate network operations.
+
+Issue #409 can add a distinct channel policy using authenticated guild and
+parent-channel assertions, literal `act-as-channel`, current directory mapping
+versions and fresh complete repository-team grants. Bind that policy and its
+invalidation proof to each repo before search and repeat it at the same
+continuation and delivery boundaries. Only the installation credential belongs
+on that path. A personal OAuth result cannot enter the shared evidence set.
+The public endpoints accept no team IDs, person grants or private-access switch.

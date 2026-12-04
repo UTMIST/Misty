@@ -446,6 +446,7 @@ parallel to team-tracking's scoped-key auth.
 | Configuration | Default | Meaning |
 | --- | --- | --- |
 | `RECORDING_TRACE_ENABLED` | `false` | Enable restricted recording diagnostics on the bot. Filter Railway logs in one environment by `trace_id` to join bot stop events to the meeting request. |
+| `GITHUB_PUBLIC_QA_ENABLED` | `false` | Enable enrolled public repository questions in authenticated Discord mentions/DMs when helper tools are enabled. [Pilot setup](../services/documentation-system/docs/DEPLOYMENT.md#public-repository-qa) |
 | `HELPER_TOOLS_ENABLED` | `false` | Literal `true` enables authorized document retrieval and command tools for Discord mentions and DMs |
 
 Enable only after retrieval and the destination's channel configuration are
@@ -964,3 +965,19 @@ for scopes, callback/volume setup and recovery. No private repository Q&A is add
 
 The shared telemetry pilot is opt-in through process environment variables.
 [Producer settings and collection runbook](../docs/OBSERVABILITY-COLLECTION.md)
+
+### Public GitHub repository questions
+
+With both helper flags enabled, an active Misty member can name one enrolled
+`UTMIST/repo` in a mention or DM. The bot also recognizes implementation
+questions phrased as “in Misty.” Name the repository again for a follow-up.
+The account check, destination and enrollment are fixed outside the model.
+Only the public read tool enters this exchange. It shares the existing LLM
+executor, with one tool round/call, two model calls, 120 seconds, 40,000 total
+input tokens and 8,000 output tokens. Before each inference the bot bounds the
+fixed-format request by serialized UTF-8 bytes plus framing. Pilot deployment
+requires a supported byte-level tokenizer. The connector reserves up to 16
+provider operations for discovery and the bot retains capacity for seven
+fresh two-attempt checks after admission. Every Discord message part checks
+again. Logs contain counters and elapsed time. See the
+[catalog admission and spending runbook](../services/documentation-system/docs/DEPLOYMENT.md#public-repository-qa).

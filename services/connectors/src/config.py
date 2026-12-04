@@ -45,6 +45,10 @@ class Settings(BaseSettings):
     # public repositories are fetched unauthenticated, so this is never part
     # of verify_production_secrets. SecretStr for the same reason as
     # google_credentials_json; only the registry unwraps it.
+    github_read_org_id: int = Field(default=0, ge=0)
+    github_read_app_id: int = Field(default=0, ge=0)
+    github_read_installation_id: int = Field(default=0, ge=0)
+    github_read_private_key: SecretStr = SecretStr("")
     github_token: SecretStr = SecretStr("")
     # Transport guard only. documentation-system's own clamp decides what is
     # actually stored; this just stops a pathological file becoming a huge
@@ -89,6 +93,21 @@ def verify_production_secrets(settings: Settings | None = None) -> None:
     # The optional OAuth writer may be disabled, but an enabled writer must
     # have complete configuration outside local (checked below).
     settings = settings or get_settings()
+    read_app = [
+        settings.github_read_org_id,
+        settings.github_read_app_id,
+        settings.github_read_installation_id,
+        settings.github_read_private_key.get_secret_value(),
+    ]
+    if any(read_app):
+        if not all(read_app):
+            raise RuntimeError("GitHub public retrieval requires all GITHUB_READ settings")
+        from google.auth.crypt import RSASigner
+
+        try:
+            RSASigner.from_string(read_app[-1])
+        except (TypeError, ValueError):
+            raise RuntimeError("Invalid GitHub read App private key") from None
     if settings.github_oauth_enabled:
         from urllib.parse import urlsplit
         from cryptography.fernet import Fernet

@@ -66,7 +66,10 @@ from src.storage.schema import (
     sources,
     meeting_records,
     vocabulary_runs,
+    public_repositories,
+    repository_daily_spend,
 )
+from contracts.public_repository import Enrollment
 from contracts.meeting import MeetingRecord
 from src.storage.meeting import changed, catalog_values
 
@@ -172,6 +175,51 @@ class PostgresStorageAdapter:
 
     def __init__(self, engine: Engine) -> None:
         self._engine = engine
+
+    def enroll_repository(self, enrollment: Enrollment) -> Enrollment:
+        try:
+            with self._engine.begin() as conn:
+                conn.execute(insert(public_repositories).values(**enrollment.model_dump()))
+        except IntegrityError:
+            raise ValueError("repository already enrolled") from None
+        return enrollment
+
+    def get_repository(self, name: str) -> Enrollment | None:
+        with self._engine.connect() as conn:
+            row = (
+                conn.execute(
+                    select(public_repositories).where(public_repositories.c.name == name.lower())
+                )
+                .mappings()
+                .first()
+            )
+            return Enrollment.model_validate(row) if row else None
+
+    def remove_repository(self, name: str, generation: UUID) -> bool:
+        with self._engine.begin() as conn:
+            return (
+                conn.execute(
+                    delete(public_repositories).where(
+                        public_repositories.c.name == name.lower(),
+                        public_repositories.c.generation == generation,
+                    )
+                ).rowcount
+                == 1
+            )
+
+    def reserve_repository_spend(self, day: date, cents: int, cap: int) -> bool:
+        if cents > cap:
+            return False
+        total = repository_daily_spend.c.reserved_cents + cents
+        stmt = (
+            pg_insert(repository_daily_spend)
+            .values(day=day, reserved_cents=cents)
+            .on_conflict_do_update(
+                index_elements=["day"], set_={"reserved_cents": total}, where=total <= cap
+            )
+        )
+        with self._engine.begin() as conn:
+            return conn.scalar(stmt.returning(repository_daily_spend.c.reserved_cents)) is not None
 
     def record_vocabulary_week(
         self, week: date, model: str, build: BuildVocabularySnapshot

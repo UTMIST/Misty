@@ -972,3 +972,21 @@ Discord PDF unless its removal is separately requested. The bot implements
 [link delivery and recovery](../../../discord-bot/docs/meeting-delivery.md).
 Removal notices and deletion of already posted Discord links/PDFs remain manual
 admin operations.
+
+## Public repository Q&A
+
+The catalog stores immutable enrollment identities and a new UUID generation
+for each enrollment. Selecting by case-insensitive UTMIST repository name
+resolves that identity. Internal callers authenticate with `X-API-Key`.
+
+| Method and route | Scope | Request and result |
+|---|---|---|
+| `POST /github/public/enroll` | `github-public:manage` | JSON `{"organization_id":17,"repository_id":42,"name":"demo"}` (example IDs). Freshly verifies App access and visibility. 201 returns IDs, normalized name, generation and attested actor. Conflicting enrollment is 409. |
+| `DELETE /github/public/{name}?generation={uuid}` | `github-public:manage` | 204 removes that exact enrollment. A stale generation returns 404. |
+| `POST /github/public/{name}/admit` | `github-public:read` | Empty body. Reserves one enrolled question against the UTC daily cap, checks current public access and returns `{"generation":"…"}`. A disabled pilot returns 503. A spent cap returns 429. |
+| `POST /github/public/{name}/read` | `github-public:read` | JSON with generation, terms and optional branch. Returns the [connector evidence contract](../../connectors/docs/API.md#public-github-repository-operations) only while the enrollment still matches. |
+| `POST /github/public/{name}/check?generation={uuid}` | `github-public:read` | 204 after checking both current enrollment and upstream access. Unknown, removed, replaced, transferred or private repositories deny access. |
+
+Keep the generation inside the bot. Models select lexical terms and an optional
+branch. The read credential is restricted to trusted bot deployments that reserve
+before inference. These operations are independent of catalog document visibility.

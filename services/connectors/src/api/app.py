@@ -44,7 +44,9 @@ def create_app() -> FastAPI:
 
     app.include_router(github_oauth.router)
 
-    from src.api.routers import github_teams
+    from src.api.routers import github_teams, public_repository
+
+    app.include_router(public_repository.router)
 
     app.include_router(github_teams.router)
 

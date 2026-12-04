@@ -315,6 +315,10 @@ Enabled linking fails at boot for incomplete configuration. See
 
 | Setting | Default | Purpose |
 |---|---|---|
+| `GITHUB_READ_ORG_ID` | `0` | Stable UTMIST organization ID for public source reads |
+| `GITHUB_READ_APP_ID` | `0` | Dedicated repository reader App ID |
+| `GITHUB_READ_INSTALLATION_ID` | `0` | Selected-repository installation ID |
+| `GITHUB_READ_PRIVATE_KEY` | empty | Reader App signing PEM. Configure all four together. [Setup and rotation](docs/DEPLOYMENT.md#public-repository-reader) |
 | `GITHUB_ADMIN_TOKEN` | empty | Separate secret administrative credential with organization Members write access |
 | `GITHUB_ORGANIZATION_ID` | `0` | Stable UTMIST organization ID checked before provider operations |
 | `GITHUB_ORGANIZATION` | `UTMIST` | Organization login; stable ID remains authoritative |

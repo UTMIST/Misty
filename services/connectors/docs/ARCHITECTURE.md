@@ -220,3 +220,11 @@ See [the identity/OAuth contract and operations guide](GITHUB-LINKING.md).
 ## Managed GitHub team mappings (#405)
 
 See [the HTTP contract, adoption policy and recovery guide](../../team-tracking/docs/GITHUB-TEAMS.md).
+
+### GitHub MCP source reads
+
+The public reader uses a per-question stdio process with a read-only installation
+token. REST handles identity, installation membership and the exact branch
+head. Source comes from MCP; the tree anchors candidate paths and file hashes
+even when default-branch search races a new commit. Unknown visibility and
+provider outages fail closed. [Source contract](API.md#public-github-repository-operations)

@@ -311,6 +311,8 @@ Machine-readable OpenAPI schema: `GET /openapi.json`. Interactive Swagger UI: `G
 | `EMBED_MODEL` | unset | Re-embed target; while it names another model, indexing also builds that model's sets beside the served ones. See [re-embedding](docs/DEPLOYMENT.md#re-embedding-after-a-model-change-209) |
 | `EMBED_MAX_REQUEST_CHARS` | `400000` | Indexing request character budget; keep at or below the LLM service's limit |
 | `SEARCH_OUTCOME_AUDIT_ENABLED` | `false` | Add a bounded search outcome to the existing restricted request audit. See [search outcomes](docs/API.md#search-outcomes). |
+| `GITHUB_QA_DAILY_CENTS` | `0` | Daily UTC public-repository Q&A ceiling in USD cents. Zero disables the pilot. |
+| `GITHUB_QA_RESERVATION_CENTS` | `100` | Maximum per-question cost reserved at admission. [Calculate for the deployed model](docs/DEPLOYMENT.md#public-repository-qa). |
 | `SEARCH_MIN_COSINE` | `0.3` | Absolute vector relevance floor, greater than 0 and at most 1; complete keyword matches qualify independently |
 
 The directory key additionally needs `channels:read` for channel search. See

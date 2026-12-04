@@ -2,13 +2,11 @@
 
 This is the agreed direction for [#333](https://github.com/UTMIST/Misty/issues/333):
 let Misty answer questions about source code and documentation in UTMIST GitHub
-repositories. Use this plan to create future implementation issues. Nothing
-below is implemented by this documentation change. Detailed API contracts,
-budgets, and rollout checks belong in the implementation issues.
-
-Today, connectors fetches a supplied README or text-file URL through REST. It
-does not search a repository or return GitHub access grants. See the existing
-[fetch contract](../services/connectors/docs/API.md#post-fetch).
+repositories. Phase 1 now has an opt-in implementation. For its HTTP contract and rollout,
+see [public repository Q&A](../services/documentation-system/docs/API.md#public-repository-qa)
+and the [deployment runbook](../services/documentation-system/docs/DEPLOYMENT.md#public-repository-qa).
+The existing [single-file REST fetch](../services/connectors/docs/API.md#post-fetch)
+remains available. The later phases below describe proposed work.
 
 ## The phases at a glance
 

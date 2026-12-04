@@ -70,6 +70,7 @@ export function loadConfig(env = process.env) {
     // Enable authorized document and command tools for Discord helper requests.
     // Default OFF: stays text-only until retrieval and channel configuration are
     // live in the target environment.
+    githubPublicQaEnabled: booleanFlag(env, 'GITHUB_PUBLIC_QA_ENABLED'),
     helperToolsEnabled: booleanFlag(env, 'HELPER_TOOLS_ENABLED'),
     verificationBaseUrl: env.VERIFICATION_BASE_URL.replace(/\/+$/, ''),
     verificationApiKey: env.VERIFICATION_API_KEY,

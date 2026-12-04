@@ -985,3 +985,35 @@ It makes no model, AWS, or Drive calls. After human review, the planned Drive
 destination for the approved Transcribe table is
 `Infrastructure/Misty/Vocabulary/vocabulary.txt`. File export and AWS publishing
 are separate work.
+
+## Public repository Q&A
+
+1. Apply migration 022. Configure the [connector read App](../../connectors/docs/DEPLOYMENT.md#public-repository-reader).
+   Grant the catalog's existing connector consumer `github-public:read` alongside its existing scopes.
+2. Issue a named catalog key with `github-public:manage` to the enrolling maintainer.
+   After owner approval, enroll by the current stable org and repository IDs.
+   Retain the returned generation for removal. Recovery can read IDs, name and
+   generation from `public_repositories`. Remove a stale enrollment before
+   reenrolling a renamed repo. Never substitute new IDs under an old generation.
+3. Add `github-public:read` to the bot's catalog credential, preserving existing
+   document scopes. Verify the LLM service supports the
+   [`single_attempt` chat option](../../llm/docs/API.md#post-chat) before enabling
+   `HELPER_TOOLS_ENABLED` and `GITHUB_PUBLIC_QA_ENABLED` on the selected Discord bot.
+4. Set `GITHUB_QA_RESERVATION_CENTS` to an upper bound on one answer at the
+   selected model's current rates. Include 40,000 input and 8,000 output tokens
+   (including reasoning), plus marginal hosting. For prices in dollars per million
+   tokens, round up `100 × (0.040 × input_price + 0.008 × output_price + hosting_dollars)`.
+   Recalculate before changing model, price tier or limits. Set
+   `GITHUB_QA_DAILY_CENTS` to the approved daily ceiling. Zero disables retrieval.
+   Concurrent admissions atomically reserve against the same UTC day across
+   workers and restarts. A failed/cancelled request retains its reservation.
+5. Inspect `repository_daily_spend(day,reserved_cents)`, bot `github.public_qa`
+   counters/durations and LLM usage. Collect actual cost separately from reserved
+   cents. Withhold production enablement until an approved staging pilot records
+   maintainer-reviewed answers, p95 (target 60s), maximum (120s), actual tokens,
+   actual cost with model/prices, and failure/revocation outcomes on the rollout issue.
+
+To stop, set the daily cap to zero and redeploy the catalog or remove a single
+enrollment immediately. Disable the bot flag for new questions. Before restoring
+the cap, verify installation scope, current IDs, visibility and pricing.
+[HTTP operations](API.md#public-repository-qa)

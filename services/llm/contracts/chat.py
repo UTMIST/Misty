@@ -50,6 +50,7 @@ class ChatRequest(BaseModel):
     model: str | None = None
     max_tokens: int = Field(default=16000, ge=1, le=64000)
     thinking: bool | None = None
+    single_attempt: bool = Field(default=False, strict=True)
     tools: Annotated[list[ToolDefinition], Field(max_length=MAX_TOOLS, strict=True)] | None = None
 
     @property
