@@ -1,7 +1,9 @@
 # Gateway API
 
 The public data API is versioned under `/v1`. `/docs` serves Swagger and
-`/openapi.json` is the generated contract.
+`/openapi.json` is the generated contract. Use each path exactly as documented.
+The router returns 404 for an extra trailing slash. This avoids redirecting an
+authenticated request using the internal HTTP scheme behind a TLS-terminating proxy.
 
 ## Discord resolver
 

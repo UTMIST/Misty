@@ -82,6 +82,15 @@ def confirm(client, challenge, code="123456", **extra):
     )
 
 
+@pytest.mark.parametrize("path", ["/v1/auth/email/start/", "/v1/auth/email/confirm/"])
+def test_login_rejects_trailing_slash_without_redirect(login, path):
+    client, _, _, _ = login
+    response = client.post(path, follow_redirects=False)
+    assert response.status_code == 404
+    assert "location" not in response.headers
+    assert response.headers["cache-control"] == "no-store"
+
+
 @pytest.mark.parametrize(
     "email",
     [
