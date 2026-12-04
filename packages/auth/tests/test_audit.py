@@ -19,13 +19,14 @@ def test_emits_one_json_line_per_request(capsys):
     def ping():
         return {"ok": True}
 
-    TestClient(app).get("/ping")
+    TestClient(app).get("/ping", headers={"X-Real-IP": "192.0.2.1", "X-Forwarded-For": "192.0.2.2"})
     out = capsys.readouterr().out.strip().splitlines()
     entry = json.loads(out[-1])
     assert entry["method"] == "GET"
     assert entry["path"] == "/ping"
     assert entry["status"] == 200
     assert entry["key_name"] is None
+    assert entry["remote"] == entry["peer"] == "testclient"
 
 
 def test_audit_extra_merges_into_line(capsys):
@@ -50,13 +51,19 @@ def test_audit_extra_cannot_override_reserved_keys(capsys):
 
     @app.get("/y")
     def y(request: Request):
-        request.state.audit_extra = {"status": 999, "path": "/spoofed"}
+        request.state.audit_extra = {
+            "status": 999,
+            "path": "/spoofed",
+            "peer": "invalid",
+            "remote": "invalid",
+        }
         return {"ok": True}
 
     TestClient(app).get("/y")
     entry = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert entry["status"] == 200  # real status wins
-    assert entry["path"] == "/y"  # real path wins
+    assert entry["path"] == "/y"
+    assert entry["remote"] == entry["peer"] == "testclient"  # real path wins
 
 
 def test_audit_extra_non_serializable_value_does_not_drop_line(capsys):

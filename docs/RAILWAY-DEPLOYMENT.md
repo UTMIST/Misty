@@ -109,7 +109,11 @@ role's permissions on the target Neon branch as described in the service's
    the four DB-backed services, `node src/registerCommands.js` for the bot).
    `llm`, `meeting`, and `connectors` have no `preDeployCommand` because they
    have no schema.
-3. Generate a public domain for `gateway` only. The other services stay private.
+3. Give the gateway a Railway HTTPS origin. Route its public client domain
+   through the isolated relay. Prepare the relay and matching
+   `GATEWAY_INGRESS_SECRET` before the auto-deploy, following the gateway
+   [public-ingress runbook](../services/gateway/docs/DEPLOYMENT.md#public-ingress).
+   The other Misty services stay private.
 4. **Pin `meeting` to a single replica.** It keeps each live meeting's session
    entirely in process memory, so a given `session_id`'s WebSocket,
    `/transcript` polls, and `/stop` call must all land on the same process.
