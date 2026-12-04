@@ -183,6 +183,10 @@ class EmailPollResult(StrictModel):
     next_page_token: str | None = Field(default=None, min_length=1, max_length=4096)
 
 
+class EmailStorageError(Exception):
+    """Content-free storage failure; never carries SQL parameters or mail content."""
+
+
 class GmailError(Exception):
     def __init__(self, code: str, *, uncertain: bool = False):
         super().__init__(code)

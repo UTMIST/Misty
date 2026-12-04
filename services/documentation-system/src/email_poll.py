@@ -184,6 +184,7 @@ class DocsEmailClient:
             "run_id": run_id,
         }
         resp = self._request("POST", POLL_PATH, params=params, timeout=timeout)
+        completed_this_run = resp.headers.get("X-Misty-Email-Poll-Completed") == run_id
         if resp.status_code != 200:
             # Auth/validation errors (401/403/404/422) reject before poll runs.
             # Any other non-200 (including proxy 502/503/504/408) is treated as
@@ -192,15 +193,19 @@ class DocsEmailClient:
             if resp.status_code in {401, 403, 404, 422}:
                 uncertain = False
             else:
-                uncertain = resp.headers.get("X-Misty-Email-Poll-Completed") != run_id
+                uncertain = not completed_this_run
             raise EmailPollError(
                 f"POST {POLL_PATH} returned HTTP {resp.status_code}", uncertain=uncertain
+            )
+        if not completed_this_run:
+            raise EmailPollError(
+                f"POST {POLL_PATH} missing completion header for run", uncertain=True
             )
         try:
             return EmailPollResult.model_validate(resp.json())
         except (ValueError, ValidationError):
             raise EmailPollError(
-                f"POST {POLL_PATH} returned invalid response shape", uncertain=False
+                f"POST {POLL_PATH} returned invalid response shape", uncertain=True
             ) from None
 
 

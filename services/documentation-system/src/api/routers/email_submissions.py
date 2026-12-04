@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from contracts.directory import DirectoryClient
 from contracts.email import (
     EmailPollResult,
+    EmailStorageError,
     GmailClient,
     GmailError,
     ReceiptStatus,
@@ -110,6 +111,12 @@ def poll_email_submissions(
             actor=actor,
             disconnected=lambda: from_thread.run(request.is_disconnected),
         )
+    except EmailStorageError:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "email_storage_unavailable", "uncertain": True},
+            headers=completion_headers,
+        ) from None
     except GmailError as exc:
         code = 503 if exc.code == "gmail_not_configured" else 502
         raise HTTPException(

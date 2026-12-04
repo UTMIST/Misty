@@ -197,12 +197,12 @@ Migration history:
   updating links. `doc_source_url_backfill` retains exact originals for rollback.
   Downgrading to `017` restores only rows still carrying the replacement URL and drops
   that rollback table; later URL edits and newly inserted documents survive.
-- **`019_email_submissions`** — adds `email_poll_run`, `email_inbox_state`,
+- **`022_email_submissions`** — adds `email_poll_run`, `email_inbox_state`,
   `email_submissions`, `email_processed_messages`, and `email_outbound_sends` for
   durable forwarded-email intake and rate-limited threaded receipts (#457).
-  Downgrading to `018` drops those five tables cleanly while preserving all
-  catalog, chunk, refresh-guard, and meeting records; stop `email_poll` runners
-  before downgrading.
+  Downgrading to `021` drops those five tables cleanly while preserving all
+  catalog, chunk, refresh-guard, meeting, and vocabulary-run records; stop
+  `email_poll` runners before downgrading.
 
 Downgrading `008` removes the chunk table/index, preserving catalog records and full
 content. The database-level `vector` extension remains installed, even if `008`

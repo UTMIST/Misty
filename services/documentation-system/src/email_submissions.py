@@ -146,7 +146,7 @@ class EmailSubmissions:
                         scan_started_at=scan_started_at,
                         scan_page_token=cursor_token,
                         scan_had_failures=scan_had_failures,
-                        scan_deferred_ids=sorted(scan_deferred_ids)[:500],
+                        scan_deferred_ids=sorted(scan_deferred_ids),
                     ),
                     actor=actor,
                 )
@@ -222,7 +222,8 @@ class EmailSubmissions:
                     current_page_token is not None
                     and not restarted_from_bad_token
                     and not exc.uncertain
-                    and exc.code in {"gmail_400", "gmail_404", "gmail_invalid_page_token"}
+                    and exc.code
+                    in {"gmail_400", "gmail_404", "gmail_not_found", "gmail_invalid_page_token"}
                 ):
                     # Persisted Gmail pageToken expired or was rejected: clear it
                     # and restart from page 1 at the pinned scan_after_at boundary
@@ -279,6 +280,9 @@ class EmailSubmissions:
                 raise GmailError("gmail_repeated_page_token")
             seen_tokens.add(page.next_page_token)
             cursor_token = page.next_page_token
+            # scan_deferred_ids tracks page-local progress on the current page;
+            # advancing to the next page resets it while scan_had_failures stays True.
+            scan_deferred_ids.clear()
             if pages >= max_pages or inspected_unseen >= limit:
                 hit_budget = True
                 resume_token = cursor_token
@@ -294,7 +298,7 @@ class EmailSubmissions:
             # Persist continuation so the next batch or next scheduled run
             # resumes at resume_token with the same fixed scan boundary,
             # remembers any earlier deferral, and skips already-failed IDs
-            # within this scan so poison pills cannot starve healthy messages.
+            # on the current page so poison pills cannot starve healthy mail.
             self.storage.save_email_inbox_state(
                 EmailInboxState(
                     mailbox_identity=active_mailbox,
@@ -303,7 +307,7 @@ class EmailSubmissions:
                     scan_started_at=scan_started_at,
                     scan_page_token=resume_token,
                     scan_had_failures=scan_had_failures,
-                    scan_deferred_ids=sorted(scan_deferred_ids)[:500],
+                    scan_deferred_ids=sorted(scan_deferred_ids),
                 ),
                 actor=actor,
             )

@@ -337,6 +337,7 @@ def test_email_poll_runner_checks_scopes_acquires_guard_and_pings_monitor():
             events.append("poll")
             return httpx.Response(
                 200,
+                headers={"X-Misty-Email-Poll-Completed": request.url.params.get("run_id", "")},
                 json={
                     "listed": 2,
                     "accepted": 1,
@@ -489,6 +490,7 @@ def test_email_poll_runner_releases_guard_on_completed_failures_and_resumes_pagi
         if request.url.path == "/email-submissions/poll":
             return httpx.Response(
                 200,
+                headers={"X-Misty-Email-Poll-Completed": request.url.params.get("run_id", "")},
                 json=empty_batch(listed=25, complete=False, has_more=True, next_page_token="page2"),
             )
         return httpx.Response(404)
@@ -541,7 +543,11 @@ def test_email_poll_runner_releases_guard_on_completed_failures_and_resumes_pagi
                 return httpx.Response(200, json={"run_id": str(uuid4())})
             return httpx.Response(500)
         if request.url.path == "/email-submissions/poll":
-            return httpx.Response(200, json=empty_batch(listed=1, accepted=1, complete=True))
+            return httpx.Response(
+                200,
+                headers={"X-Misty-Email-Poll-Completed": request.url.params.get("run_id", "")},
+                json=empty_batch(listed=1, accepted=1, complete=True),
+            )
         return httpx.Response(404)
 
     code, summary = run_poll(
@@ -570,16 +576,19 @@ def test_email_poll_runner_releases_guard_on_completed_failures_and_resumes_pagi
             return httpx.Response(200, json={"run_id": str(uuid4())})
         if request.url.path == "/email-submissions/poll":
             assert "page_token" not in request.url.params
+            hdrs = {"X-Misty-Email-Poll-Completed": request.url.params.get("run_id", "")}
             poll_calls += 1
             if poll_calls == 1:
                 return httpx.Response(
                     200,
+                    headers=hdrs,
                     json=empty_batch(
                         listed=125, complete=False, has_more=True, next_page_token="125"
                     ),
                 )
             return httpx.Response(
                 200,
+                headers=hdrs,
                 json=empty_batch(
                     listed=1, accepted=1, complete=True, has_more=False, next_page_token=None
                 ),
@@ -633,11 +642,13 @@ def test_email_poll_runner_releases_guard_on_completed_failures_and_resumes_pagi
         if request.url.path.startswith("/email-submissions/poll-runs/"):
             return httpx.Response(200, json={"run_id": str(uuid4())})
         if request.url.path == "/email-submissions/poll":
+            hdrs = {"X-Misty-Email-Poll-Completed": request.url.params.get("run_id", "")}
             take = min(3, remaining)
             remaining -= take
             if remaining > 0:
                 return httpx.Response(
                     200,
+                    headers=hdrs,
                     json=empty_batch(
                         listed=20,
                         accepted=take,
@@ -648,6 +659,7 @@ def test_email_poll_runner_releases_guard_on_completed_failures_and_resumes_pagi
                 )
             return httpx.Response(
                 200,
+                headers=hdrs,
                 json=empty_batch(
                     listed=20,
                     accepted=take,
@@ -679,6 +691,7 @@ def test_email_poll_runner_releases_guard_on_completed_failures_and_resumes_pagi
         if request.url.path == "/email-submissions/poll":
             return httpx.Response(
                 200,
+                headers={"X-Misty-Email-Poll-Completed": request.url.params.get("run_id", "")},
                 json=empty_batch(listed=5, complete=False, has_more=True, next_page_token="page2"),
             )
         return httpx.Response(404)
@@ -694,6 +707,65 @@ def test_email_poll_runner_releases_guard_on_completed_failures_and_resumes_pagi
     assert code == 2
     assert "stalled" in summary["error"]
     assert summary["guard_released"] is True
+
+    # 9. A 200 {} without matching completion header must retain the guard and ping /fail.
+    events_no_hdr: list[str] = []
+    mon_no_hdr: list[str] = []
+
+    def handler_200_no_hdr(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api-keys/self":
+            return httpx.Response(200, json={"name": "poller", "scopes": ["emails:write"]})
+        if request.url.path.startswith("/email-submissions/poll-runs/"):
+            events_no_hdr.append(f"{request.method}:guard")
+            return httpx.Response(200, json={"run_id": str(uuid4())})
+        if request.url.path == "/email-submissions/poll":
+            return httpx.Response(200, json={})
+        return httpx.Response(404)
+
+    code, summary = run_poll(
+        ["--require-monitor"],
+        env=base_env,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler_200_no_hdr)),
+        monitor_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda r: (mon_no_hdr.append(r.url.path), httpx.Response(200, text="OK"))[1]
+            )
+        ),
+    )
+    assert code == 2
+    assert summary["drained"] is False
+    assert summary["guard_released"] is False
+    assert events_no_hdr == ["POST:guard"]
+    assert mon_no_hdr[-1].endswith("/fail")
+
+    # 10. Malformed 200 response retains the guard even with a completion header.
+    events_bad_200: list[str] = []
+
+    def handler_bad_200(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api-keys/self":
+            return httpx.Response(200, json={"name": "poller", "scopes": ["emails:write"]})
+        if request.url.path.startswith("/email-submissions/poll-runs/"):
+            events_bad_200.append(f"{request.method}:guard")
+            return httpx.Response(200, json={"run_id": str(uuid4())})
+        if request.url.path == "/email-submissions/poll":
+            return httpx.Response(
+                200,
+                headers={"X-Misty-Email-Poll-Completed": request.url.params.get("run_id", "")},
+                text="not-json",
+            )
+        return httpx.Response(404)
+
+    code, summary = run_poll(
+        [],
+        env=base_env,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler_bad_200)),
+        monitor_client=httpx.Client(
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, text="OK"))
+        ),
+    )
+    assert code == 2
+    assert summary["guard_released"] is False
+    assert events_bad_200 == ["POST:guard"]
 
 
 def test_run_poll_recovers_deferred_first_message_across_two_scheduled_runs():

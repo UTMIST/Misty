@@ -688,8 +688,9 @@ class EmailSubmissionCases:
         svc.retry_due_notifications(limit=1, actor="email-poller")
         assert len(svc.storage.list_due_email_submission_ids(now=clock(), limit=10)) == 1
 
+    @pytest.mark.parametrize("error_code", ["gmail_400", "gmail_not_found"])
     def test_rejected_persisted_page_token_restarts_from_pinned_boundary_with_dedup(
-        self, email_flow
+        self, email_flow, error_code
     ):
         from contracts.email import EmailInboxState
 
@@ -726,7 +727,7 @@ class EmailSubmissionCases:
 
         def reject_stale_token(*, after_epoch_s, page_token, page_size):
             if page_token == "expired_gmail_tok":
-                raise GmailError("gmail_400", uncertain=False)
+                raise GmailError(error_code, uncertain=False)
             return orig_list(
                 after_epoch_s=after_epoch_s, page_token=page_token, page_size=page_size
             )
@@ -739,3 +740,30 @@ class EmailSubmissionCases:
         assert svc.storage.is_email_message_processed(MAILBOX, "msg_tok_1")
         state = svc.storage.get_email_inbox_state(MAILBOX)
         assert state is not None and state.scan_page_token is None
+
+    def test_large_deferred_backlog_preserves_page_progress_past_500_deferred(self, email_flow):
+        svc, gmail, _, clock = email_flow
+        t0 = clock()
+        # 503 persistently failing inspections followed by 1 healthy message.
+        for idx in range(504):
+            mid = f"msg_big_{idx:04d}"
+            gmail.add(
+                make_candidate(
+                    mid,
+                    thread_id=f"thr_big_{idx:04d}",
+                    sender="alice@utmist.ca",
+                    outer_message_id=f"<big-{idx}@utmist.ca>",
+                    received_at=t0 - timedelta(minutes=10),
+                )
+            )
+            if idx < 503:
+                gmail.fail_inspect.add(mid)
+
+        accepted_total = 0
+        for _ in range(30):
+            res = svc.poll(limit=25, max_pages=1, actor="email-poller")
+            accepted_total += res.accepted
+            if not res.has_more:
+                break
+        assert accepted_total == 1
+        assert svc.storage.is_email_message_processed(MAILBOX, "msg_big_0503")

@@ -72,7 +72,7 @@ from src.storage.schema import (
     meeting_records,
     vocabulary_runs,
 )
-from contracts.email import EmailInboxState, EmailSubmission
+from contracts.email import EmailInboxState, EmailStorageError, EmailSubmission
 from contracts.meeting import MeetingRecord
 from src.storage.email import changed_email_submission
 from src.storage.meeting import changed, catalog_values
@@ -677,51 +677,57 @@ class PostgresStorageAdapter:
             sha256(f"email-submission:{submission.mailbox_identity}".encode()).digest()[:8],
             signed=True,
         )
-        with self._engine.begin() as conn:
-            conn.execute(select(func.pg_advisory_xact_lock(lock_key)))
-            match_clauses = [
-                and_(
-                    email_submissions.c.mailbox_identity == submission.mailbox_identity,
-                    email_submissions.c.gmail_message_id == submission.gmail_message_id,
-                )
-            ]
-            if submission.outer_message_id is not None:
-                match_clauses.append(
+        try:
+            with self._engine.begin() as conn:
+                conn.execute(select(func.pg_advisory_xact_lock(lock_key)))
+                match_clauses = [
                     and_(
                         email_submissions.c.mailbox_identity == submission.mailbox_identity,
-                        email_submissions.c.submitter_person_id == submission.submitter_person_id,
-                        email_submissions.c.outer_message_id == submission.outer_message_id,
+                        email_submissions.c.gmail_message_id == submission.gmail_message_id,
                     )
+                ]
+                if submission.outer_message_id is not None:
+                    match_clauses.append(
+                        and_(
+                            email_submissions.c.mailbox_identity == submission.mailbox_identity,
+                            email_submissions.c.submitter_person_id
+                            == submission.submitter_person_id,
+                            email_submissions.c.outer_message_id == submission.outer_message_id,
+                        )
+                    )
+                existing_row = (
+                    conn.execute(select(email_submissions).where(or_(*match_clauses)))
+                    .mappings()
+                    .first()
                 )
-            existing_row = (
-                conn.execute(select(email_submissions).where(or_(*match_clauses)))
-                .mappings()
-                .first()
-            )
-            if existing_row is not None:
-                return EmailSubmission.model_validate(dict(existing_row)), False
-            if (
-                conn.execute(
-                    select(email_submissions.c.submission_id).where(
-                        email_submissions.c.submission_id == submission.submission_id
+                if existing_row is not None:
+                    return EmailSubmission.model_validate(dict(existing_row)), False
+                if (
+                    conn.execute(
+                        select(email_submissions.c.submission_id).where(
+                            email_submissions.c.submission_id == submission.submission_id
+                        )
+                    ).scalar_one_or_none()
+                    is not None
+                ):
+                    raise ValueError("email submission_id already exists")
+                row = (
+                    conn.execute(
+                        insert(email_submissions)
+                        .values(
+                            **submission.model_dump(mode="python", exclude={"pending_payload"}),
+                            pending_payload=submission.pending_payload,
+                        )
+                        .returning(email_submissions)
                     )
-                ).scalar_one_or_none()
-                is not None
-            ):
-                raise ValueError("email submission_id already exists")
-            row = (
-                conn.execute(
-                    insert(email_submissions)
-                    .values(
-                        **submission.model_dump(mode="python", exclude={"pending_payload"}),
-                        pending_payload=submission.pending_payload,
-                    )
-                    .returning(email_submissions)
+                    .mappings()
+                    .one()
                 )
-                .mappings()
-                .one()
-            )
-            return EmailSubmission.model_validate(dict(row)), True
+                return EmailSubmission.model_validate(dict(row)), True
+        except SQLAlchemyError as exc:
+            # Strip SQLAlchemy/driver formatted parameters so sender, subject, and
+            # forwarder note never leak into exception tracebacks or logs.
+            raise EmailStorageError(f"email storage write failed ({type(exc).__name__})") from None
 
     def get_email_submission(self, submission_id: UUID) -> EmailSubmission | None:
         with self._engine.connect() as conn:
@@ -800,24 +806,27 @@ class PostgresStorageAdapter:
         now: datetime | None = None,
     ) -> EmailSubmission | None:
         updated = changed_email_submission(submission, values, actor, now=now)
-        with self._engine.begin() as conn:
-            row = (
-                conn.execute(
-                    update(email_submissions)
-                    .where(
-                        email_submissions.c.submission_id == submission.submission_id,
-                        email_submissions.c.version == submission.version,
+        try:
+            with self._engine.begin() as conn:
+                row = (
+                    conn.execute(
+                        update(email_submissions)
+                        .where(
+                            email_submissions.c.submission_id == submission.submission_id,
+                            email_submissions.c.version == submission.version,
+                        )
+                        .values(
+                            **updated.model_dump(mode="python", exclude={"pending_payload"}),
+                            pending_payload=updated.pending_payload,
+                        )
+                        .returning(email_submissions)
                     )
-                    .values(
-                        **updated.model_dump(mode="python", exclude={"pending_payload"}),
-                        pending_payload=updated.pending_payload,
-                    )
-                    .returning(email_submissions)
+                    .mappings()
+                    .one_or_none()
                 )
-                .mappings()
-                .one_or_none()
-            )
-            return EmailSubmission.model_validate(dict(row)) if row else None
+                return EmailSubmission.model_validate(dict(row)) if row else None
+        except SQLAlchemyError as exc:
+            raise EmailStorageError(f"email storage write failed ({type(exc).__name__})") from None
 
     def reserve_email_outbound_send(
         self,
