@@ -220,3 +220,30 @@ See [the identity/OAuth contract and operations guide](GITHUB-LINKING.md).
 ## Managed GitHub team mappings (#405)
 
 See [the HTTP contract, adoption policy and recovery guide](../../team-tracking/docs/GITHUB-TEAMS.md).
+
+## Gmail forwarding mailbox
+
+`contracts/gmail.py` defines the `GmailMailbox` Protocol; `src/sources/gmail_google.py`
+owns the Google Gmail client and MIME/RFC 8601 parsing, wired in `src/api/deps.py`
+with its own Workspace user OAuth credentials (`gmail.readonly` and `gmail.send`)
+so mailbox access stays isolated from both the read-only Drive service account
+and the `drive.file` meeting writer. Each request builds a fresh no-retry
+`GmailHttp` transport and executes with `num_retries=0`, surfacing
+`GmailError(code, uncertain)`.
+
+Like `/fetch`, connectors is **not** the directory authorization boundary here:
+it verifies transport-level mail authentication from `mx.google.com` (checking
+only the topmost `Authentication-Results` header to block pre-injected headers,
+requiring a single defect-free RFC 5322 `From:` mailbox, comparing
+organizational domains via the Mozilla Public Suffix List for relaxed alignment,
+and enforcing loop and `MAX_EMAIL_BYTES` metadata/streamed raw-byte caps before
+parsing MIME), prunes attachment and `message/*` subtrees before text
+extraction, and separates the forwarder's note from quoted
+`untrusted_claimed_headers`. `documentation-system` resolves whether that
+authenticated address belongs to an active Misty member, owns deduplication and
+outbound rate limits, and reconciles `uncertain: true` reply outcomes via
+`/google/gmail/receipt-check` (checking `X-Misty-Receipt-ID` on the Gmail thread
+and falling back to a bounded `SENT` metadata scan across threads) before
+retrying a send. FastAPI's `RequestValidationError` handler strips submitted
+`input` values and redacts caller-supplied extra field names from 422 responses
+so private email fields are never echoed.
