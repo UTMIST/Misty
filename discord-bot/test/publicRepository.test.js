@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { prepareHelperReply } from '../src/helperFlow.js';
 import { answerPublicRepository } from '../src/publicRepository.js';
+import { sendHelperReply } from '../src/adapters/discord/mentions.js';
 
 function setup({
   revoke = Infinity,
@@ -9,6 +10,7 @@ function setup({
   input = { terms: ['guard'], branch: 'topic/work' },
   broken,
   oversized = false,
+  answer = 'The guard enforces the check.',
 } = {}) {
   let models = 0,
     checks = 0;
@@ -73,7 +75,7 @@ function setup({
             assert.match(JSON.stringify(messages.at(-1).content), /UNTRUSTED/);
             return {
               stop_reason: 'end_turn',
-              content: 'The guard enforces the check.',
+              content: answer,
               usage: { input_tokens: 30, output_tokens: 8 },
             };
           },
@@ -190,6 +192,18 @@ test('publication capacity is finite even when every access check succeeds', asy
   for (let i = 0; i < 5; i++) assert.equal(await reply.canPublish(), true);
   assert.equal(await reply.canPublish(), false);
   assert.equal(flow.requests.filter((op) => op === 'check').length, 7);
+});
+
+test('all Discord parts of a source answer disable mention parsing', async () => {
+  const flow = setup({ answer: 'Repository line mentions @everyone. '.repeat(65) });
+  const reply = await flow.run({ kind: 'channel', guildId: '22', channelId: '33' });
+  const sent = [];
+  await sendHelperReply(async (part) => sent.push(part), reply);
+
+  assert.ok(sent.length > 1);
+  assert.match(sent[0].content, /@everyone/);
+  assert.ok(sent.at(-1).content.includes(flow.url));
+  for (const part of sent) assert.deepEqual(part.allowedMentions, { parse: [] });
 });
 
 test('cancellation while awaiting identity stops before admission and model work', async () => {

@@ -100,13 +100,15 @@ export async function prepareHelperReply(
     const repositories = repositoryNames(question);
     if (repositories.length > 1)
       return { content: 'Please ask about one UTMIST repository at a time.' };
-    if (repositories.length === 1)
-      return appContext.answerPublicRepository({
+    if (repositories.length === 1) {
+      const reply = await appContext.answerPublicRepository({
         name: repositories[0],
         question,
         principal,
         request,
       });
+      return { ...reply, allowedMentions: { parse: [] } };
+    }
   }
 
   if (!toolsAvailable(appContext, context)) {
