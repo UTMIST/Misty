@@ -9,6 +9,7 @@ import { createPromotionService } from './services/promotionService.js';
 import { createTeamService } from './services/teamService.js';
 import { createChannelAccessService } from './services/channelAccessService.js';
 import { createDocService } from './services/docService.js';
+import { createEmailSubmissionService } from './services/emailSubmissionService.js';
 import { createLlmClient } from './clients/llmClient.js';
 import { createHelperService } from './services/helperService.js';
 import { createHelperRequestLimiter } from './helperRequestLimiter.js';
@@ -76,6 +77,7 @@ export function createAppContext(config, { poster, notify, postMeetingLink } = {
   const teamService = createTeamService({ directory });
   const channelAccessService = createChannelAccessService({ directory });
   const docService = createDocService({ docClient, directory });
+  const emailSubmissionService = createEmailSubmissionService({ docClient, directory });
   const llmClient = createLlmClient({
     baseUrl: config.llmBaseUrl,
     apiKey: config.llmApiKey,
@@ -121,6 +123,7 @@ export function createAppContext(config, { poster, notify, postMeetingLink } = {
     teamService,
     channelAccessService,
     docService,
+    emailSubmissionService,
     llmClient,
     helperService,
     helperRequestLimiter,
