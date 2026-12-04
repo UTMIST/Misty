@@ -765,6 +765,43 @@ def test_unknown_mime_charset_falls_back_to_utf8_with_warning():
     assert "unknown charset fallback" in res.warnings
 
 
+def test_unusable_recognized_mime_charset_falls_back_to_utf8_with_warning():
+    raw_bytes = (
+        b"Authentication-Results: mx.google.com; dmarc=pass header.from=utmist.ca\r\n"
+        b"From: member@utmist.ca\r\n"
+        b"To: misty@utmist.ca\r\n"
+        b"Subject: Fwd: IDNA charset\r\n"
+        b"Message-ID: <charset-idna-1@utmist.ca>\r\n"
+        b"Content-Type: text/plain; charset=idna\r\n"
+        b"Content-Transfer-Encoding: 8bit\r\n"
+        b"\r\n"
+        b"Hello from idna charset \xff body.\r\n"
+    )
+    parsed = email.message_from_bytes(raw_bytes, policy=email.policy.default)
+    meta = {
+        "id": "msg_charset_idna",
+        "threadId": "thr_charset_idna",
+        "labelIds": ["INBOX"],
+        "internalDate": INTERNAL_MS,
+        "sizeEstimate": len(raw_bytes),
+        "payload": {"headers": [{"name": k, "value": v} for k, v in parsed.items()]},
+    }
+    raw_b64 = base64.urlsafe_b64encode(raw_bytes).decode("ascii").rstrip("=")
+
+    gmail = FakeGmail()
+    gmail.metadata["msg_charset_idna"] = meta
+    gmail.raw["msg_charset_idna"] = {
+        "id": "msg_charset_idna",
+        "threadId": "thr_charset_idna",
+        "raw": raw_b64,
+    }
+
+    res = build_mailbox(gmail).inspect_message("msg_charset_idna")
+    assert res.classification == "accepted_candidate"
+    assert "Hello from idna charset" in res.forwarded_body
+    assert "unknown charset fallback" in res.warnings
+
+
 @pytest.mark.parametrize(
     "from_addr,dkim_domain,expected",
     [

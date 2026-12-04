@@ -374,12 +374,12 @@ def _part_size_bytes(part: EmailMessage) -> int:
 
 
 def _decode_text_part(part: EmailMessage) -> tuple[str, bool]:
-    """Decode a text/* part safely; fall back to UTF-8 on unknown MIME charsets."""
+    """Decode a text/* part safely; fall back to UTF-8 on unknown or unusable MIME charsets."""
     try:
         content = part.get_content()
         if isinstance(content, str):
             return content, False
-    except (KeyError, LookupError, UnicodeDecodeError, ValueError):
+    except (KeyError, LookupError, UnicodeError, ValueError):
         pass
     raw_payload = part.get_payload(decode=True)
     if not isinstance(raw_payload, (bytes, bytearray)):
@@ -388,7 +388,7 @@ def _decode_text_part(part: EmailMessage) -> tuple[str, bool]:
     if charset:
         try:
             return raw_payload.decode(charset, errors="replace"), False
-        except LookupError:
+        except (LookupError, UnicodeError):
             return raw_payload.decode("utf-8", errors="replace"), True
     return raw_payload.decode("utf-8", errors="replace"), False
 
