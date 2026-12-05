@@ -7,7 +7,9 @@ import { sendHelperReply } from '../src/adapters/discord/mentions.js';
 function setup({
   revoke = Infinity,
   refuse = false,
-  input = { terms: ['guard'], branch: 'topic/work' },
+  input = { terms: ['guard'] },
+  question = 'On branch `topic/work` in UTMIST/Demo, explain the guard.',
+  branch = 'topic/work',
   broken,
   oversized = false,
   answer = 'The guard enforces the check.',
@@ -34,12 +36,16 @@ function setup({
               if (++checks >= revoke) throw Error('denied');
               return true;
             }
-            assert.deepEqual(body, { ...input, generation: 'generation' });
+            assert.deepEqual(body, {
+              terms: input.terms,
+              branch: branch ?? undefined,
+              generation: 'generation',
+            });
             if (broken) throw Object.assign(new Error('no source'), { code: broken });
             return {
               repository: { name },
               commit,
-              branch: 'topic/work',
+              branch: branch ?? 'main',
               warnings: ['Partial tree.'],
               excerpts: [
                 {
@@ -92,7 +98,7 @@ function setup({
         app,
         [
           { role: 'assistant', text: 'previous answer' },
-          { role: 'user', text: 'Explain the guard in UTMIST/Demo' },
+          { role: 'user', text: question },
         ],
         { person: { id: 'active' } },
         destination ?? { kind: 'person' },
@@ -114,6 +120,24 @@ test('DM and unassigned channel repository questions need only the active accoun
     assert.deepEqual(flow.requests, ['admit', 'read', 'check', 'check']);
     assert.equal(await reply.canPublish(), true);
   }
+});
+
+test('the member selects the branch independently of the model', async () => {
+  const named = setup({ question: 'On branch topic/work in UTMIST/Demo, explain the guard.' });
+  assert.match((await named.run()).content, /topic\/work/);
+
+  const defaultBranch = setup({ question: 'Explain the guard in UTMIST/Demo.', branch: null });
+  assert.match((await defaultBranch.run()).content, /main/);
+
+  const override = setup({ input: { terms: ['guard'], branch: 'main' } });
+  assert.doesNotMatch((await override.run()).content, /github\.com/);
+  assert.deepEqual(override.requests, ['admit']);
+
+  const ambiguous = setup({
+    question: 'Compare branch `main` with branch `topic/work` in UTMIST/Demo.',
+  });
+  assert.match((await ambiguous.run()).content, /Please name one branch/);
+  assert.deepEqual(ambiguous.requests, []);
 });
 test('revocation before continuation, after inference, or between parts withholds evidence', async () => {
   for (const at of [1, 2, 3]) {

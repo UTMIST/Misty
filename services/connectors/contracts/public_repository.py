@@ -78,8 +78,8 @@ class ProviderBudget:
     limit: int
     attempts: int = 0
 
-    def charge(self):
-        if self.attempts >= self.limit:
+    def charge(self, *, reserve: int = 0):
+        if self.attempts + reserve >= self.limit:
             raise RepositoryError("budget_exhausted")
         self.attempts += 1
 

@@ -153,9 +153,12 @@ See [the HTTP contract, adoption policy and recovery guide](../../team-tracking/
 
 Connectors hosts the official GitHub MCP server v1.10.1 as a disposable stdio
 child in its own container. The Dockerfile pins the multi-platform image digest.
-The child receives only the freshly minted installation token and exposes
+The child receives a per-session loopback credential and exposes
 `search_code`, `get_repository_tree`, and `get_file_contents` in read-only
-mode. The Python client negotiates MCP 2025-06-18, checks the server version,
+mode. The loopback listener uses the GitHub App installation token when it
+forwards authorized requests to GitHub, charging each request against the
+answer budget before dispatch and rejecting redirects.
+The Python client negotiates MCP 2025-06-18, checks the server version,
 and discards child diagnostics. Review all three wire formats and rerun
 `tests/test_public_repository.py` with `GITHUB_MCP_TEST_BINARY` pointing at the
 matching official binary before changing the pin. That test runs all three

@@ -971,6 +971,9 @@ The shared telemetry pilot is opt-in through process environment variables.
 With both helper flags enabled, an active Misty member can name one enrolled
 `UTMIST/repo` in a mention or DM. The bot also recognizes implementation
 questions phrased as “in Misty.” Name the repository again for a follow-up.
+Select a branch with `on branch topic/work` or put the branch name in backticks
+after the word “branch.” The bot uses GitHub's default branch when no branch
+is selected and asks for clarification when it detects conflicting names.
 The account check, destination and enrollment are fixed outside the model.
 Only the public read tool enters this exchange. It shares the existing LLM
 executor, with one tool round/call, two model calls, 120 seconds, 40,000 total

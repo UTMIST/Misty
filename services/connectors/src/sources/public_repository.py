@@ -15,7 +15,7 @@ from src.sources.github_mcp import session
 
 SHA = re.compile(r"[0-9a-f]{40}")
 EXTENSIONS = set(
-    ".py .js .jsx .ts .tsx .sh .bash .sql .md .rst .txt .json .yaml .yml .toml .ini".split()
+    ".py .js .jsx .mjs .cjs .ts .tsx .mts .cts .sh .bash .sql .md .rst .txt .json .yaml .yml .toml .ini".split()
 )
 SKIP = {
     "node_modules",
@@ -84,13 +84,21 @@ def excerpt(entry, blocks, terms, repo, commit):
         return None
     lines = text.removesuffix("\n").split("\n")
     match = max(range(len(lines)), key=lambda i: sum(t in lines[i].lower() for t in terms))
-    first = max(0, match - 4)
-    last = min(len(lines), first + 16)
-    # Keep complete lines, including genuine blank ones. Never fabricate offsets.
-    while last > first and len("\n".join(lines[first:last]).encode()) > 1400:
-        last -= 1
-    if last <= first or match >= last:
+    first, last = match, match + 1
+    size = len(lines[match].encode())
+    if size > 1400:
         return None
+    # Anchor the window at the hit and keep complete, contiguous lines.
+    for i in range(match - 1, max(-1, match - 5), -1):
+        candidate_size = size + len(lines[i].encode()) + 1
+        if candidate_size > 1400:
+            break
+        first, size = i, candidate_size
+    while last < len(lines) and last - first < 16:
+        candidate_size = size + len(lines[last].encode()) + 1
+        if candidate_size > 1400:
+            break
+        last, size = last + 1, candidate_size
     path = entry["path"]
     return Excerpt(
         path=path,
@@ -113,8 +121,8 @@ class GitHubPublicRepositories:
         self.transport = transport
         self.open_mcp = open_mcp
 
-    async def request(self, budget, client, method, path, token, **kwargs):
-        budget.charge()
+    async def request(self, budget, client, method, path, token, *, reserve=0, **kwargs):
+        budget.charge(reserve=reserve)
         async with client.stream(
             method,
             path,
@@ -158,9 +166,9 @@ class GitHubPublicRepositories:
         metadata = await self.inspect(budget, client, repo, token)
         return token, metadata
 
-    async def inspect(self, budget, client, repo, token):
+    async def inspect(self, budget, client, repo, token, *, reserve=0):
         data = await self.request(
-            budget, client, "GET", "/installation/repositories?per_page=2", token
+            budget, client, "GET", "/installation/repositories?per_page=2", token, reserve=reserve
         )
         rows = data["repositories"]
         if data["total_count"] != 1 or len(rows) != 1:
@@ -210,11 +218,10 @@ class GitHubPublicRepositories:
                 or not SHA.fullmatch(commit)
             ):
                 raise RepositoryError("branch_missing")
-            async with self.open_mcp(token) as call:
+            async with self.open_mcp(token, client=client, repo=repo.name, budget=budget) as call:
 
                 async def checked(name, **args):
-                    await self.inspect(budget, client, repo, token)
-                    budget.charge()
+                    await self.inspect(budget, client, repo, token, reserve=1)
                     return await call(name, **args)
 
                 try:
@@ -283,7 +290,7 @@ async def navigate(call, selection, branch, commit, default):
         subtrees = [e for e in inspected if e["type"] == "tree" and SHA.fullmatch(e["sha"])]
         if subtrees:
             target = max(subtrees, key=lambda e: sum(t in e["path"].lower() for t in terms))
-            # Trade a file call for one pinned subtree call, preserving the total attempt ceiling.
+            # Trade a file call for one pinned subtree call within the navigation limit.
             max_files -= 1
             try:
                 reply = await call(

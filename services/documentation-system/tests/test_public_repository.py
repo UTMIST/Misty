@@ -1,3 +1,5 @@
+import asyncio
+import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
@@ -124,7 +126,6 @@ def test_public_policy_enrollment_replacement_and_spending(monkeypatch):
 
 
 def test_connector_wire_request_and_untrusted_response(monkeypatch):
-    import asyncio
     import httpx
     from contracts.public_repository import Repository, Selection
     from src.fetch.public_repository import HttpPublicRepositories
@@ -168,3 +169,60 @@ def test_connector_wire_request_and_untrusted_response(monkeypatch):
     excerpt["url"] = "https://elsewhere.invalid/forged"
     with pytest.raises(RepositoryError, match="provider_unavailable"):
         asyncio.run(client.read(selection))
+
+
+def test_cancelled_client_stops_active_operation_through_middleware(monkeypatch):
+    monkeypatch.setenv("GITHUB_QA_DAILY_CENTS", "100")
+    storage = InMemoryStorageAdapter()
+    enrollment = Enrollment(**REPO, generation=uuid4(), created_by="maintainer")
+    storage.enroll_repository(enrollment)
+
+    async def run():
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+
+        class Provider:
+            async def read(self, selection):
+                started.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    stopped.set()
+
+        app = create_app()
+        app.dependency_overrides[get_storage] = lambda: storage
+        app.dependency_overrides[get_public_repositories] = Provider
+        body = json.dumps({"generation": str(enrollment.generation), "terms": ["guard"]}).encode()
+        incoming = iter([{"type": "http.request", "body": body}])
+        messages = []
+
+        async def receive():
+            message = next(incoming, None)
+            if message is not None:
+                return message
+            await started.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            messages.append(message)
+
+        async with asyncio.timeout(2):
+            await app(
+                {
+                    "type": "http",
+                    "asgi": {"version": "3.0", "spec_version": "2.4"},
+                    "method": "POST",
+                    "path": "/github/public/demo/read",
+                    "headers": [
+                        (b"x-api-key", AUTH["X-API-Key"].encode()),
+                        (b"content-type", b"application/json"),
+                    ],
+                    "query_string": b"",
+                },
+                receive,
+                send,
+            )
+        assert started.is_set() and stopped.is_set()
+        assert messages[0]["status"] == 499
+
+    asyncio.run(run())

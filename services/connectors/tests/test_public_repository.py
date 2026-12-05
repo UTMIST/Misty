@@ -2,7 +2,6 @@ import asyncio
 import hashlib
 import json
 from contextlib import asynccontextmanager
-from types import SimpleNamespace
 from urllib.parse import quote
 
 import httpx
@@ -119,9 +118,14 @@ def provider(mcp, *, private_at=None, moved=False, installed=True, missing=False
         )
 
     @asynccontextmanager
-    async def session(token):
+    async def session(token, *, client, repo, budget):
         assert token == "ghs_test"
-        yield mcp
+
+        async def call(tool, **args):
+            budget.charge(reserve=1)
+            return await mcp(tool, **args)
+
+        yield call
 
     return GitHubPublicRepositories(
         17, 123, 321, FakeSigner(), transport=httpx.MockTransport(handle), open_mcp=session
@@ -266,126 +270,151 @@ def test_scope_and_bad_body_fail_before_provider(monkeypatch):
         )
 
 
-def test_reviewed_binary_against_fake_github(monkeypatch):
+@pytest.mark.parametrize("limit", [16, 5])
+def test_reviewed_binary_against_fake_github(monkeypatch, limit):
     """Opt in with the release binary path. All upstream requests go to loopback."""
     import base64
     import os
-    import threading
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    from urllib.parse import urlsplit
     from src.sources.github_mcp import session
 
     binary = os.getenv("GITHUB_MCP_TEST_BINARY")
     if not binary:
         pytest.skip("set GITHUB_MCP_TEST_BINARY to the pinned local binary")
     calls = []
-    path = "src/a #b.py"
+    path = "src/a #b.mjs"
+    missing = "src/missing.py"
     text = "guard = True\n"
     entry = blob(path, text)
 
-    class Github(BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
+    def github(request):
+        route = request.url.path
+        calls.append((route, request.headers["Authorization"]))
+        if route.endswith("/search/code"):
+            data = {
+                "total_count": 2,
+                "incomplete_results": False,
+                "items": [
+                    {
+                        "name": "a #b.py",
+                        "path": path,
+                        "sha": entry["sha"],
+                        "repository": {"full_name": "UTMIST/demo"},
+                    },
+                    {"path": missing, "repository": {"full_name": "UTMIST/demo"}},
+                ],
+            }
+        elif "/git/trees/" in route:
+            data = {"tree": [blob(missing, text), entry], "sha": SHA, "truncated": False}
+        elif route.endswith("/contents/" + missing):
+            return httpx.Response(404)
+        elif "/contents/" in route:
+            data = {
+                "name": "a #b.py",
+                "path": path,
+                "type": "file",
+                "sha": entry["sha"],
+                "size": entry["size"],
+                "encoding": "base64",
+                "content": base64.b64encode(text.encode()).decode(),
+            }
+        else:
+            return httpx.Response(404)
+        return httpx.Response(200, json=data)
 
-        def do_GET(self):
-            route = urlsplit(self.path).path
-            if route.endswith("_ping"):
-                self.send_error(404)
-                return
-            calls.append((route, self.headers.get("Authorization", "").split()[-1:]))
-            if route.endswith("/search/code"):
-                data = {
-                    "total_count": 1,
-                    "incomplete_results": False,
-                    "items": [
-                        {
-                            "name": "a #b.py",
-                            "path": path,
-                            "sha": entry["sha"],
-                            "repository": {"full_name": "UTMIST/demo"},
-                        }
-                    ],
-                }
-            elif "/git/trees/" in route:
-                data = {"tree": [entry], "sha": SHA, "truncated": False}
-            elif "/contents/" in route:
-                data = {
-                    "name": "a #b.py",
-                    "path": path,
-                    "type": "file",
-                    "sha": entry["sha"],
-                    "size": entry["size"],
-                    "encoding": "base64",
-                    "content": base64.b64encode(text.encode()).decode(),
-                }
-            else:
-                self.send_error(404)
-                return
-            out = json.dumps(data).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(out)))
-            self.end_headers()
-            self.wfile.write(out)
+    spawn = asyncio.create_subprocess_exec
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Github) as server:
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        host = f"http://127.0.0.1:{server.server_port}"
-        spawn = asyncio.create_subprocess_exec
+    async def local_spawn(_exe, *args, **kwargs):
+        return await spawn(binary, *args, **kwargs)
 
-        async def local_spawn(_exe, *args, env, **kwargs):
-            return await spawn(
-                binary,
-                *args,
-                "--gh-host",
-                host,
-                env={**env, "HTTP_PROXY": host, "HTTPS_PROXY": host},
-                **kwargs,
-            )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", local_spawn)
+    budget = ProviderBudget(limit)
+    selected = Selection(repository=REPO, terms=["missing", "guard"])
 
-        monkeypatch.setattr(asyncio, "create_subprocess_exec", local_spawn)
+    async def run():
+        async with (
+            asyncio.timeout(15),
+            httpx.AsyncClient(
+                base_url="https://api.github.com", transport=httpx.MockTransport(github)
+            ) as client,
+            session("ghs_fixture", client=client, repo="demo", budget=budget) as call,
+        ):
+            return await navigate(call, selected, "main", SHA, True)
 
-        async def run():
-            async with asyncio.timeout(15), session("ghs_fixture") as call:
-                return await navigate(call, selection(), "main", SHA, True)
-
-        try:
-            result = asyncio.run(run())
-        finally:
-            server.shutdown()
-    assert len(result.excerpts) == 1 and result.excerpts[0].text == text.rstrip()
-    assert not result.warnings
-    assert all(token == ["ghs_fixture"] for _, token in calls)
-    assert any(route.endswith("/search/code") for route, _ in calls)
+    if limit == 16:
+        result = asyncio.run(run())
+        assert len(result.excerpts) == 1 and result.excerpts[0].text == text.rstrip()
+        assert result.excerpts[0].url.endswith(f"/{SHA}/src/a%20%23b.mjs#L1-L1")
+    else:
+        with pytest.raises(RepositoryError, match="budget_exhausted"):
+            asyncio.run(run())
+        assert len(calls) == 4  # The final-check slot cannot fund the next file read.
+    assert all(token == "Bearer ghs_fixture" for _, token in calls)
+    assert calls[0][0] == "/search/code"
+    assert calls[2][0].endswith("/contents/" + missing)
+    assert calls[1] == calls[3]  # The Contents 404 triggered another Trees request.
+    assert budget.attempts == len(calls)
 
 
-def test_cancelled_request_stops_active_operation():
-    from fastapi import HTTPException
-    from src.api.routers.public_repository import bounded
-
+def test_cancelled_client_stops_active_operation_through_middleware():
     async def run():
         started = asyncio.Event()
         stopped = asyncio.Event()
 
-        async def work():
-            try:
+        class Provider:
+            async def read(self, selection, budget):
                 started.set()
-                await asyncio.Future()
-            finally:
-                stopped.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    stopped.set()
 
-        class Disconnect:
-            state = SimpleNamespace()
+        app = create_app()
+        app.dependency_overrides[get_public_repositories] = Provider
+        incoming = iter([{"type": "http.request", "body": selection().model_dump_json().encode()}])
+        messages = []
 
-            async def is_disconnected(self):
-                await started.wait()
-                return True
+        async def receive():
+            message = next(incoming, None)
+            if message is not None:
+                return message
+            await started.wait()
+            return {"type": "http.disconnect"}
 
-        with pytest.raises(HTTPException) as err:
-            await bounded(Disconnect(), work(), ProviderBudget(2))
-        assert err.value.status_code == 499 and stopped.is_set()
+        async def send(message):
+            messages.append(message)
+
+        async with asyncio.timeout(2):
+            await app(
+                {
+                    "type": "http",
+                    "asgi": {"version": "3.0", "spec_version": "2.4"},
+                    "method": "POST",
+                    "path": "/github/public/read",
+                    "headers": [
+                        (b"x-api-key", AUTH["X-API-Key"].encode()),
+                        (b"content-type", b"application/json"),
+                    ],
+                    "query_string": b"",
+                },
+                receive,
+                send,
+            )
+        assert started.is_set() and stopped.is_set()
+        assert messages[0]["status"] == 499
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("extension", ["mjs", "cjs", "mts", "cts"])
+def test_module_excerpt_keeps_hit_after_oversized_context(extension):
+    path = f"src/scheduler.{extension}"
+    hit = "export function scheduler() { return true; }"
+    mcp = FakeMcp({path: "const data = '" + "x" * 1500 + "';\n" + hit + "\n"})
+    request = Selection(repository=REPO, terms=["scheduler"])
+    result = asyncio.run(navigate(mcp, request, "main", SHA, True))
+    assert len(result.excerpts) == 1
+    assert result.excerpts[0].text == hit
+    assert result.excerpts[0].url.endswith(f"/{SHA}/{path}#L2-L2")
 
 
 def test_subtree_fallback_finds_branch_only_file_and_keeps_tree_pin():
@@ -456,7 +485,7 @@ def test_config_rejects_incomplete_or_invalid_read_key():
 def test_spent_attempts_block_io_before_the_next_file():
     mcp = FakeMcp({"guard.py": "deny"})
     adapter, requests = provider(mcp)
-    budget = ProviderBudget(5)
+    budget = ProviderBudget(6)
     with pytest.raises(RepositoryError, match="budget_exhausted"):
         asyncio.run(adapter.read(selection(), budget))
     assert budget.attempts == 5

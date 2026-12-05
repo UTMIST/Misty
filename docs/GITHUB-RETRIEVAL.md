@@ -507,7 +507,11 @@ with MCP navigation using the same questions and budgets. Proposed acceptance:
   smoke test; offline fakes alone cannot establish production performance.
 
 Record measured costs and quality against these proposed targets before widening
-enrollment. Provide per-phase rollout flags, token/grant failure recovery steps,
+enrollment. Score the answers actually delivered to members during the controlled
+pilot. The offline navigation comparison supplies expected search symbols to
+both strategies and measures evidence coverage. The 80% answer-quality target
+stays open until the pilot answers are reviewed.
+Provide per-phase rollout flags, token/grant failure recovery steps,
 and disable procedures. Maintainers should review #333's final decision with
 links to this plan, evaluation results, and scoped implementation issues; do not
 mark the design complete solely because this overview exists.

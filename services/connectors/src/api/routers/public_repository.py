@@ -1,5 +1,4 @@
 import asyncio
-from contextlib import suppress
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
@@ -19,14 +18,22 @@ router = APIRouter(
 )
 
 
+async def wait_for_disconnect(request):
+    # FastAPI has already consumed the request body. Block on the effective
+    # ASGI receive channel so this also works through BaseHTTPMiddleware.
+    while (await request.receive())["type"] != "http.disconnect":
+        pass
+
+
 async def bounded(request, operation, budget):
     task = asyncio.create_task(operation)
+    disconnect = asyncio.create_task(wait_for_disconnect(request))
     try:
         async with asyncio.timeout(55):
-            while not task.done():
-                if await request.is_disconnected():
-                    raise HTTPException(499, "cancelled")
-                await asyncio.wait({task}, timeout=0.1)
+            await asyncio.wait({task, disconnect}, return_when=asyncio.FIRST_COMPLETED)
+            if disconnect.done():
+                disconnect.result()
+                raise HTTPException(499, "cancelled")
             return task.result()
     except RepositoryError as error:
         code = str(error)
@@ -45,11 +52,10 @@ async def bounded(request, operation, budget):
         # Provider exceptions can contain source, credentials or request bodies.
         raise HTTPException(502, "provider_unavailable") from None
     finally:
+        task.cancel()
+        disconnect.cancel()
+        await asyncio.gather(task, disconnect, return_exceptions=True)
         request.state.audit_extra = {"github_provider_attempts": budget.attempts}
-        if not task.done():
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
 
 
 @router.post("/check", status_code=204)

@@ -1,5 +1,4 @@
 import asyncio
-from contextlib import suppress
 from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
@@ -53,6 +52,13 @@ def current(name, storage, generation=None):
 
 def identity(row):
     return Repository(**row.model_dump(include={"organization_id", "repository_id", "name"}))
+
+
+async def wait_for_disconnect(request):
+    # The body has already been parsed. Polling is_disconnected() can miss
+    # messages delivered through BaseHTTPMiddleware.
+    while (await request.receive())["type"] != "http.disconnect":
+        pass
 
 
 @router.post("/enroll", response_model=Enrollment, status_code=201, dependencies=[manage])
@@ -121,17 +127,17 @@ async def read(
     task = asyncio.create_task(
         invoke(provider.read(Selection(repository=repo, terms=body.terms, branch=body.branch)))
     )
+    disconnect = asyncio.create_task(wait_for_disconnect(request))
     try:
-        while not task.done():
-            if await request.is_disconnected():
-                raise HTTPException(499, "cancelled")
-            await asyncio.wait({task}, timeout=0.1)
+        await asyncio.wait({task, disconnect}, return_when=asyncio.FIRST_COMPLETED)
+        if disconnect.done():
+            disconnect.result()
+            raise HTTPException(499, "cancelled")
         result = task.result()
     finally:
-        if not task.done():
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
+        task.cancel()
+        disconnect.cancel()
+        await asyncio.gather(task, disconnect, return_exceptions=True)
     await run_in_threadpool(current, name, storage, body.generation)
     if result.repository != repo or (body.branch is not None and result.branch != body.branch):
         raise HTTPException(502, "invalid_provider_response")

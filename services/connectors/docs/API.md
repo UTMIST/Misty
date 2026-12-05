@@ -310,11 +310,12 @@ slashes. A missing head returns 404 `branch_missing`. Denied or removed access
 returns 403, disabled credentials return 503, and upstream or malformed
 responses return 502. No fallback to REST ingestion or another credential occurs.
 
-The per-read limits are 55 seconds, 16 provider attempts (each direct GitHub
-request or MCP tool invocation counts), 5,000 inspected tree entries, four
+The per-read limits are 55 seconds, 16 outbound GitHub request attempts
+including calls made inside MCP tools, 5,000 inspected tree entries, four
 regular files, 256 KiB per file and 1 MiB total source. A truncated tree may
 trade one file call for a targeted subtree. Each excerpt contains up to 16
 complete lines and 1,400 UTF-8 bytes. Checks have a separate two-attempt ceiling.
+The navigation budget reserves one attempt for the final visibility check.
 Attempts are charged before dispatch and recorded in the content-free audit
 field `github_provider_attempts`. Exhaustion returns 429. No rate-limit wait
 or automatic tool retry is scheduled.

@@ -8,6 +8,7 @@ const UNAVAILABLE = 'Public repository Q&A is unavailable for this repository.';
 const INCOMPLETE =
   'I could not verify enough repository evidence to answer. Try a narrower question.';
 const REVOKED = 'I could not confirm continued access to the repository. Please ask again.';
+const CLARIFY_BRANCH = 'Please name one branch using the format on branch `my-branch`.';
 const repositoryPattern = /(?<![\w/])UTMIST\/([\w.-]{1,100})(?![\w./-])/gi;
 const documentRequest =
   /^(?:please\s+)?(?:find|search(?: for)?|look up|show(?: me)?|open|list|get)\s+(?:(?:the|a|an|all|any|my)\s+)?(?:catalog\b|(?:documents?|docs?|links?|urls?)\s+(?:about|for|on|from|related to|in)\b)/i;
@@ -34,15 +35,27 @@ export function repositoryNames(text) {
   return [];
 }
 
+function requestedBranch(question) {
+  const branches = new Set();
+  for (const [, quoted, bare] of question.matchAll(
+    /\bbranch\s+`([^`\r\n]*)`|\b(?:on|from|in|at|use|compare)\s+(?:the\s+)?branch\s+([^`\s,?!;]+)/gi,
+  )) {
+    const branch = quoted ?? bare?.replace(/\.+$/, '');
+    if (!branch || branch.length > 1024 || !/^[\w./-]+$/.test(branch)) return null;
+    branches.add(branch);
+  }
+  if (branches.size > 1) return null;
+  return branches.values().next().value;
+}
+
 const definition = {
   name: 'read_public_repository',
   description:
-    'Retrieve source from the requested public repository. Put the most specific search symbol first. Use a branch only if requested.',
+    'Retrieve source from the requested public repository. Put the most specific search symbol first.',
   input_schema: {
     type: 'object',
     properties: {
       terms: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 8 },
-      branch: { type: 'string' },
     },
     required: ['terms'],
     additionalProperties: false,
@@ -77,6 +90,8 @@ export async function answerPublicRepository({
     return !lifetime.aborted;
   }
   if (!question || Buffer.byteLength(question) > 6000) return { content: INCOMPLETE };
+  const branch = requestedBranch(question);
+  if (branch === null) return { content: CLARIFY_BRANCH };
   // Every HTTP attempt reserves its worst-case provider operations before I/O.
   // 2 admission + 16 for pinned navigation leaves 14 for seven fresh checks.
   let checksLeft = 7;
@@ -118,11 +133,7 @@ export async function answerPublicRepository({
           input.terms.some(
             (term) => typeof term !== 'string' || !/^[A-Za-z0-9_]{1,64}$/.test(term),
           ) ||
-          (input.branch !== undefined &&
-            (typeof input.branch !== 'string' ||
-              !input.branch.length ||
-              input.branch.length > 1024)) ||
-          Object.keys(input).some((key) => !['terms', 'branch'].includes(key))
+          Object.keys(input).some((key) => key !== 'terms')
         ) {
           failure = INCOMPLETE;
           throw new Error('invalid search');
@@ -132,14 +143,14 @@ export async function answerPublicRepository({
             docClient.publicRepository(
               name,
               'read',
-              { ...input, generation },
+              { terms: input.terms, branch, generation },
               AbortSignal.any([lifetime, signal]),
             ),
           );
           if (
             result.repository.name.toLowerCase() !== name ||
             !/^[a-f\d]{40}$/.test(result.commit) ||
-            (input.branch !== undefined && result.branch !== input.branch) ||
+            (branch !== undefined && result.branch !== branch) ||
             !Array.isArray(result.excerpts) ||
             result.excerpts.length > 4 ||
             !Array.isArray(result.warnings) ||
