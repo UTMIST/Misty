@@ -23,11 +23,79 @@ returns 403. Consumers use their regular issued gateway key at the public hostna
 ## MCP
 
 `/mcp` is the [Model Context Protocol](https://modelcontextprotocol.io)
-endpoint, using Streamable HTTP. It exists only when `MCP_ENABLED=true`;
-otherwise every method that passes the ingress check answers `404`. It has no tools and no sign-in yet, so
-every request answers `401` with a `WWW-Authenticate: Bearer` header. Design and
-rollout: [`docs/MISTY-MCP.md`](../../../docs/MISTY-MCP.md) and
-[architecture](ARCHITECTURE.md#mcp-endpoint).
+endpoint, using Streamable HTTP. When MCP is disabled, requests that pass the
+ingress check receive `404`. With `MCP_ENABLED=true`, requests need
+`Authorization: Bearer` with a live MCP access token issued for this gateway's
+`/mcp` in this environment. Missing or invalid tokens receive `401` with
+`WWW-Authenticate: Bearer`. When sign-in is enabled, that header carries
+`resource_metadata` pointing at discovery. No tools exist yet (#442). Design and rollout:
+[`docs/MISTY-MCP.md`](../../../docs/MISTY-MCP.md) and
+[architecture](ARCHITECTURE.md#mcp-sign-in-and-sessions).
+
+### MCP sign-in
+
+These routes require both `MCP_ENABLED` and `EMAIL_LOGIN_ENABLED`. When
+either is disabled, requests that pass the ingress check receive `404`.
+`<origin>` is the client-facing `GATEWAY_PUBLIC_URL`.
+
+| Route | Purpose |
+|---|---|
+| `GET /.well-known/oauth-protected-resource/mcp` | RFC 9728 document: resource `<origin>/mcp`, authorization server `<origin>`. |
+| `GET /.well-known/oauth-authorization-server` | RFC 8414 document. Issuer `<origin>`; S256 only; public clients (`none`); client ID metadata documents; no registration endpoint. |
+| `GET /authorize` | Authorization-code request. Requires an allowlisted `client_id`, a `redirect_uri` registered for it on `localhost` or `127.0.0.1` (any port), `code_challenge_method=S256` with a 43-character base64url `code_challenge`, `state` of at most 512 printable ASCII characters if sent, and `resource=<origin>/mcp`. Unknown clients, bad redirects and any other `state` get a direct `400` that does not repeat the state; other errors redirect to the client with `error` (`invalid_target` for a wrong or missing resource, `invalid_request` for a malformed challenge). Nothing is stored for a refused request. Success redirects to the login page. |
+| `GET /mcp/login`, `POST /mcp/login/email`, `/code`, `/restart` | The browser login page (HTML). |
+| `POST /token` | `authorization_code` (with the PKCE `code_verifier`) or `refresh_token` grant. Returns `access_token`, `refresh_token`, `token_type=Bearer`, `expires_in`. `resource` is optional; any value other than `<origin>/mcp` gets `400 invalid_target` before the code is spent or the refresh token rotated. Other errors use RFC 6749 bodies, mostly `invalid_grant`. |
+| `POST /revoke` | RFC 7009. Either token ends the whole session. Always `200` for a known client. |
+
+Clients are pinned in `MCP_ALLOWED_CLIENTS` (default: Claude Code's
+`https://claude.ai/oauth/claude-code-client-metadata` with
+`http://localhost/callback` and `http://127.0.0.1/callback`). Redirect URIs must
+be `http://localhost` or `http://127.0.0.1`, the hosts the login page's
+`form-action` policy allows; other loopback addresses (`[::1]`, `127.0.0.2`) are
+refused at startup. The gateway never fetches a metadata document, so a client
+that changes its document needs a config change. There is no dynamic client
+registration.
+
+**Login page.** `/authorize` sends the browser to `/mcp/login?request=<handle>`.
+The first visit spends that handle and sets a fresh one in a `__Host-` cookie
+(`Secure`, `HttpOnly`, `SameSite=Lax`), then redirects to `/mcp/login`; the
+handle that passed through the address bar no longer works, and the gateway's
+access log shows `/mcp/login?[redacted]`. Every login-page response sends
+`no-store`, a script-free CSP with `frame-ancestors 'none'`,
+`X-Frame-Options: DENY` and `Referrer-Policy: same-origin`; form posts need a
+same-origin `Origin` (or `Sec-Fetch-Site: same-origin`) and otherwise get `403`.
+Each form carries the ID of the sign-in it was shown for. One browser holds one
+pending sign-in, so starting a second replaces the cookie; a post from the
+older tab gets `409` and changes nothing. Reopening a spent `?request=` link
+shows the expired page and leaves a newer sign-in's cookie in place. The page
+shows nothing a visitor typed. It runs [email login](#email-login) under the
+app name `mcp`. The edge limit and browser login use the same address for
+quotas. The relay attests the client IP for forwarded requests, and direct
+connections use the socket peer. Per-IP and per-mailbox limits are shared
+across apps. MCP has its own per-app budget, and a challenge started here
+cannot be confirmed through `/v1/auth`.
+Members and non-members get the same "check your email" step; mail is sent after
+the response. After a correct code the browser is redirected to the client's
+loopback address with a single-use authorization code (60 seconds) and the
+client's `state`. Pending sign-ins expire after 10 minutes.
+
+**Tokens and sessions.** Each sign-in is one session for one member, client,
+environment (`misty:<GATEWAY_ENV>`) and resource. Access tokens last
+`MCP_ACCESS_TOKEN_TTL_SECONDS` (default one hour); the session and its refresh
+token last a fixed `MCP_SESSION_TTL_DAYS` (default 30) from sign-in, and no
+access token outlives the session. Every refresh rechecks active membership in
+the directory (a directory outage answers `503` and keeps the token usable; a
+former member's session is deleted). Refresh rotates both tokens, and every
+spent refresh token is remembered until the session ends. Reusing a spent token
+within `MCP_REFRESH_GRACE_SECONDS` (default 10) of its rotation is refused but
+keeps the session, so a second window can pick up the winner's tokens; reusing
+any spent token later, however many rotations ago, deletes the session. Tokens are prefixed `mcp_at_`/`mcp_rt_`
+and stored only as SHA-256 hashes.
+
+Audit lines carry `mcp_event` (`authorize`, `sign_in`, `sign_in_failed` with a
+`reason`, `token_issued`, `refresh`, `refresh_race`, `refresh_reuse_revoked`,
+`refresh_denied`, `logout`, and the CLI's `admin_revoke`) with `client_id` and
+`session_id`, never tokens, codes or email addresses.
 
 ## Health
 
@@ -164,7 +232,8 @@ identities; leave room for issuer checks and size shared-IP traffic separately.
 This is a request budget, not a measured throughput guarantee. Increasing it does
 not extend how long a retired member can retain access.
 
-Missing/invalid key → 401; missing scope → 403; body receive deadline → 408;
+Missing/invalid key → 401; missing scope, or a key named `mcp` (reserved for
+MCP sign-in) → 403; body receive deadline → 408;
 oversized body → 413; invalid input → 422; disabled login or unavailable upstream → 503.
 
 ### Compute integration responsibilities

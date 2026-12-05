@@ -55,7 +55,7 @@ The original design buffered each speaker's PCM and re-transcribed the whole acc
 
 The current design opens **one persistent Transcribe stream per speaker** on their first frame and feeds it as audio arrives. Consequences, all of them load-bearing:
 
-- **Audio is sent exactly once and never replayed.** Each decoded PCM chunk goes straight to that speaker's stream and is dropped.
+- **Audio is sent exactly once and never replayed.** A connection retry or idle-session rollover carries the current unsent chunk forward. Once a send starts, even a lost acknowledgment cannot replay that chunk. Its duration remains in the speaker timeline so words from the next stream retain their original timestamps.
 - **`/transcript` is a free read.** It returns what the streams have already finalized — no AWS call, no cost, no latency. Poll it as often as you like.
 - **Nothing retains the audio**, because nothing needs to replay it.
 
@@ -103,7 +103,7 @@ Two teardown paths, and picking the wrong one is expensive:
 
 `discard()` deliberately skips the finalize pipeline: paying for an LLM call plus a PDF render that nobody will read is pure waste.
 
-**A disconnect no longer routes straight to `discard()`.** It used to, and that was a data-loss bug rather than a saving: the transcript is already assembled in memory when the socket dies, so destroying it immediately meant a client whose connection dropped had nothing left to claim — its follow-up `POST /stop` 404'd. Two fully-transcribed production meetings were lost that way in a single morning. A disconnect now **holds** the session for `DISCONNECT_GRACE_S` (default 60 s) and releases the audio barrier. At expiry, `discard()` runs if the session is still registered, even if `/stop` has begun. Starting stop does not cancel the timer, so recovery can still lose an unfinished transcription tail; see the [disconnect contract](API.md#disconnect). Nothing is finalized unless a client requests it.
+**A disconnect no longer routes straight to `discard()`.** It used to, and that was a data-loss bug rather than a saving: the transcript is already assembled in memory when the socket dies, so destroying it immediately meant a client whose connection dropped had nothing left to claim — its follow-up `POST /stop` 404'd. Two fully-transcribed production meetings were lost that way in a single morning. A disconnect now **holds** the session for `DISCONNECT_GRACE_S` (default 60 s) and releases the audio barrier. A stop accepted before teardown owns the remaining speech flush and cleanup. See the [disconnect contract](API.md#disconnect). Nothing is finalized unless a client requests it.
 
 The window is short on purpose. A held session keeps its Transcribe streams parked, so this trades a bounded amount of idle AWS state for the ability to recover a meeting; it is not a general-purpose resume mechanism. Reconnecting to a held session is deliberately *not* supported — a second WS connect for a live `session_id` still closes with 1008.
 
@@ -205,7 +205,31 @@ checks in the [live verification checklist](../README.md#live-verification).
 `SessionRegistry` injects a `RecordHandoff` from `wiring.py`. Stop finalizes once
 and hands text/metadata to documentation-system before cleanup. The HTTP adapter
 owns a bounded in-memory retry task, protected from HTTP cancellation; it holds
-no audio. It acknowledges durability only after a 200/202 catalog response.
+no audio. Each catalog attempt has a ten-second deadline including the response body.
+The remaining recovery window can shorten that deadline on a retry. Shutdown cancels
+outstanding deliveries and releases their in-memory payloads. The adapter
+acknowledges durability only when a 200/202 catalog receipt identifies the
+submitted meeting and includes a recognized catalog persistence state.
 After that, Postgres and the catalog's hourly runner own recovery. See the
 [wire contract](API.md#durable-record-context) and
 [accepted crash window](../../../docs/MEETING-RECORDING.md#hand-off-and-retry-closes-the-stop-gap).
+
+### Recording telemetry
+
+When shared telemetry is enabled, one stop request owns the finalize, audio
+drain, speech flush and report spans. Minute generation and PDF rendering
+have separate results. An empty model response yields placeholder minutes and
+a `partial` minutes result. A successful PDF can contain fallback minutes. The
+finalize span counts omitted speaker flushes separately from discarded frames.
+The handoff spans each authenticated catalog PUT, including retries. A
+confirmed PUT means the catalog accepted responsibility for the record.
+The catalog reports when the document itself has been saved.
+
+The `meeting.speech_flush` span covers all speakers. A final flush timeout keeps
+the words received so far and records `timed_out`, including when the provider
+has already closed its output and its input is still closing at stop. The close deadline also covers queued audio and any audio write already waiting on the provider. A failed speaker takes
+precedence over a timeout when both happen. Queued speech that a provider
+attempt failed to send makes the speaker flush fail, even after a successful
+reconnect. A provider error after audio acceptance also marks the flush as failed
+when it interrupts the result stream. The normal AWS inactivity rollover allows
+capture to continue with a successful flush. The report still includes any words already finalized.

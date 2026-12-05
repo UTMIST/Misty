@@ -1,14 +1,15 @@
 import sys
 from collections.abc import Sequence
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 from itertools import chain
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import (
     Float,
     Numeric,
     and_,
+    case,
     cast,
     delete,
     exists,
@@ -20,6 +21,7 @@ from sqlalchemy import (
     or_,
     select,
     text,
+    true,
     union_all,
     update,
 )
@@ -60,12 +62,19 @@ from src.storage.schema import (
     doc_grants,
     doc_tags,
     docs,
+    email_inbox_state,
+    email_outbound_sends,
+    email_poll_run,
+    email_processed_messages,
+    email_submissions,
     source_refresh_run,
     sources,
     meeting_records,
     vocabulary_runs,
 )
+from contracts.email import EmailInboxState, EmailStorageError, EmailSubmission
 from contracts.meeting import MeetingRecord
+from src.storage.email import changed_email_submission
 from src.storage.meeting import changed, catalog_values
 
 
@@ -75,6 +84,57 @@ from src.storage.meeting import changed, catalog_values
 _HAS_NON_WHITESPACE = (
     "[^" + "".join(c for c in map(chr, range(sys.maxunicode + 1)) if c.isspace()) + "]"
 )
+
+
+def _authorized_index_coverage(authorized, embedding):
+    # Set writes are atomic. Only ordinal zero is needed per authorized doc.
+    served = doc_chunks.alias("serving_index")
+    joined = (
+        authorized.join(sources, sources.c.id == authorized.c.source_id)
+        .outerjoin(doc_content, doc_content.c.doc_id == authorized.c.id)
+        .outerjoin(
+            served,
+            and_(
+                served.c.doc_id == authorized.c.id,
+                served.c.embedding_model == embedding.model,
+                served.c.ordinal == 0,
+            ),
+        )
+    )
+    # An ordinary document proves it has text within the first few characters.
+    # Only a whitespace prefix needs the unrestricted scan, to match str.strip().
+    body = doc_content.c.content_text
+    has_text = case(
+        (func.left(body, 256).regexp_match(_HAS_NON_WHITESPACE), true()),
+        else_=body.regexp_match(_HAS_NON_WHITESPACE),
+    )
+    title_hash = func.encode(
+        func.sha256(func.convert_to(func.coalesce(authorized.c.title, ""), "UTF8")), "hex"
+    )
+    # 0 complete, 1 unverified, 2 incomplete. A known gap wins over uncertainty.
+    doc_status = case(
+        (
+            doc_content.c.doc_id.is_(None),
+            case((or_(sources.c.content_fetch_enabled, served.c.doc_id.is_not(None)), 1), else_=0),
+        ),
+        (served.c.doc_id.is_(None), case((has_text, 2), else_=0)),
+        (
+            or_(
+                served.c.dimensions != embedding.dimensions,
+                served.c.source_content_hash != doc_content.c.content_hash,
+                ~has_text,
+            ),
+            2,
+        ),
+        (served.c.source_title_hash.is_(None), 1),
+        (served.c.source_title_hash != title_hash, 2),
+        else_=0,
+    )
+    return (
+        select(func.coalesce(func.max(doc_status), 0).label("status"))
+        .select_from(joined)
+        .subquery()
+    )
 
 
 def _now() -> datetime:
@@ -465,6 +525,402 @@ class PostgresStorageAdapter:
                 is not None
             )
 
+    def acquire_email_poll_run(self, run_id: UUID, *, actor: str) -> bool:
+        with self._engine.begin() as conn:
+            return (
+                conn.execute(
+                    pg_insert(email_poll_run)
+                    .values(singleton=True, run_id=run_id, created_by=actor)
+                    .on_conflict_do_nothing()
+                    .returning(email_poll_run.c.run_id)
+                ).scalar_one_or_none()
+                is not None
+            )
+
+    def release_email_poll_run(self, run_id: UUID) -> bool:
+        with self._engine.begin() as conn:
+            return (
+                conn.execute(
+                    delete(email_poll_run)
+                    .where(email_poll_run.c.run_id == run_id)
+                    .returning(email_poll_run.c.run_id)
+                ).scalar_one_or_none()
+                is not None
+            )
+
+    def get_email_inbox_state(self, mailbox_identity: str) -> EmailInboxState | None:
+        with self._engine.connect() as conn:
+            row = (
+                conn.execute(
+                    select(
+                        email_inbox_state.c.mailbox_identity,
+                        email_inbox_state.c.watermark_at,
+                        email_inbox_state.c.scan_after_at,
+                        email_inbox_state.c.scan_started_at,
+                        email_inbox_state.c.scan_page_token,
+                        email_inbox_state.c.scan_had_failures,
+                        email_inbox_state.c.scan_deferred_ids,
+                    ).where(email_inbox_state.c.mailbox_identity == mailbox_identity)
+                )
+                .mappings()
+                .one_or_none()
+            )
+            return EmailInboxState.model_validate(dict(row)) if row is not None else None
+
+    def save_email_inbox_state(self, state: EmailInboxState, *, actor: str) -> None:
+        now = _now()
+        with self._engine.begin() as conn:
+            conn.execute(
+                pg_insert(email_inbox_state)
+                .values(
+                    mailbox_identity=state.mailbox_identity,
+                    watermark_at=state.watermark_at,
+                    scan_after_at=state.scan_after_at,
+                    scan_started_at=state.scan_started_at,
+                    scan_page_token=state.scan_page_token,
+                    scan_had_failures=state.scan_had_failures,
+                    scan_deferred_ids=list(state.scan_deferred_ids),
+                    updated_at=now,
+                    updated_by=actor,
+                )
+                .on_conflict_do_update(
+                    index_elements=[email_inbox_state.c.mailbox_identity],
+                    set_={
+                        "watermark_at": state.watermark_at,
+                        "scan_after_at": state.scan_after_at,
+                        "scan_started_at": state.scan_started_at,
+                        "scan_page_token": state.scan_page_token,
+                        "scan_had_failures": state.scan_had_failures,
+                        "scan_deferred_ids": list(state.scan_deferred_ids),
+                        "updated_at": now,
+                        "updated_by": actor,
+                    },
+                )
+            )
+
+    def get_email_inbox_watermark(self, mailbox_identity: str) -> datetime | None:
+        with self._engine.connect() as conn:
+            return conn.execute(
+                select(email_inbox_state.c.watermark_at).where(
+                    email_inbox_state.c.mailbox_identity == mailbox_identity
+                )
+            ).scalar_one_or_none()
+
+    def set_email_inbox_watermark(
+        self, mailbox_identity: str, watermark_at: datetime, *, actor: str
+    ) -> None:
+        now = _now()
+        with self._engine.begin() as conn:
+            conn.execute(
+                pg_insert(email_inbox_state)
+                .values(
+                    mailbox_identity=mailbox_identity,
+                    watermark_at=watermark_at,
+                    updated_at=now,
+                    updated_by=actor,
+                )
+                .on_conflict_do_update(
+                    index_elements=[email_inbox_state.c.mailbox_identity],
+                    set_={
+                        "watermark_at": watermark_at,
+                        "updated_at": now,
+                        "updated_by": actor,
+                    },
+                )
+            )
+
+    def is_email_message_processed(self, mailbox_identity: str, gmail_message_id: str) -> bool:
+        with self._engine.connect() as conn:
+            return (
+                conn.execute(
+                    select(email_processed_messages.c.gmail_message_id).where(
+                        email_processed_messages.c.mailbox_identity == mailbox_identity,
+                        email_processed_messages.c.gmail_message_id == gmail_message_id,
+                    )
+                ).scalar_one_or_none()
+                is not None
+            )
+
+    def record_processed_email_message(
+        self,
+        mailbox_identity: str,
+        gmail_message_id: str,
+        *,
+        outcome: str,
+        processed_at: datetime,
+        submission_id: UUID | None = None,
+    ) -> bool:
+        with self._engine.begin() as conn:
+            return (
+                conn.execute(
+                    pg_insert(email_processed_messages)
+                    .values(
+                        mailbox_identity=mailbox_identity,
+                        gmail_message_id=gmail_message_id,
+                        outcome=outcome,
+                        submission_id=submission_id,
+                        processed_at=processed_at,
+                    )
+                    .on_conflict_do_nothing(
+                        index_elements=[
+                            email_processed_messages.c.mailbox_identity,
+                            email_processed_messages.c.gmail_message_id,
+                        ]
+                    )
+                    .returning(email_processed_messages.c.gmail_message_id)
+                ).scalar_one_or_none()
+                is not None
+            )
+
+    def put_email_submission(self, submission: EmailSubmission) -> tuple[EmailSubmission, bool]:
+        lock_key = int.from_bytes(
+            sha256(f"email-submission:{submission.mailbox_identity}".encode()).digest()[:8],
+            signed=True,
+        )
+        try:
+            with self._engine.begin() as conn:
+                conn.execute(select(func.pg_advisory_xact_lock(lock_key)))
+                match_clauses = [
+                    and_(
+                        email_submissions.c.mailbox_identity == submission.mailbox_identity,
+                        email_submissions.c.gmail_message_id == submission.gmail_message_id,
+                    )
+                ]
+                if submission.outer_message_id is not None:
+                    match_clauses.append(
+                        and_(
+                            email_submissions.c.mailbox_identity == submission.mailbox_identity,
+                            email_submissions.c.submitter_person_id
+                            == submission.submitter_person_id,
+                            email_submissions.c.outer_message_id == submission.outer_message_id,
+                        )
+                    )
+                existing_row = (
+                    conn.execute(select(email_submissions).where(or_(*match_clauses)))
+                    .mappings()
+                    .first()
+                )
+                if existing_row is not None:
+                    return EmailSubmission.model_validate(dict(existing_row)), False
+                if (
+                    conn.execute(
+                        select(email_submissions.c.submission_id).where(
+                            email_submissions.c.submission_id == submission.submission_id
+                        )
+                    ).scalar_one_or_none()
+                    is not None
+                ):
+                    raise ValueError("email submission_id already exists")
+                row = (
+                    conn.execute(
+                        insert(email_submissions)
+                        .values(
+                            **submission.model_dump(mode="python", exclude={"pending_payload"}),
+                            pending_payload=submission.pending_payload,
+                        )
+                        .returning(email_submissions)
+                    )
+                    .mappings()
+                    .one()
+                )
+                return EmailSubmission.model_validate(dict(row)), True
+        except SQLAlchemyError as exc:
+            # Strip SQLAlchemy/driver formatted parameters so sender, subject, and
+            # forwarder note never leak into exception tracebacks or logs.
+            raise EmailStorageError(f"email storage write failed ({type(exc).__name__})") from None
+
+    def get_email_submission(self, submission_id: UUID) -> EmailSubmission | None:
+        with self._engine.connect() as conn:
+            row = (
+                conn.execute(
+                    select(email_submissions).where(
+                        email_submissions.c.submission_id == submission_id
+                    )
+                )
+                .mappings()
+                .one_or_none()
+            )
+            return EmailSubmission.model_validate(dict(row)) if row else None
+
+    def list_email_submissions(
+        self,
+        *,
+        submitter_person_id: UUID | None = None,
+        status: str | None = None,
+        receipt_status: str | None = None,
+    ) -> list[EmailSubmission]:
+        stmt = select(email_submissions)
+        if submitter_person_id is not None:
+            stmt = stmt.where(email_submissions.c.submitter_person_id == submitter_person_id)
+        if status is not None:
+            stmt = stmt.where(email_submissions.c.status == status)
+        if receipt_status is not None:
+            stmt = stmt.where(email_submissions.c.receipt_status == receipt_status)
+        stmt = stmt.order_by(email_submissions.c.created_at, email_submissions.c.submission_id)
+        with self._engine.connect() as conn:
+            return [
+                EmailSubmission.model_validate(dict(row)) for row in conn.execute(stmt).mappings()
+            ]
+
+    def list_due_email_submission_ids(self, *, now: datetime, limit: int) -> list[UUID]:
+        if limit <= 0:
+            return []
+        stmt = (
+            select(email_submissions.c.submission_id)
+            .where(
+                or_(
+                    email_submissions.c.next_attempt_at.is_(None),
+                    email_submissions.c.next_attempt_at <= now,
+                ),
+                or_(
+                    email_submissions.c.receipt_status.in_(("pending", "uncertain")),
+                    and_(
+                        email_submissions.c.receipt_status == "sending",
+                        or_(
+                            email_submissions.c.receipt_lease_until.is_(None),
+                            email_submissions.c.receipt_lease_until <= now,
+                        ),
+                    ),
+                    email_submissions.c.failure_notice_status.in_(("pending", "uncertain")),
+                    and_(
+                        email_submissions.c.failure_notice_status == "sending",
+                        or_(
+                            email_submissions.c.failure_notice_lease_until.is_(None),
+                            email_submissions.c.failure_notice_lease_until <= now,
+                        ),
+                    ),
+                ),
+            )
+            .order_by(email_submissions.c.created_at, email_submissions.c.submission_id)
+            .limit(limit)
+        )
+        with self._engine.connect() as conn:
+            return list(conn.execute(stmt).scalars().all())
+
+    def change_email_submission(
+        self,
+        submission: EmailSubmission,
+        values: dict,
+        *,
+        actor: str,
+        now: datetime | None = None,
+    ) -> EmailSubmission | None:
+        updated = changed_email_submission(submission, values, actor, now=now)
+        try:
+            with self._engine.begin() as conn:
+                row = (
+                    conn.execute(
+                        update(email_submissions)
+                        .where(
+                            email_submissions.c.submission_id == submission.submission_id,
+                            email_submissions.c.version == submission.version,
+                        )
+                        .values(
+                            **updated.model_dump(mode="python", exclude={"pending_payload"}),
+                            pending_payload=updated.pending_payload,
+                        )
+                        .returning(email_submissions)
+                    )
+                    .mappings()
+                    .one_or_none()
+                )
+                return EmailSubmission.model_validate(dict(row)) if row else None
+        except SQLAlchemyError as exc:
+            raise EmailStorageError(f"email storage write failed ({type(exc).__name__})") from None
+
+    def reserve_email_outbound_send(
+        self,
+        *,
+        person_id: UUID,
+        now: datetime,
+        member_hourly_limit: int,
+        global_hourly_limit: int,
+    ) -> bool:
+        lock_key = int.from_bytes(
+            sha256(b"email-outbound-rate-limit").digest()[:8],
+            signed=True,
+        )
+        cutoff = now - timedelta(hours=1)
+        with self._engine.begin() as conn:
+            conn.execute(select(func.pg_advisory_xact_lock(lock_key)))
+            global_count = conn.execute(
+                select(func.count())
+                .select_from(email_outbound_sends)
+                .where(email_outbound_sends.c.sent_at > cutoff)
+            ).scalar_one()
+            member_count = conn.execute(
+                select(func.count())
+                .select_from(email_outbound_sends)
+                .where(
+                    email_outbound_sends.c.person_id == person_id,
+                    email_outbound_sends.c.sent_at > cutoff,
+                )
+            ).scalar_one()
+            if global_count >= global_hourly_limit or member_count >= member_hourly_limit:
+                return False
+            conn.execute(
+                insert(email_outbound_sends).values(
+                    id=uuid4(),
+                    person_id=person_id,
+                    sent_at=now,
+                )
+            )
+            return True
+
+    def prune_expired_email_records(
+        self,
+        *,
+        now: datetime,
+        failed_payload_days: int,
+        retention_days: int,
+        actor: str,
+    ) -> int:
+        payload_cutoff = now - timedelta(days=failed_payload_days)
+        retention_cutoff = now - timedelta(days=retention_days)
+        send_cutoff = now - timedelta(hours=24)
+        with self._engine.begin() as conn:
+            deleted = len(
+                conn.execute(
+                    delete(email_submissions)
+                    .where(email_submissions.c.created_at <= retention_cutoff)
+                    .returning(email_submissions.c.submission_id)
+                )
+                .scalars()
+                .all()
+            )
+            cleared = len(
+                conn.execute(
+                    update(email_submissions)
+                    .where(
+                        email_submissions.c.pending_payload.is_not(None),
+                        email_submissions.c.failed_at.is_not(None),
+                        email_submissions.c.failed_at <= payload_cutoff,
+                        or_(
+                            email_submissions.c.status == "failed",
+                            email_submissions.c.persistence_status == "failed",
+                        ),
+                    )
+                    .values(
+                        pending_payload=None,
+                        version=email_submissions.c.version + 1,
+                        updated_at=now,
+                        updated_by=actor,
+                    )
+                    .returning(email_submissions.c.submission_id)
+                )
+                .scalars()
+                .all()
+            )
+            conn.execute(
+                delete(email_processed_messages).where(
+                    email_processed_messages.c.processed_at <= retention_cutoff
+                )
+            )
+            conn.execute(
+                delete(email_outbound_sends).where(email_outbound_sends.c.sent_at <= send_cutoff)
+            )
+            return deleted + cleared
+
     def is_ready(self) -> bool:
         try:
             with self._engine.connect() as conn:
@@ -526,16 +982,23 @@ class PostgresStorageAdapter:
         )
         return grant_exists
 
-    def search_chunks(self, *, query, embedding, visibility, k, min_cosine) -> list[SearchHit]:
+    def search_chunks(
+        self, *, query, embedding, visibility, k, min_cosine, coverage=None
+    ) -> list[SearchHit]:
         embedding = validate_search(query, embedding, visibility, k, min_cosine)
         # One statement/snapshot for both paths. Materializing the authorized
         # corpus prevents either top-k branch from ranking invisible rows.
+        authorized = (
+            select(docs.c.id, docs.c.title, docs.c.url, docs.c.source_id)
+            .where(docs.c.active.is_(True), self._visibility_clause(visibility))
+            .cte("authorized_docs")
+        )
         eligible = (
             select(
-                docs.c.id.label("doc_id"),
-                docs.c.title,
-                docs.c.url,
-                docs.c.source_id,
+                authorized.c.id.label("doc_id"),
+                authorized.c.title,
+                authorized.c.url,
+                authorized.c.source_id,
                 doc_chunks.c.ordinal,
                 doc_chunks.c.start_offset,
                 doc_chunks.c.end_offset,
@@ -543,10 +1006,8 @@ class PostgresStorageAdapter:
                 doc_chunks.c.chunk_text,
                 doc_chunks.c.embedding,
             )
-            .select_from(doc_chunks.join(docs, docs.c.id == doc_chunks.c.doc_id))
+            .select_from(doc_chunks.join(authorized, authorized.c.id == doc_chunks.c.doc_id))
             .where(
-                docs.c.active.is_(True),
-                self._visibility_clause(visibility),
                 doc_chunks.c.embedding_model == embedding.model,
                 doc_chunks.c.dimensions == embedding.dimensions,
             )
@@ -602,9 +1063,17 @@ class PostgresStorageAdapter:
         try:
             with self._engine.connect() as conn:
                 merged = union_all(*branches).subquery("candidates")
+                stmt = select(merged)
+                if coverage is not None:
+                    # LEFT JOIN from the one aggregate row also reports a gap
+                    # when both ranking branches returned zero candidates.
+                    state = _authorized_index_coverage(authorized, embedding)
+                    stmt = select(merged, state.c.status).select_from(
+                        state.outerjoin(merged, true())
+                    )
                 rows = (
                     conn.execute(
-                        select(merged).order_by(
+                        stmt.order_by(
                             merged.c.branch,
                             merged.c.branch_score.desc(),
                             merged.c.doc_id,
@@ -617,7 +1086,11 @@ class PostgresStorageAdapter:
         except SQLAlchemyError as exc:
             raise RetrievalUnavailable("retrieval storage unavailable") from exc
         ranked = {"vector": [], "keyword": []}
+        if coverage is not None:
+            coverage.status = ("complete", "unverified", "incomplete")[rows[0]["status"]]
         for row in rows:
+            if row["branch"] is None:
+                continue
             ranked[row["branch"]].append(
                 SearchHit(
                     doc_id=row["doc_id"],
@@ -1298,6 +1771,66 @@ class PostgresStorageAdapter:
             stmt = stmt.where(docs.c.id > after)
         with self._engine.connect() as conn:
             return list(conn.execute(stmt).scalars())
+
+    def source_freshness(
+        self, source_ids: Sequence[str], model: str, since: datetime, now: datetime
+    ) -> dict[str, int]:
+        # A model set is replaced atomically and all its chunks share hashes.
+        # Join ordinal zero so a multi-part document contributes exactly once.
+        served = doc_chunks.alias("served")
+        joined = (
+            docs.join(sources, docs.c.source_id == sources.c.id)
+            .outerjoin(doc_content, doc_content.c.doc_id == docs.c.id)
+            .outerjoin(
+                served,
+                and_(
+                    served.c.doc_id == docs.c.id,
+                    served.c.embedding_model == model,
+                    served.c.ordinal == 0,
+                ),
+            )
+        )
+        fetched = doc_content.c.fetched_at
+        synced = docs.c.source_access_synced_at
+        title_hash = func.encode(
+            func.sha256(func.convert_to(func.coalesce(docs.c.title, ""), "UTF8")), "hex"
+        )
+        has_text = doc_content.c.content_text.regexp_match(_HAS_NON_WHITESPACE)
+        conditions = {
+            "content_current": and_(fetched > since, fetched <= now),
+            "content_unknown": or_(fetched.is_(None), fetched > now),
+            "access_current": and_(synced > since, synced <= now),
+            "access_unknown": or_(synced.is_(None), synced > now),
+            "index_current": or_(
+                and_(~has_text, served.c.doc_id.is_(None)),
+                and_(
+                    has_text,
+                    served.c.source_title_hash == title_hash,
+                    served.c.source_content_hash == doc_content.c.content_hash,
+                ),
+            ),
+            "index_unknown": or_(
+                doc_content.c.doc_id.is_(None),
+                and_(
+                    has_text,
+                    served.c.source_content_hash == doc_content.c.content_hash,
+                    served.c.source_title_hash.is_(None),
+                ),
+            ),
+        }
+        stmt = (
+            select(
+                func.count().label("eligible"),
+                *(
+                    func.count().filter(condition).label(name)
+                    for name, condition in conditions.items()
+                ),
+            )
+            .select_from(joined)
+            .where(docs.c.active, sources.c.content_fetch_enabled, docs.c.source_id.in_(source_ids))
+        )
+        with self._engine.connect() as conn:
+            return dict(conn.execute(stmt).mappings().one())
 
     def get_index_coverage(self, models: Sequence[str]) -> IndexCoverage:
         indexable = and_(docs.c.active.is_(True), exists().where(doc_content.c.doc_id == docs.c.id))

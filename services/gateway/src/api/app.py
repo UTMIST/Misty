@@ -9,7 +9,13 @@ from contracts.directory import DirectoryUnavailable
 from contracts.storage import StorageAdapter
 from contracts.login import VerificationUnavailable
 from src.api.deps import get_storage, lifespan
-from src.api.middleware import AuditLogMiddleware, LoginBodyLimitMiddleware, LoginBoundaryMiddleware
+from src.api.middleware import (
+    LOGIN_PATH_PREFIXES,
+    AuditLogMiddleware,
+    LoginBodyLimitMiddleware,
+    LoginBoundaryMiddleware,
+    redact_access_log,
+)
 from src.api.ratelimit import ClientRateLimitMiddleware
 from src.api.readiness import ReadinessProbe
 from src.api.routers import resolve, email_login
@@ -22,6 +28,7 @@ logger = logging.getLogger("gateway")
 def create_app() -> FastAPI:
     settings = get_settings()
     verify_production_secrets(settings)
+    redact_access_log()
     app = FastAPI(
         title="UTMIST gateway",
         version="0.1.0",
@@ -63,7 +70,7 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(RequestValidationError)
     async def _validation_error(request: Request, exc: RequestValidationError):
-        if request.url.path.startswith("/v1/auth/"):
+        if request.url.path.startswith(LOGIN_PATH_PREFIXES):
             # Default Pydantic errors echo the input, including mistyped codes.
             return JSONResponse(
                 status_code=422,

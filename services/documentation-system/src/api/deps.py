@@ -1,7 +1,9 @@
+from contextlib import contextmanager
 from functools import lru_cache
 
 from sqlalchemy import create_engine
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.pool import NullPool
 
 from contracts.directory import DirectoryClient
 from contracts.embedder import Embedder
@@ -12,8 +14,15 @@ from src.directory.http_client import HttpDirectoryClient
 from src.embed.http_client import HttpEmbedder
 from src.embedding import HttpEmbeddingClient
 from src.fetch.registry import FetcherRegistry, default_registry
+from contracts.email import GmailClient
 from contracts.meeting import MeetingWriter
+from src.fetch.gmail import HttpGmailClient
 from src.fetch.meeting import HttpMeetingWriter
+
+
+def get_gmail_client() -> GmailClient:
+    s = get_settings()
+    return HttpGmailClient(s.connectors_base_url, s.connectors_api_key.get_secret_value())
 
 
 def get_meeting_writer() -> MeetingWriter:
@@ -33,6 +42,25 @@ def get_storage() -> StorageAdapter:
     from src.storage.postgres import PostgresStorageAdapter
 
     return PostgresStorageAdapter(_default_engine())
+
+
+@contextmanager
+def open_freshness_storage():
+    """A private, bounded PostgreSQL read without borrowing the API connection pool."""
+    from src.storage.postgres import PostgresStorageAdapter
+
+    url = make_url(get_settings().database_url)
+    options = (
+        *url.normalized_query.get("options", ()),
+        "-c statement_timeout=5000 -c default_transaction_read_only=on",
+    )
+    engine = create_engine(
+        url, poolclass=NullPool, connect_args={"connect_timeout": 3, "options": " ".join(options)}
+    )
+    try:
+        yield PostgresStorageAdapter(engine)
+    finally:
+        engine.dispose()
 
 
 def get_fetchers() -> FetcherRegistry:

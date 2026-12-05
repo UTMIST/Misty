@@ -64,12 +64,14 @@ API key. See [API.md](API.md) for response bodies.
 ## API key management (`team-tracking-keys` CLI)
 
 Every consumer (bot, docs-system, future services) authenticates with its own scoped `tt_…` key. The CLI talks directly to the DB — run it with `DATABASE_URL` pointing at the environment's Neon branch.
+Commands below run from the repository root and pin the directory and module;
+see [Python service CLIs](../../../docs/DEVELOPMENT.md#python-service-clis).
 
 ### Issue a key
 
 ```bash
 DATABASE_URL="<neon branch URL>" \
-  uv --project services/team-tracking run team-tracking-keys issue \
+  uv --directory services/team-tracking --project . run python -m src.cli issue \
     --name discord-bot --scopes people:read memberships:read
 ```
 
@@ -86,7 +88,7 @@ TT_DATABASE_URL="<team-tracking Neon branch>" \
 
 | Scope | Grants |
 |---|---|
-| `people:read` | GET /people, GET /people/{id}, GET /people/by-email/{email}, POST /people/search (email filters also need `identifiers:read`) |
+| `people:read` | GET /people, GET /people/{id}, POST /people/by-email, GET /people/by-email/{email}, POST /people/search (email filters also need `identifiers:read`) |
 | `people:write` | POST /people, PATCH /people/{id} |
 | `people:elevate` | Additional scope for non-`member` creation and any non-null `access_level` in PATCH; see [access-level rules](../README.md#behavior-notes) |
 | `teams:read` | GET /teams, GET /teams/{id}, GET /teams/by-slug/{slug} |
@@ -106,7 +108,7 @@ TT_DATABASE_URL="<team-tracking Neon branch>" \
 
 ```bash
 DATABASE_URL="<neon branch URL>" \
-  uv --project services/team-tracking run team-tracking-keys list --active-only
+  uv --directory services/team-tracking --project . run python -m src.cli list --active-only
 ```
 
 Only metadata prints — name, prefix, active flag, scopes. Plaintexts and hashes are never displayed.
@@ -115,7 +117,7 @@ Only metadata prints — name, prefix, active flag, scopes. Plaintexts and hashe
 
 ```bash
 DATABASE_URL="<neon branch URL>" \
-  uv --project services/team-tracking run team-tracking-keys revoke <api_key_id>
+  uv --directory services/team-tracking --project . run python -m src.cli revoke <api_key_id>
 ```
 
 Instant — next request with that key returns 401. Revoked keys stay in the table for audit history (soft delete).
@@ -174,6 +176,13 @@ That last one is your migration progress bar — as consumers move to DB-issued 
 
 ## Managed Google Groups
 
+> **Schema rollback after GitHub linking.** The Groups downgrade to revision 012
+> below applies only when migration 013 is the database head. Once GitHub
+> migrations 014–016 are applied, keep the schema at its current revision for a
+> Groups-only rollback. Use a compatible API and cron build that reverts Groups
+> behavior while retaining GitHub linking. A downgrade to 012 would drop GitHub
+> identity and retired-generation data.
+
 team-tracking creates a Google Group for each team and keeps its members equal to the team's current membership. How it decides membership, and why, is in [ARCHITECTURE.md](ARCHITECTURE.md#managed-google-groups); the consumer-facing endpoints are in [API.md](API.md#team-google-groups). [Google identity setup (#236)](https://github.com/UTMIST/Misty/issues/236) preserves the setup history.
 
 ### Credentials
@@ -226,16 +235,15 @@ After the variables are set, create groups for all existing teams and reconcile 
 ```bash
 DATABASE_URL="<team-tracking Neon URL>" GOOGLE_GROUPS_CUSTOMER_ID=... GOOGLE_GROUPS_DOMAIN=... \
 GOOGLE_OAUTH_CLIENT_ID=... GOOGLE_OAUTH_CLIENT_SECRET=... GOOGLE_OAUTH_REFRESH_TOKEN=... \
-  uv --project services/team-tracking run team-tracking-groups sync   # or: sync --team <slug>
+  uv --directory services/team-tracking --project . run python -m src.groups_cli sync   # or: sync --team <slug>
 ```
 
 It prints one line per team (`slug  status  group_email  last_error`) followed by
 a structured `groups_sync_finish` summary. Recorded provider failures do not
 stop other membership changes or teams: the command completes the pass and
 exits 0, with a warning if any team did not reach `synced`.
-Retired teams that never had a group are skipped. `--project` is required for
-the same reason as with `team-tracking-keys`: both DB services ship a top-level
-`src` package.
+Retired teams that never had a group are skipped. The local command pins the
+directory and module because services share the `src` package name.
 
 Run `team-tracking-groups sync` **daily** as a Railway cron
 service on the team-tracking image, with the same variables as the service.
@@ -245,12 +253,26 @@ count when any mapping remains unsynced. Inspect those warnings and
 `/team google-status` or `GET /teams/google-groups`; Railway process completion
 alone is not proof that Google membership converged. Failed mappings keep
 their error, pending changes and previous `last_synced_at`, and remain excluded
-from synced-group access lookups. Missing configuration, invalid CLI arguments,
+from team-wide access lookups. Individual access after confirmed rejections is described below. Missing configuration, invalid CLI arguments,
 database errors and unexpected exceptions still fail the process.
 
 API writes sync immediately, but nothing triggers on a date passing, so a
 membership with a future `started_at` or `ended_at` only takes effect in Google
 at the next scheduled run. The scheduled run also retries any team left `failed`.
+
+### Restoring individual access after rejected additions
+
+Apply directory migration **013** before upgrading the API and group-sync cron.
+Existing failed rows have no roster evidence. Run the normal sync for the affected
+team or wait for the scheduled pass. See the [individual lookup contract](API.md#get-peopleperson_idsynced-google-teams).
+The directory supports older catalog clients. An older directory ignores the new
+catalog query flag and continues to require a fully synced group.
+
+If a catalog refresh already dropped the team grant, refetch the affected source
+document or let the scheduled source refresh revisit it. Verify a confirmed
+member can open and search the document in Misty and an uncovered member cannot.
+Check channel visibility separately. Meetings saved with an empty audience remain
+admin-only. For rollback, restore the old API and cron before downgrading to 012.
 
 ### Pending membership changes
 
@@ -366,3 +388,11 @@ Most of these are only worth the work if a compliance requirement forces them.
 Deletes the retired provider's current-state identity rows before removing its registry row.
 Downgrade restores only the registry entry; it does not undo the data cleanup.
 Use a database backup to recover the previous assignments.
+
+## Verified GitHub accounts (#406)
+
+See [the identity/OAuth contract and operations guide](../../connectors/docs/GITHUB-LINKING.md).
+
+## Managed GitHub team mappings (#405)
+
+See [the HTTP contract, adoption policy and recovery guide](GITHUB-TEAMS.md).

@@ -1,5 +1,13 @@
+from dataclasses import dataclass
 from typing import Protocol
 from uuid import UUID
+
+
+@dataclass(frozen=True)
+class VerifiedMember:
+    person_id: UUID
+    display_name: str | None
+    primary_email: str
 
 
 class DirectoryUnavailable(Exception):
@@ -44,16 +52,21 @@ class DirectoryClient(Protocol):
         Returns None for an unknown email; raises DirectoryUnavailable on failure."""
         ...
 
-    def get_team_id_by_synced_google_group(self, email: str) -> UUID | None:
-        """Resolve only an active, membership-synced managed Google Group.
+    def get_active_member_by_verified_email(self, email: str) -> VerifiedMember | None:
+        """Resolve a primary or verified additional email only when active=True.
+        Returns None for unknown or retired people; raises DirectoryUnavailable on failure."""
+        ...
 
-        A mere team record or unsynchronized/legacy group mapping must return
-        None. Raises DirectoryUnavailable when sync state cannot be verified.
+    def get_team_id_by_synced_google_group(self, email: str) -> UUID | None:
+        """Resolve a managed source grant usable by at least the individual lookup.
+
+        A known rejected addition may preserve the grant for confirmed people.
+        Other failed and legacy mappings return None. Raises DirectoryUnavailable when sync state cannot be verified.
         """
         ...
 
     def get_source_access_team_ids(self, person_id: UUID) -> frozenset[UUID]:
         """Teams whose managed Google Group currently contains this person
-        and whose membership sync is healthy. Never infer from directory-only
+        and whose sync supports individual access. Never infer from directory-only
         membership. Raises DirectoryUnavailable if state cannot be verified."""
         ...

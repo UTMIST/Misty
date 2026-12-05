@@ -97,7 +97,7 @@ export class ChannelTeamsInvalid extends Error {
 
 export function createDirectoryClient({ baseUrl, apiKey, fetchImpl = fetch }) {
   const headers = { 'X-API-Key': apiKey, 'Content-Type': 'application/json' };
-  const { send, parseJson } = createHttpClient({
+  const { send } = createHttpClient({
     baseUrl,
     headers,
     fetchImpl,
@@ -106,18 +106,20 @@ export function createDirectoryClient({ baseUrl, apiKey, fetchImpl = fetch }) {
   });
 
   async function getByPath(path) {
-    const resp = await send(path);
-    if (resp.status === 404) return null;
-    if (!resp.ok) throw new DirectoryUnavailable(`directory returned ${resp.status}`);
-    return parseJson(resp);
+    return send(path, {}, async (resp, parseJson) => {
+      if (resp.status === 404) return null;
+      if (!resp.ok) throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+      return parseJson(resp);
+    });
   }
 
   return {
     async getSelfKeyScopes() {
-      const resp = await send('/api-keys/self');
-      if (!resp.ok) throw new DirectoryUnavailable(`directory returned ${resp.status}`);
-      const body = await parseJson(resp);
-      return body.scopes;
+      return send('/api-keys/self', {}, async (resp, parseJson) => {
+        if (!resp.ok) throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+        const body = await parseJson(resp);
+        return body.scopes;
+      });
     },
 
     getPersonByEmail(email) {
@@ -129,103 +131,130 @@ export function createDirectoryClient({ baseUrl, apiKey, fetchImpl = fetch }) {
     },
 
     async searchPeople({ name, email }, { signal } = {}) {
-      const resp = await send('/people/search', {
-        method: 'POST',
-        body: JSON.stringify({ name, email, active_only: true, limit: 5 }),
-        signal,
-      });
-      if (!resp.ok) throw new DirectoryUnavailable(`directory returned ${resp.status}`);
-      const body = await parseJson(resp);
-      if (
-        !body ||
-        !Array.isArray(body.matches) ||
-        body.matches.length > 5 ||
-        typeof body.has_more !== 'boolean' ||
-        typeof body.needs_disambiguation !== 'boolean' ||
-        body.matches.some(
-          (p) =>
-            !p ||
-            typeof p.id !== 'string' ||
-            !p.id ||
-            typeof p.display_name !== 'string' ||
-            typeof p.primary_email !== 'string' ||
-            typeof p.active !== 'boolean',
-        )
-      )
-        throw new DirectoryUnavailable('malformed directory search response');
-      return {
-        matches: body.matches.map(({ id, display_name, primary_email, active }) => ({
-          id,
-          display_name,
-          primary_email,
-          active,
-        })),
-        has_more: body.has_more,
-        needs_disambiguation: body.needs_disambiguation,
-      };
+      return send(
+        '/people/search',
+        {
+          method: 'POST',
+          body: JSON.stringify({ name, email, active_only: true, limit: 5 }),
+          signal,
+        },
+        async (resp, parseJson) => {
+          if (!resp.ok) throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+          const body = await parseJson(resp);
+          if (
+            !body ||
+            !Array.isArray(body.matches) ||
+            body.matches.length > 5 ||
+            typeof body.has_more !== 'boolean' ||
+            typeof body.needs_disambiguation !== 'boolean' ||
+            body.matches.some(
+              (p) =>
+                !p ||
+                typeof p.id !== 'string' ||
+                !p.id ||
+                typeof p.display_name !== 'string' ||
+                typeof p.primary_email !== 'string' ||
+                typeof p.active !== 'boolean',
+            )
+          )
+            throw new DirectoryUnavailable('malformed directory search response');
+          return {
+            matches: body.matches.map(({ id, display_name, primary_email, active }) => ({
+              id,
+              display_name,
+              primary_email,
+              active,
+            })),
+            has_more: body.has_more,
+            needs_disambiguation: body.needs_disambiguation,
+          };
+        },
+      );
     },
 
     async listIdentifiers(personId) {
-      const resp = await send(`/people/${encodeURIComponent(personId)}/identifiers`);
-      if (resp.status === 404) return [];
-      if (!resp.ok) throw new DirectoryUnavailable(`directory returned ${resp.status}`);
-      return parseJson(resp);
+      return send(
+        `/people/${encodeURIComponent(personId)}/identifiers`,
+        {},
+        async (resp, parseJson) => {
+          if (resp.status === 404) return [];
+          if (!resp.ok) throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+          return parseJson(resp);
+        },
+      );
     },
 
     async linkDiscord(personId, { externalId, handle }) {
-      const resp = await send(`/people/${encodeURIComponent(personId)}/identifiers`, {
-        method: 'POST',
-        body: JSON.stringify({ provider: 'discord', external_id: externalId, handle }),
-      });
-      if (resp.status === 201) return parseJson(resp);
-      if (resp.status === 409) {
-        const body = await resp.json().catch(() => ({}));
-        throw new AlreadyLinked(body.detail ?? 'already linked');
-      }
-      throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+      return send(
+        `/people/${encodeURIComponent(personId)}/identifiers`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ provider: 'discord', external_id: externalId, handle }),
+        },
+        async (resp, parseJson) => {
+          if (resp.status === 201) return parseJson(resp);
+          if (resp.status === 409) {
+            const body = await parseJson(resp).catch(() => ({}));
+            throw new AlreadyLinked(body.detail ?? 'already linked');
+          }
+          throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+        },
+      );
     },
 
     async addEmailIdentifier(personId, email) {
-      const resp = await send(`/people/${encodeURIComponent(personId)}/emails`, {
-        method: 'POST',
-        body: JSON.stringify({ email }),
-      });
-      if (resp.status === 201) return parseJson(resp);
-      if (resp.status === 409) {
-        const body = await resp.json().catch(() => ({}));
-        throw new EmailAlreadyRegistered(body.detail ?? 'email already registered');
-      }
-      throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+      return send(
+        `/people/${encodeURIComponent(personId)}/emails`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ email }),
+        },
+        async (resp, parseJson) => {
+          if (resp.status === 201) return parseJson(resp);
+          if (resp.status === 409) {
+            const body = await parseJson(resp).catch(() => ({}));
+            throw new EmailAlreadyRegistered(body.detail ?? 'email already registered');
+          }
+          throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+        },
+      );
     },
 
     async createPerson({ displayName, primaryEmail, accessLevel }) {
-      const resp = await send('/people', {
-        method: 'POST',
-        body: JSON.stringify({
-          display_name: displayName,
-          primary_email: primaryEmail,
-          access_level: accessLevel,
-        }),
-      });
-      if (resp.status === 201) return parseJson(resp);
-      if (resp.status === 409) {
-        const body = await resp.json().catch(() => ({}));
-        throw new PersonExists(body.detail ?? 'person already exists');
-      }
-      throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+      return send(
+        '/people',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            display_name: displayName,
+            primary_email: primaryEmail,
+            access_level: accessLevel,
+          }),
+        },
+        async (resp, parseJson) => {
+          if (resp.status === 201) return parseJson(resp);
+          if (resp.status === 409) {
+            const body = await parseJson(resp).catch(() => ({}));
+            throw new PersonExists(body.detail ?? 'person already exists');
+          }
+          throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+        },
+      );
     },
 
     async listPeople() {
-      const resp = await send('/people');
-      if (!resp.ok) throw new DirectoryUnavailable(`directory returned ${resp.status}`);
-      return parseJson(resp);
+      return send('/people', {}, async (resp, parseJson) => {
+        if (!resp.ok) throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+        return parseJson(resp);
+      });
     },
 
     async listTeams({ activeOnly } = {}) {
       const qs = activeOnly ? '?active_only=true' : '';
-      const resp = await send(`/teams${qs}`);
-      if (!resp.ok) throw new DirectoryUnavailable(`directory returned ${resp.status}`);
-      return parseJson(resp);
+      return send(`/teams${qs}`, {}, async (resp, parseJson) => {
+        if (!resp.ok) throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+        return parseJson(resp);
+      });
     },
 
     getTeamBySlug(slug) {
@@ -239,30 +268,40 @@ export function createDirectoryClient({ baseUrl, apiKey, fetchImpl = fetch }) {
     async createTeam({ slug, label, description }) {
       const body = { slug, label };
       if (description !== undefined) body.description = description;
-      const resp = await send('/teams', { method: 'POST', body: JSON.stringify(body) });
-      if (resp.status === 201) return parseJson(resp);
-      if (resp.status === 409) {
-        const body = await resp.json().catch(() => ({}));
-        throw new TeamExists(body.detail ?? 'team already exists');
-      }
-      throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+      return send(
+        '/teams',
+        { method: 'POST', body: JSON.stringify(body) },
+        async (resp, parseJson) => {
+          if (resp.status === 201) return parseJson(resp);
+          if (resp.status === 409) {
+            const body = await parseJson(resp).catch(() => ({}));
+            throw new TeamExists(body.detail ?? 'team already exists');
+          }
+          throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+        },
+      );
     },
 
     async updateTeam(teamId, patch) {
-      const resp = await send(`/teams/${encodeURIComponent(teamId)}`, {
-        method: 'PATCH',
-        body: JSON.stringify(patch),
-      });
-      if (resp.status === 200) return parseJson(resp);
-      if (resp.status === 404) {
-        const body = await resp.json().catch(() => ({}));
-        throw new TeamNotFound(body.detail ?? 'team not found');
-      }
-      if (resp.status === 409) {
-        const body = await resp.json().catch(() => ({}));
-        throw new TeamExists(body.detail ?? 'team already exists');
-      }
-      throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+      return send(
+        `/teams/${encodeURIComponent(teamId)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(patch),
+        },
+        async (resp, parseJson) => {
+          if (resp.status === 200) return parseJson(resp);
+          if (resp.status === 404) {
+            const body = await parseJson(resp).catch(() => ({}));
+            throw new TeamNotFound(body.detail ?? 'team not found');
+          }
+          if (resp.status === 409) {
+            const body = await parseJson(resp).catch(() => ({}));
+            throw new TeamExists(body.detail ?? 'team already exists');
+          }
+          throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+        },
+      );
     },
 
     getPerson(personId) {
@@ -271,37 +310,52 @@ export function createDirectoryClient({ baseUrl, apiKey, fetchImpl = fetch }) {
 
     // Sends only access_level; the directory requires people:elevate for it.
     async updatePersonAccessLevel(personId, accessLevel) {
-      const resp = await send(`/people/${encodeURIComponent(personId)}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ access_level: accessLevel }),
-      });
-      if (resp.status === 200) {
-        // A 200 may have committed, so a malformed body is uncertain, never a 404.
-        const body = await parseJson(resp);
-        if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.id !== 'string')
-          throw new DirectoryUnavailable('malformed directory person response');
-        return body;
-      }
-      if (resp.status === 404) return null;
-      // 401/403 mean the key was refused before any write, so nothing changed.
-      if (resp.status === 401 || resp.status === 403)
-        throw new AccessLevelChangeForbidden(`directory refused the key (${resp.status})`);
-      if (resp.status === 400 || resp.status === 409 || resp.status === 422)
-        throw new PersonUpdateInvalid('Invalid access-level update');
-      throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+      return send(
+        `/people/${encodeURIComponent(personId)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ access_level: accessLevel }),
+        },
+        async (resp, parseJson) => {
+          if (resp.status === 200) {
+            // A 200 may have committed, so a malformed body is uncertain, never a 404.
+            const body = await parseJson(resp);
+            if (
+              !body ||
+              typeof body !== 'object' ||
+              Array.isArray(body) ||
+              typeof body.id !== 'string'
+            )
+              throw new DirectoryUnavailable('malformed directory person response');
+            return body;
+          }
+          if (resp.status === 404) return null;
+          // 401/403 mean the key was refused before any write, so nothing changed.
+          if (resp.status === 401 || resp.status === 403)
+            throw new AccessLevelChangeForbidden(`directory refused the key (${resp.status})`);
+          if (resp.status === 400 || resp.status === 409 || resp.status === 422)
+            throw new PersonUpdateInvalid('Invalid access-level update');
+          throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+        },
+      );
     },
 
     async createMembership({ personId, teamId, roleKindId, isTeamAdmin }) {
       const payload = { person_id: personId, team_id: teamId };
       if (roleKindId !== undefined) payload.role_kind_id = roleKindId;
       if (isTeamAdmin !== undefined) payload.is_team_admin = isTeamAdmin;
-      const resp = await send('/memberships', { method: 'POST', body: JSON.stringify(payload) });
-      if (resp.status === 201) return parseJson(resp);
-      if (resp.status === 400) {
-        const body = await resp.json().catch(() => ({}));
-        throw new MembershipInvalid(body.detail ?? 'membership invalid');
-      }
-      throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+      return send(
+        '/memberships',
+        { method: 'POST', body: JSON.stringify(payload) },
+        async (resp, parseJson) => {
+          if (resp.status === 201) return parseJson(resp);
+          if (resp.status === 400) {
+            const body = await parseJson(resp).catch(() => ({}));
+            throw new MembershipInvalid(body.detail ?? 'membership invalid');
+          }
+          throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+        },
+      );
     },
 
     async listMemberships({ teamId, personId, activeOnly, asOf, isTeamAdmin } = {}) {
@@ -312,34 +366,45 @@ export function createDirectoryClient({ baseUrl, apiKey, fetchImpl = fetch }) {
       if (asOf) qs.set('as_of', asOf);
       if (isTeamAdmin !== undefined) qs.set('is_team_admin', String(isTeamAdmin));
       const qstr = qs.toString();
-      const resp = await send(qstr ? `/memberships?${qstr}` : '/memberships');
-      if (!resp.ok) throw new DirectoryUnavailable(`directory returned ${resp.status}`);
-      return parseJson(resp);
+      return send(qstr ? `/memberships?${qstr}` : '/memberships', {}, async (resp, parseJson) => {
+        if (!resp.ok) throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+        return parseJson(resp);
+      });
     },
 
     async updateMembership(membershipId, { roleKindId, isTeamAdmin }) {
       const body = {};
       if (roleKindId !== undefined) body.role_kind_id = roleKindId;
       if (isTeamAdmin !== undefined) body.is_team_admin = isTeamAdmin;
-      const resp = await send(`/memberships/${encodeURIComponent(membershipId)}`, {
-        method: 'PATCH',
-        body: JSON.stringify(body),
-      });
-      if (resp.status === 200) return parseJson(resp);
-      if (resp.status === 404) return null;
-      if (resp.status === 400 || resp.status === 422)
-        throw new MembershipInvalid('Invalid membership update');
-      throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+      return send(
+        `/memberships/${encodeURIComponent(membershipId)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(body),
+        },
+        async (resp, parseJson) => {
+          if (resp.status === 200) return parseJson(resp);
+          if (resp.status === 404) return null;
+          if (resp.status === 400 || resp.status === 422)
+            throw new MembershipInvalid('Invalid membership update');
+          throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+        },
+      );
     },
 
     async endMembership(membershipId, endedAt) {
-      const resp = await send(`/memberships/${encodeURIComponent(membershipId)}/end`, {
-        method: 'POST',
-        body: JSON.stringify({ ended_at: endedAt }),
-      });
-      if (resp.status === 200) return parseJson(resp);
-      if (resp.status === 404) return null;
-      throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+      return send(
+        `/memberships/${encodeURIComponent(membershipId)}/end`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ ended_at: endedAt }),
+        },
+        async (resp, parseJson) => {
+          if (resp.status === 200) return parseJson(resp);
+          if (resp.status === 404) return null;
+          throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+        },
+      );
     },
 
     getTeamGoogleGroup(teamId) {
@@ -347,26 +412,31 @@ export function createDirectoryClient({ baseUrl, apiKey, fetchImpl = fetch }) {
     },
 
     async syncTeamGoogleGroup(teamId, { signal } = {}) {
-      const resp = await send(`/teams/${encodeURIComponent(teamId)}/google-group/sync`, {
-        method: 'POST',
-        ...(signal ? { signal } : {}),
-      });
-      if (resp.status === 200) return parseJson(resp);
-      if (resp.status === 404) {
-        const body = await resp.json().catch(() => ({}));
-        throw new TeamNotFound(body.detail ?? 'team not found');
-      }
-      if (resp.status === 409) {
-        const body = await resp.json().catch(() => ({}));
-        throw new GoogleGroupSyncConflict(body.detail ?? 'google group sync conflict');
-      }
-      if (resp.status === 503) {
-        const body = await resp.json().catch(() => ({}));
-        if (body?.detail === 'google groups not configured') {
-          throw new GoogleGroupsNotConfigured(body.detail);
-        }
-      }
-      throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+      return send(
+        `/teams/${encodeURIComponent(teamId)}/google-group/sync`,
+        {
+          method: 'POST',
+          ...(signal ? { signal } : {}),
+        },
+        async (resp, parseJson) => {
+          if (resp.status === 200) return parseJson(resp);
+          if (resp.status === 404) {
+            const body = await parseJson(resp).catch(() => ({}));
+            throw new TeamNotFound(body.detail ?? 'team not found');
+          }
+          if (resp.status === 409) {
+            const body = await parseJson(resp).catch(() => ({}));
+            throw new GoogleGroupSyncConflict(body.detail ?? 'google group sync conflict');
+          }
+          if (resp.status === 503) {
+            const body = await parseJson(resp).catch(() => ({}));
+            if (body?.detail === 'google groups not configured') {
+              throw new GoogleGroupsNotConfigured(body.detail);
+            }
+          }
+          throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+        },
+      );
     },
 
     getChannelTeams(guildId, channelId) {
@@ -376,38 +446,44 @@ export function createDirectoryClient({ baseUrl, apiKey, fetchImpl = fetch }) {
     },
 
     async replaceChannelTeams(guildId, channelId, teamIds) {
-      const resp = await send(
+      return send(
         `/channels/${encodeURIComponent(guildId)}/${encodeURIComponent(channelId)}/teams`,
         { method: 'PUT', body: JSON.stringify({ team_ids: teamIds }) },
+        async (resp, parseJson) => {
+          if (resp.status === 200) return parseJson(resp);
+          if (resp.status === 400) {
+            const body = await parseJson(resp).catch(() => ({}));
+            throw new ChannelTeamsInvalid(body.detail ?? 'invalid channel teams');
+          }
+          throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+        },
       );
-      if (resp.status === 200) return parseJson(resp);
-      if (resp.status === 400) {
-        const body = await resp.json().catch(() => ({}));
-        throw new ChannelTeamsInvalid(body.detail ?? 'invalid channel teams');
-      }
-      throw new DirectoryUnavailable(`directory returned ${resp.status}`);
     },
 
     async appendChannelTeams(guildId, channelId, teamIds) {
-      const resp = await send(
+      return send(
         `/channels/${encodeURIComponent(guildId)}/${encodeURIComponent(channelId)}/teams/append`,
         { method: 'POST', body: JSON.stringify({ team_ids: teamIds }) },
+        async (resp, parseJson) => {
+          if (resp.status === 200) return parseJson(resp);
+          if (resp.status === 400) {
+            const body = await parseJson(resp).catch(() => ({}));
+            throw new ChannelTeamsInvalid(body.detail ?? 'invalid channel teams');
+          }
+          throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+        },
       );
-      if (resp.status === 200) return parseJson(resp);
-      if (resp.status === 400) {
-        const body = await resp.json().catch(() => ({}));
-        throw new ChannelTeamsInvalid(body.detail ?? 'invalid channel teams');
-      }
-      throw new DirectoryUnavailable(`directory returned ${resp.status}`);
     },
 
     async clearChannelTeams(guildId, channelId) {
-      const resp = await send(
+      return send(
         `/channels/${encodeURIComponent(guildId)}/${encodeURIComponent(channelId)}/teams`,
         { method: 'DELETE' },
+        async (resp) => {
+          if (resp.status === 204 || resp.ok) return;
+          throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+        },
       );
-      if (resp.status === 204 || resp.ok) return;
-      throw new DirectoryUnavailable(`directory returned ${resp.status}`);
     },
   };
 }

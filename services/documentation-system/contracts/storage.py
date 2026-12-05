@@ -3,7 +3,7 @@ from datetime import date, datetime
 from typing import Protocol
 from uuid import UUID
 
-from contracts.retrieval import QueryEmbedding, SearchHit
+from contracts.retrieval import QueryEmbedding, SearchHit, SearchIndexCoverage
 from contracts.types import (
     ApiKey,
     Doc,
@@ -16,6 +16,7 @@ from contracts.types import (
     SourceGrant,
 )
 from contracts.visibility import ActorContext, RetrievalContext, SEE_ALL
+from contracts.email import EmailInboxState, EmailSubmission
 from contracts.meeting import MeetingRecord
 from contracts.fetcher import FetchResult
 from contracts.vocabulary import BuildVocabularySnapshot, VocabularySnapshot
@@ -154,6 +155,108 @@ class StorageAdapter(Protocol):
         """Release only a matching owner; False leaves the current owner unchanged."""
         ...
 
+    def acquire_email_poll_run(self, run_id: UUID, *, actor: str) -> bool:
+        """Atomically claim the single email-poller slot; False if occupied."""
+        ...
+
+    def release_email_poll_run(self, run_id: UUID) -> bool:
+        """Release only a matching email-poller owner; False leaves current owner."""
+        ...
+
+    def get_email_inbox_state(self, mailbox_identity: str) -> EmailInboxState | None:
+        """Persisted watermark and in-progress scan continuation for mailbox_identity."""
+        ...
+
+    def save_email_inbox_state(self, state: EmailInboxState, *, actor: str) -> None:
+        """Upsert the mailbox watermark and in-progress scan continuation."""
+        ...
+
+    def get_email_inbox_watermark(self, mailbox_identity: str) -> datetime | None:
+        """Last clean completed scan watermark for mailbox_identity, or None."""
+        ...
+
+    def set_email_inbox_watermark(
+        self, mailbox_identity: str, watermark_at: datetime, *, actor: str
+    ) -> None:
+        """Upsert the clean completed scan watermark for mailbox_identity."""
+        ...
+
+    def is_email_message_processed(self, mailbox_identity: str, gmail_message_id: str) -> bool:
+        """Return True if (mailbox_identity, gmail_message_id) has already been handled."""
+        ...
+
+    def record_processed_email_message(
+        self,
+        mailbox_identity: str,
+        gmail_message_id: str,
+        *,
+        outcome: str,
+        processed_at: datetime,
+        submission_id: UUID | None = None,
+    ) -> bool:
+        """Idempotently record a handled Gmail message; False if already recorded."""
+        ...
+
+    def put_email_submission(self, submission: EmailSubmission) -> tuple[EmailSubmission, bool]:
+        """Atomically insert or deduplicate a submission.
+
+        Deduplicates retries on (mailbox_identity, gmail_message_id) and MTA
+        duplicate deliveries from the SAME person on
+        (mailbox_identity, submitter_person_id, outer_message_id). Separate
+        forwards by different people always create independent rows.
+        Returns (stored_or_existing, created).
+        """
+        ...
+
+    def get_email_submission(self, submission_id: UUID) -> EmailSubmission | None: ...
+
+    def list_email_submissions(
+        self,
+        *,
+        submitter_person_id: UUID | None = None,
+        status: str | None = None,
+        receipt_status: str | None = None,
+    ) -> list[EmailSubmission]:
+        """Detached submissions in (created_at, submission_id) order."""
+        ...
+
+    def list_due_email_submission_ids(self, *, now: datetime, limit: int) -> list[UUID]:
+        """Bounded submission IDs with a due receipt or failure-notice slot."""
+        ...
+
+    def change_email_submission(
+        self,
+        submission: EmailSubmission,
+        values: dict,
+        *,
+        actor: str,
+        now: datetime | None = None,
+    ) -> EmailSubmission | None:
+        """Atomic compare-and-swap on version; None on conflict or missing."""
+        ...
+
+    def reserve_email_outbound_send(
+        self,
+        *,
+        person_id: UUID,
+        now: datetime,
+        member_hourly_limit: int,
+        global_hourly_limit: int,
+    ) -> bool:
+        """Atomically reserve one outbound receipt/notice budget slot within 1h."""
+        ...
+
+    def prune_expired_email_records(
+        self,
+        *,
+        now: datetime,
+        failed_payload_days: int,
+        retention_days: int,
+        actor: str,
+    ) -> int:
+        """Clear pending_payload on stale failed rows and delete expired rows."""
+        ...
+
     def get_doc_by_google_file_id(self, file_id: str) -> Doc | None:
         """Match supported Google URL aliases, including legacy/manual rows.
 
@@ -175,6 +278,7 @@ class StorageAdapter(Protocol):
         visibility: RetrievalContext,
         k: int,
         min_cosine: float,
+        coverage: SearchIndexCoverage | None = None,
     ) -> list[SearchHit]:
         """Hybrid RRF search; no default/unfiltered visibility is allowed.
 
@@ -185,6 +289,8 @@ class StorageAdapter(Protocol):
         ASCII alphanumeric query terms. RRF constant 60; ties use doc id and
         ordinal. Return at most k citations, possibly none. Invalid arguments
         raise ValueError before I/O; storage errors raise RetrievalUnavailable.
+        If supplied, fill the request-local index coverage for the same visible
+        corpus, independent of match thresholds or the number of returned hits.
         """
         ...
 
@@ -428,6 +534,15 @@ class StorageAdapter(Protocol):
         chunks: indexing it clears them and records nothing, so it would
         otherwise stay pending forever. Without stale_only, adds
         every active doc with content (a forced full pass).
+        """
+        ...
+
+    def source_freshness(
+        self, source_ids: Sequence[str], model: str, since: datetime, now: datetime
+    ) -> dict[str, int]:
+        """Count active, fetch-enabled source docs at one observation time.
+
+        Blank stored text is index-current exactly when the serving model has no chunks.
         """
         ...
 

@@ -30,6 +30,8 @@ Deploy verification’s cooldown `Retry-After` support before gateway retry supp
 Size `LOGIN_STATUS_PER_MINUTE` and `EDGE_REQUESTS_PER_MINUTE` together using
 [enablement](../services/gateway/docs/DEPLOYMENT.md#enable-email-login); keep the
 one-worker limit and the compute eligibility cache unchanged.
+MCP sign-in additionally needs migration 003, `MCP_ENABLED`, and an `https`
+`GATEWAY_PUBLIC_URL`; see [MCP sign-in](../services/gateway/docs/DEPLOYMENT.md#enable-mcp-sign-in).
 
 For the optional persistent `dev` environment used to test one PR at a
 time with a dedicated Discord bot, see [PR previews](pr-previews.md). That
@@ -140,6 +142,7 @@ Set these per environment (staging vs production) per service.
 | `CONNECTORS_API_KEY` | — | a `connectors` consumer key with the `fetch` scope — see step 4b | — |
 | `LLM_BASE_URL` | — | `http://${{llm.RAILWAY_PRIVATE_DOMAIN}}:${{llm.PORT}}` | — |
 | `LLM_API_KEY` | — | an `llm` consumer key with the `embed` scope — see step 4b | — |
+| Search diagnostics | — | `SEARCH_OUTCOME_AUDIT_ENABLED=false` by default. Enable for the selected catalog deployment. | — |
 | retrieval model | — | `SEARCH_EMBED_MODEL=openai-embed-3-small`, `SEARCH_MIN_COSINE=0.3`; indexing defaults to the search model — see [retrieval rollout](../services/documentation-system/docs/DEPLOYMENT.md#authorized-retrieval) | — |
 | source ACL cadence | — | `SOURCE_ACCESS_REFRESH_AFTER_HOURS=24`, `SOURCE_ACCESS_MAX_AGE_HOURS=48` | — |
 | `CODE_HMAC_SECRET` | — | — | a strong random secret |
@@ -179,6 +182,7 @@ Set these per environment (staging vs production) per service.
 | `GOOGLE_CREDENTIALS_JSON` | — | — | base64 Google service-account key; empty is a valid running state (Google fetches 503, rest of the service works) |
 | `GITHUB_TOKEN` | — | — | optional fine-grained read-only PAT; empty fetches public repositories only (private ones 404) |
 | `MAX_FILE_BYTES` | — | — | optional; defaults to 25 MiB. Pre-download limit for uploaded PDF, `.docx`, `text/*`, and GitHub files |
+| `GOOGLE_GMAIL_ADDRESS`, `GOOGLE_GMAIL_OAUTH_CLIENT_ID`, `GOOGLE_GMAIL_OAUTH_CLIENT_SECRET`, `GOOGLE_GMAIL_OAUTH_REFRESH_TOKEN`, `MAX_EMAIL_BYTES`, `MAX_EMAIL_TEXT_CHARS` | — | — | optional, all-or-nothing OAuth mailbox for forwarded emails (`email-read,email-send` scopes on `documentation-system`'s key); see [Gmail forwarding mailbox setup](../services/connectors/docs/DEPLOYMENT.md#gmail-forwarding-mailbox-setup) |
 
 > **Before merging or deploying llm**, configure a real `OPENAI_API_KEY` in the target
 > Railway environment, even for chat-only consumers. The boot check verifies presence,
@@ -317,16 +321,16 @@ Provision the separate consumers below, plus the catalog embedding key described
 
 ```bash
 # 1. A key for meeting -> llm (scope: chat)
-uv --project services/llm run llm-keys --name meeting --scopes chat
+uv --directory services/llm --project . run python -m src.mint_key --name meeting --scopes chat
 
 # 2. A key for discord-bot -> meeting (scope: meetings)
-uv --project services/meeting run meeting-keys --name discord-bot --scopes meetings
+uv --directory services/meeting --project . run python -m src.mint_key --name discord-bot --scopes meetings
 
 # 3. A key for documentation-system -> connectors (scope: fetch)
-uv --project services/connectors run connectors-keys --name documentation-system --scopes fetch
+uv --directory services/connectors --project . run python -m src.mint_key --name documentation-system --scopes fetch
 
 # 4. A separate key for discord-bot -> llm (scope: chat)
-uv --project services/llm run llm-keys --name discord-bot --scopes chat
+uv --directory services/llm --project . run python -m src.mint_key --name discord-bot --scopes chat
 ```
 
 Each CLI prints the **plaintext key to stdout** (shown exactly once — it is
@@ -347,7 +351,7 @@ documentation-system indexes stored content through llm's `/embed`, so mint it a
 embedding key from the repo root:
 
 ```bash
-uv --project services/llm run llm-keys --name documentation-system --scopes embed
+uv --directory services/llm --project . run python -m src.mint_key --name documentation-system --scopes embed
 ```
 
 Append the JSON entry to `llm`'s `CONSUMER_KEYS` and set the plaintext key as
@@ -487,7 +491,7 @@ branch** for production, or `staging` branch for staging.
 ```bash
 TT_DB="<team-tracking Neon branch URL for this env>"
 DATABASE_URL="$TT_DB" \
-  uv --project services/team-tracking run team-tracking-seed seed-person \
+  uv --directory services/team-tracking --project . run python -m src.seed_cli seed-person \
     --name "Your Name" --email you@example.com --level superuser
 ```
 
@@ -496,6 +500,11 @@ attach your Discord account to the seeded person record. New admins get added
 by an existing admin running `/seed` from Discord.
 
 ## 7. Verify
+
+Configure and test ongoing alerts through the
+[readiness-monitoring runbook](READINESS-MONITORING.md). Deployment health
+checks and external monitoring verify different parts of service availability.
+
 - **APIs:** verify each deployed service from inside its container or an
   authorized host that can reach the same-environment private network. From
   the service container, request `http://localhost:$PORT/health`; from another
@@ -650,6 +659,22 @@ from save failures and recover after a bot restart; see the bot's
 for failed, inaccessible or unsafe-ACL records. Meeting removal uses an internal
 atomic catalog purge with restoration guards; no public generic catalog-purge
 endpoint is exposed.
+
+## Verified GitHub linking (#406)
+
+Apply directory migrations 014 through 016 after PR #403's migration 013.
+Stop linking and drain old workers before deploying the directory and connector
+together. Attach a connector-owned persistent
+volume, provision its encryption key and GitHub App OAuth credentials, then enable
+linking and register `/github`. Expose only the fixed callback and signed webhook
+paths through an HTTPS ingress with query logging disabled. Keep one worker.
+See [the complete setup and recovery guide](../services/connectors/docs/GITHUB-LINKING.md).
+
+## Managed GitHub team mapping (#405)
+
+Apply directory migration 012, then configure the separate connector/admin keys
+and stable organization ID before enabling management. See the
+[service runbook](../services/team-tracking/docs/GITHUB-TEAMS.md).
 
 ## Telemetry pilot
 

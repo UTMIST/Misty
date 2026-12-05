@@ -151,6 +151,111 @@ class MeetingRecordCases:
         assert created
         return records, writer, clock, r
 
+    def test_trace_expiry_shares_the_retry_batch_limit(self, flow):
+        records, _, clock, first = flow
+        ids = [first.meeting_id, uuid4(), uuid4()]
+        for meeting_id in ids:
+            records.writer = Writer(prefix=meeting_id.hex)
+            records.accept(meeting_id, payload(), actor="meeting-key")
+            records.advance(meeting_id)
+            saved = records.storage.get_meeting(meeting_id)
+            assert saved.persistence_status == "saved"
+            records.storage.change_meeting(
+                saved,
+                {
+                    "accept_traceparent": f"00-{meeting_id.hex}-{'a' * 16}-01",
+                    "accept_traffic": "synthetic",
+                    "next_reconcile_at": clock[0] + timedelta(days=60),
+                },
+                actor="fixture",
+            )
+        clock[0] += timedelta(days=31)
+        prior = len(ids)
+        for _ in ids:
+            result = records.retry_due(1)
+            remaining = [records.storage.get_meeting(mid) for mid in ids]
+            count = sum(r.accept_traceparent is not None for r in remaining)
+            assert 0 <= prior - count <= result.attempted <= 1
+            assert all(
+                (r.accept_traceparent is None) == (r.accept_traffic is None) for r in remaining
+            )
+            prior = count
+        assert prior == 0
+
+    @pytest.mark.parametrize("already_at_limit", [False, True])
+    def test_committed_terminal_failure_has_a_distinct_span(
+        self, flow, monkeypatch, already_at_limit
+    ):
+        from platform_auth import telemetry
+
+        records, writer, _, record = flow
+        records.settings.meeting_record_max_attempts = 1
+        if already_at_limit:
+            records._change(record, attempts=1)
+        writer.fail = "share"
+        events = []
+        monkeypatch.setenv("TELEMETRY_ENABLED", "true")
+        monkeypatch.setenv("TELEMETRY_ENV", "local")
+        monkeypatch.setattr(telemetry, "_emitter", SimpleNamespace(offer=events.append))
+        records.advance(record.meeting_id)
+        assert records.storage.get_meeting(record.meeting_id).persistence_status == "failed"
+        assert [
+            row["result"]
+            for row in events
+            if row["operation"] == "catalog.advance" and row["event_name"] == "end"
+        ] == ["save_failed"]
+
+    def test_recovery_links_only_to_observed_acceptance(self, flow, monkeypatch):
+        from platform_auth import telemetry
+
+        original, writer, clock, legacy = flow
+        received = []
+        monkeypatch.setenv("TELEMETRY_ENABLED", "true")
+        monkeypatch.setenv("TELEMETRY_ENV", "local")
+        monkeypatch.setattr(telemetry, "_emitter", SimpleNamespace(offer=received.append))
+        with telemetry.span("meeting.handoff", service="meeting", traffic="synthetic") as client:
+            record, _ = original.accept(uuid4(), payload(), actor="fixture")
+        first_accept = next(row for row in received if row["operation"] == "catalog.accept")
+        assert record.accept_traceparent.split("-")[2] == first_accept["span_id"]
+        assert not {"accept_traceparent", "accept_traffic"} & record.public().keys()
+
+        fresh = MeetingRecords(
+            original.storage, writer, original.directory, original.settings, now=lambda: clock[0]
+        )
+        writer.fail = "create"
+        fresh.advance(record.meeting_id)
+        assert fresh.storage.get_meeting(record.meeting_id).persistence_status == "create_uncertain"
+        writer.fail = None
+        clock[0] += timedelta(hours=2)
+        with telemetry.span(
+            "catalog.refresh", service="documentation-system", traffic="background"
+        ):
+            fresh.advance(record.meeting_id)
+        assert fresh.storage.get_meeting(record.meeting_id).persistence_status == "saved"
+        assert len(writer.created) == 1
+        ends = [
+            row
+            for row in received
+            if row["operation"] == "catalog.advance" and row["event_name"] == "end"
+        ]
+        assert [row["result"] for row in ends] == ["ambiguous", "confirmed"]
+        assert [row["traffic"] for row in ends] == ["synthetic", "synthetic"]
+        assert all(row["trace_id"] == client.ids["trace_id"] for row in ends)
+        assert all(row["link_span_id"] == first_accept["span_id"] for row in ends)
+        assert len({row["span_id"] for row in ends}) == 2
+
+        fresh.advance(legacy.meeting_id)
+        missing = [row for row in received if row["operation"] == "catalog.advance"][-1]
+        assert "link_span_id" not in missing and "parent_span_id" not in missing
+        assert missing["trace_id"] != client.ids["trace_id"]
+        assert missing["traffic"] == "background"
+        clock[0] += timedelta(days=30)
+        fresh.retry_due(10)
+        expired = fresh.storage.get_meeting(record.meeting_id)
+        assert expired.accept_traceparent is None and expired.accept_traffic is None
+        for private in ("Planning", "Guest", "team@example.org", str(record.meeting_id)):
+            assert private not in json.dumps(received)
+
     @pytest.fixture
     def meeting_api(self, flow):
         from src.api.app import create_app
@@ -602,6 +707,24 @@ class MeetingRecordCases:
             min_cosine=0.1,
         )
 
+    def test_retry_scan_skips_work_already_completed_by_a_peer(
+        self, flow, meeting_api, monkeypatch
+    ):
+        client, headers = meeting_api
+        records, writer, _, first = flow
+        list_rows = records.storage.list_meetings
+
+        def stale_scan():
+            rows = list_rows()
+            records.advance(first.meeting_id)
+            return rows
+
+        monkeypatch.setattr(records.storage, "list_meetings", stale_scan)
+        response = client.post("/meeting-records/retry-due", headers=headers)
+        assert response.status_code == 200
+        assert response.json()["attempted"] == 0
+        assert len(writer.created) == 1
+
     def test_retry_outcomes_report_saved_and_empty_queues(self, flow, meeting_api):
         client, headers = meeting_api
         response = client.post("/meeting-records/retry-due", headers=headers)
@@ -752,6 +875,39 @@ class MeetingRecordCases:
                 current, {"google_deletions": {"duplicate": "pending"}}, actor="test"
             )
 
+    def test_reconciliation_cannot_confirm_cleanup_after_the_lease_expires(self, flow, monkeypatch):
+        from platform_auth import telemetry
+
+        records, writer, clock, original = flow
+        records.storage.change_meeting(
+            original, {"persistence_status": "failed", "next_reconcile_at": NOW}, actor="test"
+        )
+        writer.docs["late"] = TaggedDoc(
+            document_id="late", attempt_id=uuid4(), created_at=NOW, trashed=False
+        )
+        events = []
+        monkeypatch.setenv("TELEMETRY_ENABLED", "true")
+        monkeypatch.setenv("TELEMETRY_ENV", "local")
+        monkeypatch.setattr(telemetry._emitter, "offer", events.append)
+        search = writer.search
+
+        def slow_search(meeting_id):
+            clock[0] += timedelta(seconds=records.settings.meeting_doc_create_lease_s + 1)
+            return search(meeting_id)
+
+        monkeypatch.setattr(writer, "search", slow_search)
+        records.reconcile(original.meeting_id)
+        assert not writer.deleted and "late" in writer.docs
+
+        monkeypatch.setattr(writer, "search", search)
+        records.reconcile(original.meeting_id)
+        assert writer.deleted == ["late"]
+        assert [
+            e["result"]
+            for e in events
+            if e["operation"] == "catalog.reconcile" and e["event_name"] == "end"
+        ] == ["unknown", "success"]
+
     def test_uncertain_late_deletion_cannot_delete_retried_canonical(self, flow, monkeypatch):
         records, writer, clock, original = flow
         records.storage.change_meeting(
@@ -880,8 +1036,10 @@ class MeetingRecordCases:
         )
         assert len(writer.created) == 1
 
-    def test_uncertain_create_is_found_after_lease_without_duplicate(self, flow):
+    @pytest.mark.parametrize("max_attempts", [1, 8])
+    def test_uncertain_create_is_found_after_lease_without_duplicate(self, flow, max_attempts):
         records, writer, clock, original = flow
+        records.settings.meeting_record_max_attempts = max_attempts
         writer.fail = "create"
         records.advance(original.meeting_id)
         r = records.storage.get_meeting(original.meeting_id)
@@ -892,6 +1050,60 @@ class MeetingRecordCases:
         clock[0] += timedelta(minutes=11)
         records.advance(r.meeting_id)
         assert records.storage.get_meeting(r.meeting_id).persistence_status == "saved"
+        assert len(writer.created) == 1
+
+    def test_last_attempt_resumes_after_canonical_id_commits_without_ack(self, flow, monkeypatch):
+        records, writer, clock, record = flow
+        records.settings.meeting_record_max_attempts = 1
+        change = records.storage.change_meeting
+
+        def lose_ack(record, values, **kwargs):
+            updated = change(record, values, **kwargs)
+            if "google_document_id" in values:
+                raise OSError("database response lost after commit")
+            return updated
+
+        with monkeypatch.context() as patch:
+            patch.setattr(records.storage, "change_meeting", lose_ack)
+            records.advance(record.meeting_id)
+        current = records.storage.get_meeting(record.meeting_id)
+        assert current.google_document_id == "doc0" and current.pending_payload is None
+        clock[0] += timedelta(minutes=11)
+        records.retry_due(1)
+        current = records.storage.get_meeting(record.meeting_id)
+        assert current.persistence_status == "saved"
+        assert current.attempts == len(writer.created) == 1
+
+    @pytest.mark.parametrize("visible", [True, False])
+    @pytest.mark.parametrize("max_attempts", [1, 2])
+    def test_final_create_recovery_waits_for_complete_search(
+        self, flow, monkeypatch, visible, max_attempts
+    ):
+        records, writer, clock, record = flow
+        records.settings.meeting_record_max_attempts = max_attempts
+        writer.fail = "create"
+        records.advance(record.meeting_id)
+        # A restarted worker can also find a claim whose owner never recorded
+        # the timeout. It has exactly the same uncertainty about Drive.
+        current = records.storage.get_meeting(record.meeting_id)
+        records._change(current, persistence_status="creating")
+        if not visible:
+            writer.docs.clear()
+        clock[0] += timedelta(minutes=11)
+
+        def unavailable(_meeting_id):
+            raise WriterError("incomplete_search")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(writer, "search", unavailable)
+            records.retry_due(1)
+        current = records.storage.get_meeting(record.meeting_id)
+        assert current.persistence_status == "create_uncertain" and current.attempts == max_attempts
+        clock[0] += timedelta(minutes=11)
+        records.retry_due(1)
+        current = records.storage.get_meeting(record.meeting_id)
+        assert current.persistence_status == ("saved" if visible else "failed")
+        assert current.attempts == max_attempts
         assert len(writer.created) == 1
 
     def test_late_creation_cannot_replace_saved_canonical(self, flow):

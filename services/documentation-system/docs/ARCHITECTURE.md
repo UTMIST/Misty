@@ -773,7 +773,9 @@ document routes continue to construct their existing person/sentinel contexts.
 `DENY`, and missing context before opening a database connection.
 
 Person retrieval resolves both directory membership and confirmed source-group
-membership live, retaining the complete grant rule. Lookup failure returns 503
+membership live. ACL reconciliation retains a group grant when Team Tracking can
+verify individual members after rejected additions. The directory rechecks the
+requester and the managed roster on every such person lookup. Lookup failure returns 503
 instead of partial scope. Channel retrieval calls authenticated
 `/channels/{guild}/{channel}/teams` and `/teams/google-groups`, intersects active
 configured teams with healthy synced groups, and permits only unexpired
@@ -812,6 +814,57 @@ storage. Equal vector widths never make models interchangeable. Both candidate
 paths exclude stored chunks from other models. HTTP clients are pooled; calls
 are synchronous worker-thread operations, with timeouts and no retries.
 Dependency errors never trigger broader or keyword-only fallback.
+
+### Search and catalog health
+
+Authorized search emits one platform outcome per request when shared telemetry
+is enabled, independently of the optional search audit field. PostgreSQL computes
+coverage and both ranking branches in one statement. They share the active,
+authorized documents and a grant-expiry instant. The coverage scan touches one
+serving-model chunk header per document and uses the stored content hash. It runs
+only when telemetry or search outcome auditing is enabled. Only a bounded outcome
+leaves the service.
+
+A document with searchable text needs the serving model, dimensions and matching
+body and title hashes. Missing or stale sets are incomplete, including documents
+indexed only by another model. Missing expected content or a legacy set without
+a title hash leaves coverage unverified. A known gap takes precedence. Blank text
+is complete when its serving set is empty. A link-only, fetch-disabled document
+with neither text nor a serving set needs no index. An empty authorized corpus
+is complete. The API preserves any hits even when coverage is incomplete. Only a
+verified complete query with zero hits contributes to the empty-search numerator. Missing channel configuration,
+denials and upstream failures have their own results. Search spans start after
+authentication, with separate observations for early framework rejections and
+cancellations. Completed results are recorded after FastAPI response validation
+and serialization. Cancellation before that boundary produces one cancelled
+search, even if the embedding worker finishes later.
+
+Discovery and source refresh create background spans. Discovery distinguishes a
+clean traversal, gaps, a continuation, and failure, including invalid runner
+settings. Status-only invocations emit no run. Refresh records attempted
+documents, item failures and indexing failures. Only authenticated catalog and
+connector requests receive trace context. External heartbeat endpoints do not.
+
+A successful refresh guard release schedules a best-effort aggregate over active
+Google documents from fetch-enabled sources. The API acknowledges the release
+without waiting for that query. One worker per API process uses a separate
+read-only PostgreSQL connection with a three-second connection timeout and a
+five-second statement timeout. While a query is running, only the latest
+pending release is kept. A superseded read emits an incomplete sample without
+counts. Shutdown discards pending work and lets the active worker close its
+connection. Each sample links to the release request and carries its attested
+traffic class. Counts describe the database when sampled after release; they
+are not a snapshot taken while the refresh guard was held.
+Content freshness uses the stored text's fetch time. Access freshness uses its
+last successful reconciliation, including revocation. Each compares against
+the configured refresh interval. Missing or future timestamps are unknown.
+For searchable text, index currency requires matching content and title hashes
+for the serving model. A missing serving set or a mismatched body hash proves
+the index is stale. A legacy set with a matching body hash and an unknown title
+hash has unknown currency. Missing content also has unknown currency.
+Empty or whitespace-only text is current once the serving model has no chunks;
+leftover serving chunks are stale until the indexer clears them.
+The aggregate query never reads document text into the telemetry stream.
 
 ## SSRF protection in the web fetcher
 
@@ -952,6 +1005,19 @@ readable content follows current Google edits. Google creation is a single HTML
 conversion and later retries never write that body. Audio stays entirely outside
 this persistence boundary. No durable PDF copy is retained by the platform.
 
+### Recording recovery traces
+
+An accepted meeting may carry an internal trace reference. A retry links
+its own span to that exact acceptance, including after a process restart.
+It carries the accepted traffic class through the writer calls. Older rows
+without a trusted class count as background work during recovery.
+The meeting API omits this reference from responses. Older rows, disabled
+collection and references at least 30 days old produce unlinked work. A
+confirmed catalog save follows the storage commit. Indexing has its own
+result, and an ambiguous Google create remains visible after a later retry.
+A worker that loses its reconciliation lease before committing completion
+reports an unknown outcome. The next eligible scan can resume cleanup.
+
 ## Weekly transcription vocabulary ranking
 
 The private [vocabulary job](DEPLOYMENT.md#weekly-transcription-vocabulary-candidates)
@@ -971,3 +1037,41 @@ ranking and membership differences together. A count or rank change alone
 leaves the membership diff empty. Only selected terms are saved, with no copied
 chunks or source excerpts. The catalog's retrieval path and the meeting service
 do not consume this internal table.
+
+## Forwarded-email submissions (#457)
+
+`contracts/email.py` defines `EmailSubmission`, `EmailPollResult`,
+`EmailInboxState`, and the `GmailClient` Protocol; `src/fetch/gmail.py`
+implements the HTTP client to `connectors` `/google/gmail/*`, and
+`src/email_submissions.py` orchestrates polling, active-member resolution,
+deduplication, and receipt delivery.
+
+Migration `022` adds five tables mirrored in both storage adapters:
+
+- `email_poll_run` — singleton runner guard (same contract as `source_refresh_run`).
+- `email_inbox_state` — per-mailbox clean-scan watermark plus API-owned
+  in-progress scan continuation (`scan_after_at`, `scan_started_at`,
+  `scan_page_token`, `scan_had_failures`) queried with a 24-hour overlap
+  (`EMAIL_WATERMARK_OVERLAP_HOURS`) so arrival-order skew cannot skip mail,
+  while `EMAIL_INITIAL_LOOKBACK_HOURS` bounds first-boot lookback.
+- `email_processed_messages` — records every handled `(mailbox_identity, gmail_message_id)`
+  so non-inbox, loop, unauthenticated, and unknown-sender messages are skipped
+  without mutating Gmail labels (`gmail.readonly` + `gmail.send` suffice).
+- `email_submissions` — stores verified transport attribution in typed columns
+  and keeps the forwarder's note, quoted correspondence, omitted-attachment
+  metadata, and `untrusted_claimed_headers` inside `pending_payload` (`repr=False`,
+  excluded from `.public()`), ready for Google Doc creation (#458). Unique
+  constraints deduplicate `(mailbox_identity, gmail_message_id)` and
+  `(mailbox_identity, submitter_person_id, outer_message_id)` while keeping
+  forwards from distinct members independent.
+- `email_outbound_sends` — enforces durable per-member and global hourly receipt
+  budgets under a transaction-scoped advisory lock in Postgres (process lock in
+  memory).
+
+`HttpDirectoryClient.get_active_member_by_verified_email` uses `POST /people/search`
+(`active_only=true`) so sender addresses never appear in Team Tracking URLs or
+audit logs, and rejects `active == false`, unlike source-ACL attribution on
+historical documents. Transient directory failures leave messages unmarked and
+hold back the watermark so the next poll retries cleanly. Failed submission
+payloads clear after `EMAIL_FAILED_PAYLOAD_DAYS` (7 days) while retaining
+metadata until `EMAIL_SUBMISSION_RETENTION_DAYS` (365 days).

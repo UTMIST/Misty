@@ -11,6 +11,15 @@ on:
     branches: [staging]
 
 jobs:
+  board-automation-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: node --test .github/scripts/*.test.cjs
+
   python-test:
     runs-on: ubuntu-latest
     services:
@@ -276,6 +285,9 @@ jobs:
         run: uv run ruff check .
       - name: Ruff format check
         run: uv run ruff format --check .
+      - name: Replay login across gateway, directory, verification and the collector
+        working-directory: .
+        run: uv run --frozen --all-packages python scripts/telemetry/verify_login.py
 
   node-test:
     runs-on: ubuntu-latest
@@ -305,6 +317,9 @@ jobs:
       - name: Promotion workflow regressions
         working-directory: .
         run: node --test .github/scripts/promotion.test.cjs
+      - name: Directory key provisioning regression
+        working-directory: .
+        run: node --test scripts/provision-directory-key.test.mjs
       # Mirrors the ruff check + ruff format --check pair that gates every
       # Python service. ESLint covers correctness; Prettier covers formatting.
       # Scoped to *.js on purpose — the hand-wrapped Markdown is not Prettier's.

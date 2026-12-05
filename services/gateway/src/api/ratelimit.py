@@ -129,6 +129,14 @@ def verified_client_ip(request: Request, ingress_secret: bytes | None) -> str | 
     return str(getattr(address, "ipv4_mapped", None) or address)
 
 
+def client_identity(request: Request) -> str:
+    """Use the client IP verified by the ingress middleware or the direct peer."""
+    verified = getattr(request.state, "verified_client_ip", None)
+    if verified is not None:
+        return verified
+    return request.client.host if request.client else "unknown"
+
+
 class ClientRateLimitMiddleware(BaseHTTPMiddleware):
     """Per-IP flood guard, mounted in front of auth. See the module docstring."""
 
@@ -160,8 +168,7 @@ class ClientRateLimitMiddleware(BaseHTTPMiddleware):
             return JSONResponse(status_code=403, content={"detail": "unverified ingress"})
         if verified is not None:
             request.state.verified_client_ip = verified
-        peer = request.client.host if request.client else "unknown"
-        if not self._counter.hit(verified or peer):
+        if not self._counter.hit(client_identity(request)):
             return JSONResponse(status_code=429, content={"detail": _TOO_MANY})
         return await call_next(request)
 

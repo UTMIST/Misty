@@ -41,19 +41,21 @@ create; documentation-system owns recovery through the
 
 ## Consumer keys
 
-connectors has no `api_keys` table. Keys live in the `CONSUMER_KEYS` env var, and the CLI only *prints* — it cannot write to any store:
+connectors has no `api_keys` table. Keys live in the `CONSUMER_KEYS` env var, and the CLI only *prints* — it cannot write to any store. Run from the repository root:
 
 ```bash
-uv --project services/connectors run connectors-keys \
+uv --directory services/connectors --project . run python -m src.mint_key \
   --name documentation-system --scopes fetch
 ```
 
 - **stdout** — the plaintext key, shown **once**. Set it as documentation-system's `CONNECTORS_API_KEY`.
 - **stderr** — the JSON object. Append it to connectors' `CONSUMER_KEYS` array.
 
-Then redeploy connectors. **Revoking is the same operation in reverse**: drop the entry from `CONSUMER_KEYS` and redeploy. There is no revoke command, because there is no database.
+Then redeploy connectors. **Revoking is the same operation in reverse**: drop the entry from `CONSUMER_KEYS` and redeploy. There is no API-key revoke command, because API keys are config-seeded.
 
-> Always pass `--project`. Every service declares a top-level `src` package, so in the shared workspace venv a bare invocation can resolve the wrong service's CLI and mint a key with the wrong envelope prefix. (The entry points differ — `src.mint_key:main` here, `src.cli:main` in team-tracking and documentation-system — but the `src` collision is what bites.) Verify the token starts with `connectors_`.
+Verify the token starts with `connectors_`.
+The directory-pinned module form is required for shared `src` imports;
+`--project` alone is insufficient. See [Python service CLIs](../../../docs/DEVELOPMENT.md#python-service-clis).
 
 ## Deploy order
 
@@ -138,3 +140,36 @@ See the [platform rollout](../../../docs/RAILWAY-DEPLOYMENT.md#meeting-record-pe
 Google's [upload/conversion guide](https://developers.google.com/workspace/drive/api/guides/manage-uploads)
 and [permission inheritance guide](https://developers.google.com/workspace/drive/api/guides/manage-sharing)
 explain the two boundaries enforced here.
+
+## Verified GitHub accounts (#406)
+
+See [the identity/OAuth contract and operations guide](GITHUB-LINKING.md).
+
+## Managed GitHub team mappings (#405)
+
+See [the HTTP contract, adoption policy and recovery guide](../../team-tracking/docs/GITHUB-TEAMS.md).
+
+## Gmail forwarding mailbox setup
+
+Use a dedicated Google Workspace mailbox per environment (`misty@utmist.ca` in
+production and `misty-staging@utmist.ca` in staging — never share one mailbox
+or `+` subaddressing across environments), with its own OAuth refresh token
+granted `https://www.googleapis.com/auth/gmail.readonly` and
+`https://www.googleapis.com/auth/gmail.send`. Enable the **Gmail API** on the
+Google Cloud project and set `GOOGLE_GMAIL_ADDRESS`,
+`GOOGLE_GMAIL_OAUTH_CLIENT_ID`, `GOOGLE_GMAIL_OAUTH_CLIENT_SECRET`, and
+`GOOGLE_GMAIL_OAUTH_REFRESH_TOKEN` (all three OAuth values are `SecretStr`).
+Leaving all four empty is a supported running state (`/google/gmail/*` returns
+`503 gmail_not_configured`); partial configuration fails `verify_production_secrets()`
+at boot outside `local`. Every Gmail operation verifies
+`users.getProfile(userId="me")` matches `GOOGLE_GMAIL_ADDRESS` before reading or
+sending (`503 gmail_mailbox_mismatch` if the OAuth credentials belong to a
+different mailbox).
+
+Before live acceptance, verify in Google Workspace Admin (*Apps → Google
+Workspace → Gmail → Authenticate email*) that custom-domain DKIM (`d=utmist.ca`)
+and a `_dmarc.utmist.ca` TXT record are active so internal `@utmist.ca` forwards
+do not fall back to unaligned `*.gappssmtp.com` signing keys. Grant
+`email-read,email-send` to `documentation-system`'s connectors consumer key in
+`CONSUMER_KEYS` when enabling forwarded-email polling; see also the platform
+[Railway environment table](../../../docs/RAILWAY-DEPLOYMENT.md#3-environment-variables).

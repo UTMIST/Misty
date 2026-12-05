@@ -21,8 +21,8 @@ The gateway exists for exactly that shape of consumer:
   outbound calls — external callers never see it.
 - It issues and manages its **own, separate registry of external API keys** (via the
   `gateway-keys` CLI), scoped to gateway-specific permissions like `resolve:discord`.
-- It exposes a **narrow, curated surface**: Discord resolution and optional email
-  login for active Misty members. Responses contain only the fields each operation needs.
+- It exposes a **narrow, curated surface**: Discord resolution, optional email
+  login for active Misty members, and optional MCP sign-in for members' coding agents. Responses contain only the fields each operation needs.
 - It rate-limits and audit-logs every request, since (unlike the internal services)
   its callers are outside UTMIST's control.
 
@@ -51,13 +51,13 @@ docker compose up -d postgres
 uv sync --extra dev
 
 # 3. Apply database migrations (key registry and login state)
-uv run alembic upgrade head
+uv run python -m alembic upgrade head
 
 # 4. Start the API server
 uv run uvicorn src.api.app:app --no-proxy-headers --reload --port 8006
 ```
 
-> The repo is a single [uv workspace](https://docs.astral.sh/uv/concepts/workspaces/) (root `pyproject.toml` with `[tool.uv.workspace] members = ["services/*", "packages/*"]`, one root `uv.lock`). gateway depends on the shared `platform-auth` package (`[tool.uv.sources] platform-auth = { workspace = true }`) but the commands above are unchanged — `uv sync`, `uv run pytest`, `uv run alembic` still work exactly as shown when run from this directory.
+> The repo is a single [uv workspace](https://docs.astral.sh/uv/concepts/workspaces/) (root `pyproject.toml` with `[tool.uv.workspace] members = ["services/*", "packages/*"]`, one root `uv.lock`). gateway depends on the shared `platform-auth` package (`[tool.uv.sources] platform-auth = { workspace = true }`) but the commands above are unchanged — `uv sync`, `uv run pytest`, `uv run python -m alembic` still work exactly as shown when run from this directory.
 
 The API is now at `http://localhost:8006` (8000–8005 are the internal services).
 Interactive Swagger UI is at `http://localhost:8006/docs`; the machine-readable
@@ -78,6 +78,11 @@ schema is at `http://localhost:8006/openapi.json`.
 | `MCP_ENABLED` | `false` by default; while off, `/mcp` is not mounted and answers `404`. See [the MCP endpoint](docs/ARCHITECTURE.md#mcp-endpoint). |
 | `DOC_BASE_URL` | documentation-system's private URL, used by the MCP document client; local default `http://localhost:8001`. |
 | `DOC_API_KEY` | A distinct `doc_` key scoped only `docs:read` and `act-as-user`, never `docs:read:all`; blank/dev values are refused outside local mode when MCP is enabled. |
+| `GATEWAY_PUBLIC_URL` | Client-facing origin without a path (the relay hostname on Railway). Local default `http://localhost:8006`. The MCP OAuth issuer is this URL and the protected resource is `<this URL>/mcp`. Must be `https` outside local when MCP is enabled. Never derived from the `Host` header. |
+| `MCP_ACCESS_TOKEN_TTL_SECONDS` | MCP access-token lifetime; default 3600, range 60–86400. |
+| `MCP_SESSION_TTL_DAYS` | MCP session (and refresh-token) lifetime, fixed from sign-in; default 30, range 1–90. |
+| `MCP_REFRESH_GRACE_SECONDS` | Window after a rotation in which reusing the spent refresh token is refused without ending the session; default 10, range 0–300. Later reuse of any spent token revokes the session. |
+| `MCP_ALLOWED_CLIENTS` | JSON object mapping each allowlisted client ID metadata document URL to its pinned redirect URIs, on `http://localhost` or `http://127.0.0.1` only. Defaults to Claude Code only. The gateway never fetches the documents. See [MCP sign-in](docs/API.md#mcp-sign-in). |
 | `GATEWAY_ENV` | `local` / `staging` / `production`; determines the attested login issuer. In non-`local` envs, startup refuses to boot if `DIRECTORY_API_KEY` is blank or still the built-in dev default. |
 | `TRUST_PROXY_HEADERS` | Set `true` only with the [authenticated relay](docs/DEPLOYMENT.md#public-ingress). Local/private direct clients use the connection peer. |
 | `GATEWAY_INGRESS_SECRET` | Secret shared only with that relay. Required when proxy trust is enabled. Use a separate random value per environment. |
@@ -206,7 +211,13 @@ uv --directory services/gateway --project . run python -m src.cli list --active-
 
 # Revoke a compromised key (soft-delete; history preserved)
 uv --directory services/gateway --project . run python -m src.cli revoke <api_key_id>
+
+# End all of one person's MCP sessions (their agents must sign in again)
+uv --directory services/gateway --project . run python -m src.cli revoke-sessions <person_id>
 ```
+
+The key name `mcp` is reserved: MCP browser sign-ins use it as their app name,
+so `issue` refuses it.
 
 In the shared workspace, use the module commands above: `uv --project` alone
 does not resolve collisions between services named `src`. The isolated gateway
@@ -251,7 +262,9 @@ gateway/
 │   │
 │   ├── directory/http_client.py  HTTP DirectoryClient — calls team-tracking with DIRECTORY_API_KEY
 │   ├── documents/http_client.py  HTTP DocumentsClient — searches/reads documentation-system as one member
-│   ├── mcp_server/endpoint.py    `/mcp`, mounted only when MCP_ENABLED (no tools or sign-in yet)
+│   ├── mcp_server/endpoint.py    `/mcp`, mounted only when MCP_ENABLED (no tools yet)
+│   ├── mcp_server/oauth.py       MCP OAuth provider, discovery, /authorize, /token, /revoke
+│   ├── mcp_server/login.py       MCP browser login page over #331's email login
 │   ├── storage/               StorageAdapter implementations (in-memory + Postgres) for keys, login challenges, and abuse counters
 │   ├── cli.py                 gateway-keys CLI (issue / list / revoke external keys)
 │   └── config.py               Settings (DATABASE_URL, DIRECTORY_*, GATEWAY_ENV, TRUST_PROXY_HEADERS, GATEWAY_INGRESS_SECRET)
@@ -277,9 +290,9 @@ disposable `gateway_test` database. The adapter tests clear its key and login ta
 docker compose up -d postgres
 docker compose exec postgres createdb -U gateway gateway_test
 export GATEWAY_TEST_DATABASE_URL=postgresql+psycopg://gateway:dev_password@localhost:5435/gateway_test
-DATABASE_URL="$GATEWAY_TEST_DATABASE_URL" uv run alembic upgrade head
-DATABASE_URL="$GATEWAY_TEST_DATABASE_URL" uv run alembic downgrade base
-DATABASE_URL="$GATEWAY_TEST_DATABASE_URL" uv run alembic upgrade head
+DATABASE_URL="$GATEWAY_TEST_DATABASE_URL" uv run python -m alembic upgrade head
+DATABASE_URL="$GATEWAY_TEST_DATABASE_URL" uv run python -m alembic downgrade base
+DATABASE_URL="$GATEWAY_TEST_DATABASE_URL" uv run python -m alembic upgrade head
 RUN_PG_TESTS=1 uv run pytest
 ```
 

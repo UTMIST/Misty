@@ -1,7 +1,11 @@
+from contracts.github_identity import VerifiedGitHubIdentity
+from src.storage.schema import retired_github_generations, verified_github_identities
+from contracts.github import GitHubTeamMapping
+from src.storage.schema import team_github_mappings
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import and_, delete, func, insert, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -337,6 +341,17 @@ class PostgresStorageAdapter:
                 row = conn.execute(
                     update(teams).where(teams.c.id == team_id).values(**patch).returning(teams)
                 ).one_or_none()
+                if row is not None and patch.get("active") is False:
+                    conn.execute(
+                        update(team_github_mappings)
+                        .where(team_github_mappings.c.team_id == team_id)
+                        .values(
+                            status="inactive",
+                            version=team_github_mappings.c.version + 1,
+                            updated_at=_now(),
+                            updated_by=actor,
+                        )
+                    )
         except IntegrityError as e:
             raise ValueError(f"slug conflict on update: {patch.get('slug')}") from e
         return _team_row_to_model(row) if row else None
@@ -690,7 +705,9 @@ class PostgresStorageAdapter:
         last_synced_at: datetime | None,
         actor: str,
         pending_changes: list[PendingGroupChange] | None = None,
+        rejected_additions: list[str] | None = None,
     ) -> TeamGoogleGroup:
+        now = _now()
         values = {
             "group_email": group_email,
             "group_name": group_name,
@@ -698,7 +715,9 @@ class PostgresStorageAdapter:
             "last_error": last_error,
             "last_synced_at": last_synced_at,
             "pending_changes": [p.model_dump() for p in pending_changes or []],
-            "updated_at": _now(),
+            "rejected_additions": rejected_additions or [],
+            "roster_checked_at": now if rejected_additions else None,
+            "updated_at": now,
             "updated_by": actor,
         }
         stmt = pg_insert(team_google_groups).values(team_id=team_id, created_by=actor, **values)
@@ -852,3 +871,277 @@ class PostgresStorageAdapter:
                 )
         except Exception:
             pass  # best-effort; DB blips must not fail the auth path
+
+    def get_github_mapping(self, team_id):
+        with self._engine.connect() as conn:
+            row = (
+                conn.execute(
+                    select(team_github_mappings, teams.c.active.label("team_active"))
+                    .join(teams)
+                    .where(team_github_mappings.c.team_id == team_id)
+                )
+                .mappings()
+                .first()
+            )
+            if row is None:
+                return None
+            data = dict(row)
+            if not data.pop("team_active"):
+                data["status"] = "inactive"
+            return GitHubTeamMapping(**data)
+
+    def reserve_github_mapping(self, team_id, organization_id, *, actor, github_team_id=None):
+        try:
+            with self._engine.begin() as conn:
+                team = conn.execute(
+                    select(teams.c.active).where(teams.c.id == team_id).with_for_update()
+                ).first()
+                if not team or not team.active:
+                    raise ValueError("unknown_or_inactive_team")
+                old = (
+                    conn.execute(
+                        select(team_github_mappings)
+                        .where(team_github_mappings.c.team_id == team_id)
+                        .with_for_update()
+                    )
+                    .mappings()
+                    .first()
+                )
+                if old is not None:
+                    if old["status"] != "retryable" or old["github_team_id"] is not None:
+                        raise ValueError("mapping_exists")
+                    row = (
+                        conn.execute(
+                            update(team_github_mappings)
+                            .where(team_github_mappings.c.team_id == team_id)
+                            .values(
+                                status="pending",
+                                organization_id=str(organization_id),
+                                github_team_id=str(github_team_id) if github_team_id else None,
+                                attempt_id=uuid4() if github_team_id is None else None,
+                                version=old["version"] + 1,
+                                updated_at=_now(),
+                                updated_by=actor,
+                            )
+                            .returning(team_github_mappings)
+                        )
+                        .mappings()
+                        .one()
+                    )
+                    return GitHubTeamMapping(**row)
+                row = (
+                    conn.execute(
+                        insert(team_github_mappings)
+                        .values(
+                            team_id=team_id,
+                            organization_id=str(organization_id),
+                            github_team_id=str(github_team_id) if github_team_id else None,
+                            attempt_id=uuid4() if github_team_id is None else None,
+                            created_by=actor,
+                            updated_by=actor,
+                        )
+                        .returning(team_github_mappings)
+                    )
+                    .mappings()
+                    .one()
+                )
+                return GitHubTeamMapping(**row)
+        except IntegrityError:
+            raise ValueError("mapping_exists") from None
+
+    def mark_github_mapping_retryable(self, team_id, version, *, actor):
+        with self._engine.begin() as conn:
+            conn.execute(
+                update(team_github_mappings)
+                .where(
+                    team_github_mappings.c.team_id == team_id,
+                    team_github_mappings.c.status == "pending",
+                    team_github_mappings.c.github_team_id.is_(None),
+                    team_github_mappings.c.version == version,
+                )
+                .values(
+                    status="retryable",
+                    attempt_id=None,
+                    version=version + 1,
+                    updated_at=_now(),
+                    updated_by=actor,
+                )
+            )
+
+    def finish_github_mapping(
+        self, team_id, organization_id, github_team_id, slug, name, *, attempt_id=None, actor
+    ):
+        try:
+            with self._engine.begin() as conn:
+                team = conn.execute(
+                    select(teams.c.active).where(teams.c.id == team_id).with_for_update()
+                ).first()
+                row = (
+                    conn.execute(
+                        select(team_github_mappings)
+                        .where(team_github_mappings.c.team_id == team_id)
+                        .with_for_update()
+                    )
+                    .mappings()
+                    .first()
+                )
+                if not team or not row or int(row["organization_id"]) != organization_id:
+                    raise ValueError("inactive_or_unknown_mapping")
+                status = row["status"] if team.active else "inactive"
+                original_create = attempt_id is not None and attempt_id == row["attempt_id"]
+                if status not in ("pending", "active") and not (
+                    status == "inactive" and row["github_team_id"] is None and original_create
+                ):
+                    raise ValueError("inactive_or_unknown_mapping")
+                if (
+                    attempt_id is not None or row["github_team_id"] is None
+                ) and not original_create:
+                    raise ValueError("reservation_attempt_mismatch")
+                if (
+                    row["github_team_id"] is not None
+                    and int(row["github_team_id"]) != github_team_id
+                ):
+                    raise ValueError("identity_change_forbidden")
+                result = (
+                    conn.execute(
+                        update(team_github_mappings)
+                        .where(team_github_mappings.c.team_id == team_id)
+                        .values(
+                            github_team_id=str(github_team_id),
+                            slug=slug,
+                            name=name,
+                            status="inactive" if status == "inactive" else "active",
+                            version=team_github_mappings.c.version + 1,
+                            updated_at=_now(),
+                            updated_by=actor,
+                        )
+                        .returning(team_github_mappings)
+                    )
+                    .mappings()
+                    .one()
+                )
+                return GitHubTeamMapping(**result)
+        except IntegrityError:
+            raise ValueError("github_team_already_mapped") from None
+
+    def deactivate_github_mapping(self, team_id, *, actor):
+        with self._engine.begin() as conn:
+            row = (
+                conn.execute(
+                    update(team_github_mappings)
+                    .where(team_github_mappings.c.team_id == team_id)
+                    .values(
+                        status="inactive",
+                        version=team_github_mappings.c.version + 1,
+                        updated_at=_now(),
+                        updated_by=actor,
+                    )
+                    .returning(team_github_mappings)
+                )
+                .mappings()
+                .first()
+            )
+            return GitHubTeamMapping(**row) if row else None
+
+    def get_verified_github(self, person_id):
+        with self._engine.connect() as conn:
+            row = (
+                conn.execute(
+                    select(verified_github_identities)
+                    .join(people)
+                    .where(
+                        people.c.id == person_id,
+                        people.c.active.is_(True),
+                        verified_github_identities.c.github_id.is_not(None),
+                    )
+                )
+                .mappings()
+                .first()
+            )
+            return VerifiedGitHubIdentity(**row) if row else None
+
+    def set_verified_github(self, person_id, discord_id, github_id, login, *, generation, actor):
+        try:
+            with self._engine.begin() as conn:
+                person = conn.execute(
+                    select(people).where(people.c.id == person_id).with_for_update()
+                ).first()
+                owner = conn.execute(
+                    select(person_identifiers)
+                    .where(
+                        person_identifiers.c.provider == "discord",
+                        person_identifiers.c.external_id == discord_id,
+                    )
+                    .with_for_update()
+                ).first()
+                if not person or not person.active or not owner or owner.person_id != person_id:
+                    raise ValueError("identity_binding_changed")
+                retired = conn.execute(
+                    select(retired_github_generations.c.generation).where(
+                        retired_github_generations.c.person_id == person_id,
+                        retired_github_generations.c.generation == generation,
+                    )
+                ).first()
+                if retired:
+                    raise ValueError("github_generation_retired")
+                old = conn.execute(
+                    select(verified_github_identities)
+                    .where(verified_github_identities.c.person_id == person_id)
+                    .with_for_update()
+                ).first()
+                if old and old.github_id is not None and int(old.github_id) != github_id:
+                    raise ValueError("unlink_before_switching_accounts")
+                if old and old.generation != generation:
+                    self._retire_github_generation(conn, person_id, old.generation)
+                row = (
+                    conn.execute(
+                        pg_insert(verified_github_identities)
+                        .values(
+                            person_id=person_id,
+                            generation=generation,
+                            github_id=str(github_id),
+                            login=login,
+                            updated_by=actor,
+                        )
+                        .on_conflict_do_update(
+                            index_elements=[verified_github_identities.c.person_id],
+                            set_={
+                                "generation": generation,
+                                "github_id": str(github_id),
+                                "login": login,
+                                "verified_at": _now(),
+                                "updated_by": actor,
+                            },
+                        )
+                        .returning(verified_github_identities)
+                    )
+                    .mappings()
+                    .one()
+                )
+                return VerifiedGitHubIdentity(**row)
+        except IntegrityError:
+            raise ValueError("github_account_already_linked") from None
+
+    @staticmethod
+    def _retire_github_generation(conn, person_id, generation):
+        conn.execute(
+            pg_insert(retired_github_generations)
+            .values(person_id=person_id, generation=generation)
+            .on_conflict_do_nothing()
+        )
+
+    def unlink_verified_github(self, person_id, *, generation, actor):
+        with self._engine.begin() as conn:
+            # Use the same lock as verification, including when no identity exists yet.
+            person = conn.execute(
+                select(people.c.id).where(people.c.id == person_id).with_for_update()
+            ).first()
+            if person is None:
+                return
+            self._retire_github_generation(conn, person_id, generation)
+            conn.execute(
+                update(verified_github_identities)
+                .where(verified_github_identities.c.person_id == person_id)
+                .where(verified_github_identities.c.generation == generation)
+                .values(github_id=None, login=None, verified_at=_now(), updated_by=actor)
+            )

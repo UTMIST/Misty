@@ -450,6 +450,14 @@ class MeetingSession:
         return await asyncio.shield(self._stop_task)
 
     async def _finalize(self, title, record) -> StopResponse:
+        with span("meeting.finalize", service="meeting") as attempt:
+            try:
+                return await self._build_response(title, record)
+            finally:
+                for reason, count in self.drop_summary().items():
+                    attempt.measure("drop_" + reason, count)
+
+    async def _build_response(self, title, record) -> StopResponse:
         self._stop_requested = True
         # Wait for the tail BEFORE quiescing: the last frames may still be in
         # flight on the WS, and refusing them is exactly how the transcript lost
@@ -472,10 +480,21 @@ class MeetingSession:
             # and the work is independent per speaker -- serializing it would
             # make worst-case /stop latency N x that bound, which for a large
             # meeting exceeds the bot's HTTP timeout and loses the minutes.
-            per_speaker = await asyncio.gather(
-                *(buf.finalize(anchors) for buf, _, anchors in snapshot),
-                return_exceptions=True,
-            )
+            with span("meeting.speech_flush", service="meeting") as flush:
+                per_speaker = await asyncio.gather(
+                    *(buf.finalize(anchors) for buf, _, anchors in snapshot),
+                    return_exceptions=True,
+                )
+                outcomes = {
+                    "failed"
+                    if isinstance(words, BaseException)
+                    else getattr(buf.stream, "flush_outcome", "success")
+                    for (buf, _, _), words in zip(snapshot, per_speaker)
+                }
+                if "failed" in outcomes:
+                    flush.outcome("failed")
+                elif "timed_out" in outcomes:
+                    flush.outcome("timed_out")
             for (buf, display_name, _anchors), words in zip(snapshot, per_speaker):
                 if isinstance(words, BaseException):
                     # One speaker's stream failing must not lose everyone else's
@@ -497,9 +516,14 @@ class MeetingSession:
             # The sync internals (llm_client/minutes/pdf) are intentionally left
             # as-is -- thread-offloading at this async boundary is the chosen
             # fix, not an async rewrite of those modules.
-            minutes, pdf_bytes = await asyncio.to_thread(
-                self._deps["report_builder"], segments, self._meta(title)
-            )
+            with span("meeting.report", service="meeting") as report:
+                minutes, pdf_bytes = await asyncio.to_thread(
+                    self._deps["report_builder"], segments, self._meta(title)
+                )
+                if not pdf_bytes:
+                    if record is None:
+                        raise RuntimeError("meeting PDF generation failed")
+                    report.outcome("partial")
             pdf_b64 = base64.b64encode(pdf_bytes).decode("ascii")
 
             # Meeting audio is deliberately NOT returned: consumers get the
@@ -533,7 +557,7 @@ class MeetingSession:
         finally:
             self._cleanup()
 
-    def discard(self) -> None:
+    def discard(self) -> bool:
         """Lightweight teardown for abrupt disconnects (e.g. WS drop without a
         preceding ``POST /stop``): deregister the session and abort each
         speaker's Transcribe stream. Deliberately does NOT transcribe/summarize/build a PDF -- those
@@ -543,7 +567,10 @@ class MeetingSession:
         Idempotent: safe to call more than once, and safe to call after
         ``stop()`` has already run (both funnel through the same cleanup).
         """
+        if self._stop_requested or self._finalized:
+            return False
         self._cleanup()
+        return True
 
     def _cleanup(self) -> None:
         if self._finalized:

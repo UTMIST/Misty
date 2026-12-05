@@ -17,7 +17,8 @@ The resolver path is audit middleware → IP limit → authentication → consum
 with no-store headers, then reads at most 4096 body bytes within one five-second
 deadline before JSON parsing, scope checks, and durable login quotas. Throttled
 requests are rejected before any body read; incoming chunks cannot extend the
-deadline. Login 408/413/429 responses close HTTP/1 connections so unfinished
+deadline. A disconnect during upload ends the HTTP observation as cancelled
+with audit status 499. Login 408/413/429 responses close HTTP/1 connections so unfinished
 uploads cannot outlive rejection by cancelling the server's idle timeout.
 `deps.py` supplies the pooled HTTP client through the `DirectoryClient` Protocol.
 Each app lifespan owns
@@ -127,19 +128,67 @@ email equality alone does not establish continuity of account ownership.
 
 `/mcp` uses the official Python SDK, [`mcp`](https://github.com/modelcontextprotocol/python-sdk)
 2.x, not `fastmcp` or a hand-written transport: it is the reference
-implementation and ships the OAuth server pieces #440 builds on.
+implementation and ships the OAuth server pieces sign-in builds on.
 
 `src/mcp_server/endpoint.py` mounts it only when `MCP_ENABLED` is true (`404`
 otherwise), as a plain route so the audit log and edge limit apply. The
 transport is stateless with JSON responses, and `GET` answers `405` because
 there is never a server-initiated stream. The SDK's localhost Host check is off
-because auth is by bearer token. Until #440, every request gets `401`.
+because auth is by bearer token. Bearer tokens are checked against the session
+store, below.
 
 `src/documents/http_client.py` calls documentation-system's `POST /search` and
 `GET /docs/{id}` as the member (`X-On-Behalf-Of`), with a `doc_` key scoped only
 `docs:read` and `act-as-user`. Only documentation-system's own `doc not found`
 404 means "not visible"; other failures, including any other 404, raise
 `DocumentsUnavailable`. Bad search input raises `ValueError` before any call.
+
+## MCP sign-in and sessions
+
+The gateway is both the MCP resource server and its OAuth authorization server.
+`src/mcp_server/oauth.py` implements the SDK's `OAuthAuthorizationServerProvider`
+over the storage Protocol; the SDK's handlers parse requests, enforce S256 PKCE,
+and format errors. The gateway adds its own: the discovery documents (built from
+strings, because the SDK would advertise the issuer with a trailing `/`),
+`/revoke` (the SDK's handler requires a `client_secret` that public clients never
+send), a check in front of `/token` that refuses a `resource` other than this
+`/mcp` (the SDK's handler ignores the parameter), and `MistyClient`, which accepts
+a registered loopback redirect on any port (RFC 8252) and ignores requested
+scopes. The provider validates the S256 challenge and bounds `state` before
+storing a pending request. `LOOPBACK_REDIRECT_HOSTS` in `src/config.py` is the
+single list of callback hosts: client configuration is checked against it and the
+login page's `form-action` policy is built from it.
+
+Identity only ever comes from the session. `src/mcp_server/login.py` is the one
+place a session is created: after #331's `confirm_login` succeeds under app name
+`mcp`. The email-login start/confirm logic lives in
+`src/api/routers/email_login.py` as `start_login`/`confirm_login`, which take the
+app name directly; the `/v1/auth` handlers are thin wrappers that pass `key.name`.
+They still raise `HTTPException`, which the login page turns into HTML. The
+browser handle from `/authorize` is spent on first use and replaced by a cookie
+value (`rekey_mcp_auth_request`), so the copy in the address bar, browser history
+or a proxy log is worthless; Uvicorn's access log also drops the query for
+`/mcp/login`. Forms carry the pending request's ID so a stale tab cannot act on
+a newer authorization that replaced its cookie.
+
+Storage keeps a pending row per `/authorize` (`mcp_auth_requests`) and one row per
+sign-in (`mcp_sessions`), holding SHA-256 hashes of the browser handle, the
+authorization code and the current access and refresh tokens. Every refresh
+token a session rotates away goes into `mcp_spent_refresh` with its rotation time,
+and is deleted with the session (`ON DELETE CASCADE`), so reuse of any spent
+token, however old, is traced to its session. Random 32-byte values do not need a slow hash, and every `/mcp`
+call looks one up. Each transition is a single conditional statement: completing
+a pending request deletes it in the same transaction that inserts the session;
+redeeming a code and rotating a refresh token are compare-and-set updates (the
+winning rotation records its spent token in the same transaction), so two
+concurrent attempts cannot both get tokens. Deleting the session row is the
+only revocation mechanism and ends everything it issued. New `/authorize`
+requests prune expired requests, expired sessions and unredeemed codes.
+
+Sessions bind the environment (`misty:<GATEWAY_ENV>`), so a session row copied
+into another environment's database authenticates nothing there. The resource
+is `GATEWAY_PUBLIC_URL` + `/mcp`, from configuration rather than the `Host`
+header. Per-member authorization on tool calls is #442.
 
 ## Future compute-platform access
 
@@ -148,3 +197,26 @@ proves identity and current eligibility, not compute roles or general directory
 access. Additional data access still requires explicit operations and permissions,
 following the [contribution guide](CONTRIBUTING.md). Never expose database access
 or allow a claimed user identity to bypass a private service's authorization.
+
+### Email login telemetry
+
+The gateway starts a fresh trace for public traffic. The generic start response
+and the background delivery have separate observations. Delivery keeps the
+start span as its parent and records directory eligibility, safe pre-send
+cooldown, and the verification request. Confirmation records the code check,
+identity recheck and single-use redemption. An upstream transport deadline or
+HTTP 408/504 records `timeout` on the dependency and its enclosing operation.
+A verification check that returns 410 or 429 records `expired` or `rate_limited`
+on `login.check`. Both remain generic denials on the public confirmation.
+A successful send requires verification’s HTTP 202 with a `sent` acknowledgement.
+A missing or contradictory acknowledgement leaves the challenge pending and
+records `unavailable`, as do other upstream outages. Contradictory fields in
+a verification receipt also record `unavailable`. Only an explicit pre-send
+cooldown can trigger a delivery retry. A follow-up HTTP request has its own
+trace. Login challenges, code values, addresses, account IDs, network addresses
+and API key values are absent from the typed events. The local three-service
+check uses synthetic input and fake email delivery.
+
+Gateway login sends the address in the body of an authenticated
+`POST /people/by-email`. Both services' HTTP access logs and ordinary
+request audits can record the path without exposing the address.
