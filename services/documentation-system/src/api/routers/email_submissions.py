@@ -5,21 +5,38 @@ from anyio import from_thread
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 
-from contracts.directory import DirectoryClient
+from contracts.directory import DirectoryClient, DirectoryUnavailable
 from contracts.email import (
+    EmailDocWriteError,
+    EmailDocWriter,
     EmailPollResult,
+    EmailRetryResult,
     EmailStorageError,
     GmailClient,
     GmailError,
     ReceiptStatus,
     SubmissionStatus,
 )
+from contracts.embedder import Embedder
 from contracts.storage import StorageAdapter
 from platform_auth import AuthedKey
 from src.api.auth import get_actor, get_on_behalf_actor, require_api_key, require_scope
-from src.api.deps import get_directory, get_gmail_client, get_storage
+from src.api.deps import (
+    get_directory,
+    get_email_doc_writer,
+    get_embedder,
+    get_gmail_client,
+    get_storage,
+    get_target_embedder,
+)
 from src.config import get_settings
-from src.email_submissions import EmailSubmissions
+from src.email_submissions import (
+    EmailBadTeam,
+    EmailConflict,
+    EmailForbidden,
+    EmailNotFound,
+    EmailSubmissions,
+)
 
 router = APIRouter(prefix="/email-submissions", tags=["email submissions"])
 
@@ -28,8 +45,19 @@ def get_email_service(
     storage: StorageAdapter = Depends(get_storage),
     gmail: GmailClient = Depends(get_gmail_client),
     directory: DirectoryClient = Depends(get_directory),
+    writer: EmailDocWriter = Depends(get_email_doc_writer),
+    embedder: Embedder = Depends(get_embedder),
+    target: Embedder | None = Depends(get_target_embedder),
 ) -> EmailSubmissions:
-    return EmailSubmissions(storage, gmail, directory, get_settings())
+    return EmailSubmissions(
+        storage,
+        gmail,
+        directory,
+        get_settings(),
+        writer=writer,
+        embedder=embedder,
+        target=target,
+    )
 
 
 def _submission_read_scope(
@@ -57,9 +85,57 @@ def _submission_read_scope(
     )
 
 
+def _submission_submitter_scope(
+    actor_id: UUID | None = Depends(get_on_behalf_actor),
+    key: AuthedKey = Depends(require_api_key),
+) -> UUID:
+    """Require an attested person context (X-On-Behalf-Of + act-as-user) and emails:write."""
+    if not key.has_scope("emails:write"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="missing scope: emails:write",
+        )
+    if actor_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="X-On-Behalf-Of required for submitter sharing changes",
+        )
+    return actor_id
+
+
+def _submission_remove_scope(
+    actor_id: UUID | None = Depends(get_on_behalf_actor),
+    key: AuthedKey = Depends(require_api_key),
+) -> UUID | None:
+    """Allow submitter removal (X-On-Behalf-Of + emails:write) or operator removal (emails:admin)."""
+    if actor_id is not None:
+        if not (key.has_scope("emails:write") or key.has_scope("emails:admin")):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="missing scope: emails:write",
+            )
+        return actor_id
+    if key.has_scope("emails:admin"):
+        return None
+    if key.has_scope("emails:write"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="X-On-Behalf-Of required without emails:admin",
+        )
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="missing scope: emails:write",
+    )
+
+
 class FailSubmissionBody(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
     error_code: str = Field(pattern=r"^[a-z0-9_]{1,64}$")
+
+
+class ShareSubmissionBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    team_ids: list[UUID] = Field(default_factory=list, max_length=25)
 
 
 # Literal routes registered before /{submission_id}.
@@ -134,6 +210,16 @@ def poll_email_submissions(
     return result
 
 
+@router.post("/retry-due", response_model=EmailRetryResult)
+def retry_due_email_submissions(
+    limit: int = Query(default=25, ge=1, le=100),
+    actor: str = Depends(get_actor),
+    _: AuthedKey = Depends(require_scope("emails:write")),
+    service: EmailSubmissions = Depends(get_email_service),
+) -> EmailRetryResult:
+    return service.retry_due(limit=limit, actor=actor)
+
+
 @router.get("")
 def list_email_submissions(
     status_filter: SubmissionStatus | None = Query(default=None, alias="status"),
@@ -161,6 +247,57 @@ def get_email_submission(
     ):
         raise HTTPException(status_code=404, detail="email submission not found")
     return sub.public()
+
+
+@router.put("/{submission_id}/sharing")
+def update_email_submission_sharing(
+    submission_id: UUID,
+    body: ShareSubmissionBody,
+    caller_person_id: UUID = Depends(_submission_submitter_scope),
+    actor: str = Depends(get_actor),
+    service: EmailSubmissions = Depends(get_email_service),
+) -> dict:
+    try:
+        updated = service.update_sharing(
+            submission_id,
+            caller_person_id=caller_person_id,
+            team_ids=body.team_ids,
+            actor=actor,
+        )
+    except EmailNotFound:
+        raise HTTPException(status_code=404, detail="email submission not found") from None
+    except EmailBadTeam as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    except EmailForbidden as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
+    except EmailConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    except DirectoryUnavailable:
+        raise HTTPException(status_code=503, detail="directory unavailable") from None
+    except EmailDocWriteError as exc:
+        code = 503 if exc.code == "writer_not_configured" else 502 if exc.uncertain else 409
+        raise HTTPException(
+            status_code=code,
+            detail={"code": exc.code, "uncertain": exc.uncertain},
+        ) from None
+    return updated.public()
+
+
+@router.post("/{submission_id}/remove")
+def remove_email_submission(
+    submission_id: UUID,
+    caller_person_id: UUID | None = Depends(_submission_remove_scope),
+    actor: str = Depends(get_actor),
+    service: EmailSubmissions = Depends(get_email_service),
+) -> dict:
+    removed = service.remove(
+        submission_id,
+        actor=actor,
+        caller_person_id=caller_person_id,
+    )
+    if removed is None:
+        raise HTTPException(status_code=404, detail="email submission not found")
+    return removed.public()
 
 
 @router.post("/{submission_id}/fail")

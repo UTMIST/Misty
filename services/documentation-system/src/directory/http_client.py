@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from uuid import UUID
 from urllib.parse import quote
 
@@ -6,7 +7,7 @@ from platform_auth.telemetry import internal_request
 from pydantic import BaseModel, Field, TypeAdapter
 from typing import Literal
 
-from contracts.directory import DirectoryUnavailable, VerifiedMember
+from contracts.directory import DirectoryUnavailable, TeamShareTarget, VerifiedMember
 
 _TIMEOUT = httpx.Timeout(5.0)
 
@@ -188,6 +189,80 @@ class HttpDirectoryClient:
             display_name=display_name or None,
             primary_email=primary_email,
         )
+
+    def is_person_active(self, person_id: UUID) -> bool:
+        try:
+            resp = internal_request(
+                self._client.get,
+                f"{self._base_url}/people/{person_id}",
+                headers={"X-API-Key": self._api_key},
+            )
+        except httpx.HTTPError as e:
+            raise DirectoryUnavailable(f"directory unreachable: {e}") from e
+        if resp.status_code == 404:
+            return False
+        if not (200 <= resp.status_code < 300):
+            raise DirectoryUnavailable(f"directory returned {resp.status_code}")
+        try:
+            body = resp.json()
+            if not isinstance(body, dict) or not isinstance(body.get("active"), bool):
+                raise ValueError("missing active flag")
+            if UUID(body["id"]) != person_id:
+                raise ValueError("person id mismatch")
+            return body["active"]
+        except (KeyError, ValueError, TypeError) as e:
+            raise DirectoryUnavailable(f"malformed directory response: {e}") from e
+
+    def resolve_teams_for_sharing(self, team_ids: Sequence[UUID]) -> dict[UUID, TeamShareTarget]:
+        unique_ids = list(dict.fromkeys(team_ids))
+        if not unique_ids:
+            return {}
+        try:
+            groups_resp = internal_request(
+                self._client.get,
+                f"{self._base_url}/teams/google-groups",
+                headers={"X-API-Key": self._api_key},
+            )
+            if groups_resp.status_code != 200:
+                raise ValueError("groups unavailable")
+            groups = TypeAdapter(list[_GroupState]).validate_python(groups_resp.json())
+            if len({g.team_id for g in groups}) != len(groups):
+                raise ValueError("duplicate group")
+            synced_by_team = {
+                g.team_id: g.group_email.strip().lower()
+                for g in groups
+                if g.status == "synced" and g.group_name and g.group_email.strip()
+            }
+            resolved: dict[UUID, TeamShareTarget] = {}
+            for tid in unique_ids:
+                t_resp = internal_request(
+                    self._client.get,
+                    f"{self._base_url}/teams/{tid}",
+                    headers={"X-API-Key": self._api_key},
+                )
+                if t_resp.status_code == 404:
+                    continue
+                if t_resp.status_code != 200:
+                    raise ValueError(f"team lookup returned {t_resp.status_code}")
+                body = t_resp.json()
+                if (
+                    not isinstance(body, dict)
+                    or UUID(body["id"]) != tid
+                    or not isinstance(body.get("active"), bool)
+                    or not isinstance(body.get("slug"), str)
+                    or not isinstance(body.get("label"), str)
+                ):
+                    raise ValueError("malformed team response")
+                resolved[tid] = TeamShareTarget(
+                    team_id=tid,
+                    slug=body["slug"].strip(),
+                    label=body["label"].strip(),
+                    active=body["active"],
+                    synced_group_email=synced_by_team.get(tid),
+                )
+            return resolved
+        except (httpx.HTTPError, ValueError, TypeError, KeyError):
+            raise DirectoryUnavailable("team sharing resolution unavailable") from None
 
     def get_team_id_by_synced_google_group(self, email: str) -> UUID | None:
         encoded = quote(email.strip().lower(), safe="")

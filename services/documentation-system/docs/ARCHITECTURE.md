@@ -1075,3 +1075,13 @@ historical documents. Transient directory failures leave messages unmarked and
 hold back the watermark so the next poll retries cleanly. Failed submission
 payloads clear after `EMAIL_FAILED_PAYLOAD_DAYS` (7 days) while retaining
 metadata until `EMAIL_SUBMISSION_RETENTION_DAYS` (365 days).
+
+Migration `023` adds canonical Google Doc persistence, explicit team-audience
+tracking, indexing retry flags, and removal fences on `email_submissions`
+(`#458`–`#460`). `src/meeting_fetch.py` routes catalog refetches and hourly
+`source_refresh` runs for archived email Docs through `EmailDocWriter.fetch`
+so the OAuth writer identity refreshes `google_drive` `SourceGrant`s and cascades
+confirmed Drive trash/deletion to full catalog removal. Reconcile runs also check
+`DirectoryClient.is_person_active` so a departed submitter's direct personal
+Drive/catalog reader access is revoked while preserving any explicitly confirmed
+team Google Group shares.

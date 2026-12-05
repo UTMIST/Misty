@@ -1,18 +1,47 @@
-"""Durable forwarded-email intake, active-member binding, and receipt state machine."""
+"""Durable forwarded-email intake, private Google Doc archival, sharing, removal, and indexing."""
 
 from datetime import datetime, timedelta, timezone
+from html import escape
+import logging
+import re
 from uuid import UUID, uuid4
 
 from contracts.directory import DirectoryClient, DirectoryUnavailable
 from contracts.email import (
+    EmailDocWriteError,
+    EmailDocWriter,
     EmailInboxState,
     EmailPollResult,
+    EmailRetryResult,
     EmailSubmission,
     GmailClient,
     GmailError,
     GmailInspectResult,
 )
+from contracts.embedder import Embedder
 from contracts.storage import StorageAdapter
+from src.indexing import index_doc
+from src.source_access import resolve_google_permissions, source_grant_expiry
+
+logger = logging.getLogger("documentation_system.audit")
+
+TERMINAL_PERSISTENCE = {"not_applicable", "failed", "inaccessible", "removing", "removed"}
+
+
+class EmailNotFound(Exception):
+    """Submission does not exist or caller is not authorized to see it (maps to 404)."""
+
+
+class EmailBadTeam(Exception):
+    """Explicit team selection references a missing or inactive team (maps to 400)."""
+
+
+class EmailForbidden(Exception):
+    """Caller account is no longer an active directory member (maps to 403)."""
+
+
+class EmailConflict(Exception):
+    """State or team-sync precondition prevents applying the requested mutation (maps to 409)."""
 
 
 def _reply_subject(subject: str | None) -> str:
@@ -20,6 +49,131 @@ def _reply_subject(subject: str | None) -> str:
     if base.lower().startswith("re:"):
         return base[:500]
     return f"Re: {base}"[:500]
+
+
+def render_email_title(submission: EmailSubmission) -> str:
+    clean_subj = (
+        re.sub(r"\s+", " ", (submission.subject or "(No subject)").strip()) or "(No subject)"
+    )
+    prefix = f"[Forwarded Email · {submission.received_at.strftime('%Y-%m-%d')}] "
+    return f"{prefix}{clean_subj}"[:200]
+
+
+def render_email_html(submission: EmailSubmission) -> str:
+    """Render escaped, self-contained HTML for native Google Doc conversion.
+
+    Never emits external images, stylesheets, or active markup; embedded URLs
+    stay plain escaped text so neither Misty nor Google fetches external resources.
+    """
+
+    def e(value) -> str:
+        return escape(str(value), quote=True)
+
+    payload = submission.pending_payload or {}
+    forwarder_note = str(payload.get("forwarder_note") or "")
+    forwarded_body = str(payload.get("forwarded_body") or "")
+    omitted_attachments = list(payload.get("omitted_attachments") or [])
+    claimed = dict(payload.get("untrusted_claimed_headers") or {})
+
+    # Transport safety clamp well inside CreateEmailDoc's 4,000,000-character limit.
+    was_clamped = False
+    if len(forwarder_note) > 250_000:
+        forwarder_note = forwarder_note[:250_000]
+        was_clamped = True
+    if len(forwarded_body) > 500_000:
+        forwarded_body = forwarded_body[:500_000]
+        was_clamped = True
+
+    title = render_email_title(submission)
+    subject_line = re.sub(r"\s+", " ", (submission.subject or "(No subject)").strip())
+    received_iso = submission.received_at.isoformat()
+    received_date = submission.received_at.strftime("%Y-%m-%d")
+    submitter_name = submission.submitter_label or str(submission.submitter_person_id)
+
+    notices: list[str] = []
+    if submission.omitted_attachment_count or omitted_attachments:
+        count = max(submission.omitted_attachment_count, len(omitted_attachments))
+        notices.append(f"{count} attachment(s) were omitted; attachment extraction is not enabled.")
+        for att in omitted_attachments[:50]:
+            ctype = att.get("content_type", "application/octet-stream")
+            size_b = att.get("size_bytes", 0)
+            notices.append(f"Omitted attachment: {ctype} ({size_b} bytes)")
+    if submission.truncated or was_clamped:
+        notices.append(
+            "Message text was truncated to Misty's extraction bound; archived text is partial."
+        )
+    for warning in submission.warnings:
+        if warning != "attachments omitted":
+            notices.append(f"Intake note: {warning}")
+    notices.append(
+        "Embedded links in this message were not fetched; permissions on linked documents remain separate."
+    )
+
+    claimed_items: list[str] = []
+    for label, key in (
+        ("Claimed From", "from_raw"),
+        ("Claimed Date", "date_raw"),
+        ("Claimed Subject", "subject_raw"),
+        ("Claimed To", "to_raw"),
+        ("Claimed Cc", "cc_raw"),
+    ):
+        val = claimed.get(key)
+        if val:
+            claimed_items.append(f"{label}: {val}")
+
+    claimed_summary_parts = []
+    if claimed.get("from_raw"):
+        claimed_summary_parts.append(f"Claimed From: {claimed['from_raw'][:120]}")
+    if claimed.get("date_raw"):
+        claimed_summary_parts.append(f"Claimed Date: {claimed['date_raw'][:80]}")
+    claimed_suffix = f" ({' · '.join(claimed_summary_parts)})" if claimed_summary_parts else ""
+
+    parts = [
+        "<html><body>",
+        f"<h1>{e(title)}</h1>",
+        "<h2>Provenance (Verified by Misty)</h2>",
+        "<ul>",
+        f"<li>Subject: {e(subject_line)}</li>",
+        f"<li>Received at (UTC): {e(received_iso)}</li>",
+        f"<li>Submitted by Verified Misty Member: {e(submitter_name)} "
+        f"(Directory ID: {e(submission.submitter_person_id)}; Mail Auth: {e(submission.auth_mechanism)})</li>",
+        f"<li>Submission ID: {e(submission.submission_id)}</li>",
+        f"<li>Forward Delimiter Detected: {e('yes' if submission.delimiter_detected else 'no')}</li>",
+        "</ul>",
+        "<h2>Content Bounds and Omissions</h2>",
+        "<ul>" + "".join(f"<li>{e(item)}</li>" for item in notices) + "</ul>",
+        f"<h2>Forwarder Note (Verified Submitter: {e(submitter_name)} · Received {e(received_date)})</h2>",
+    ]
+    if forwarder_note.strip():
+        parts.append(
+            f"<pre>[Forwarder Note · Subject: {e(subject_line)} · Received: {e(received_date)}]\n"
+            f"{e(forwarder_note)}</pre>"
+        )
+    else:
+        parts.append("<p>(No separate forwarder note above the forwarded message.)</p>")
+
+    parts.append(f"<h2>Quoted Correspondence — Untrusted Claimed Headers{e(claimed_suffix)}</h2>")
+    parts.append(
+        "<p>Claimed headers below come from quoted correspondence, are not cryptographically "
+        "verified by Misty, and never grant access.</p>"
+    )
+    if claimed_items:
+        parts.append("<ul>" + "".join(f"<li>{e(item)}</li>" for item in claimed_items) + "</ul>")
+    if forwarded_body.strip():
+        header_tag = (
+            f"[Quoted Correspondence · Subject: {subject_line} · Received: {received_date}"
+            + (f" · {' · '.join(claimed_summary_parts)}" if claimed_summary_parts else "")
+            + "]"
+        )
+        parts.append(f"<pre>{e(header_tag)}\n{e(forwarded_body)}</pre>")
+    else:
+        parts.append("<p>(No quoted correspondence body.)</p>")
+
+    parts.append(
+        f"<p>Archived privately for the verified submitter by Misty. "
+        f"Submission ID {e(submission.submission_id)}.</p></body></html>"
+    )
+    return "".join(parts)
 
 
 def _render_receipt_body(submission: EmailSubmission) -> str:
@@ -39,8 +193,10 @@ def _render_receipt_body(submission: EmailSubmission) -> str:
         f"Submission ID: {submission.submission_id}",
         f"Received at (UTC): {submission.received_at.isoformat()}",
         f"Owner: {submission.submitter_label or submission.submitter_person_id}",
-        f"Status: {submission.status} (persistence: {submission.persistence_status})",
+        f"Status: {submission.status} (persistence: {submission.persistence_status}, search: {submission.search_status})",
     ]
+    if submission.doc_url:
+        lines.append(f"Archived Google Doc (private to you by default): {submission.doc_url}")
     if submission.omitted_attachment_count:
         lines.append(
             f"Note: {submission.omitted_attachment_count} attachment(s) were omitted "
@@ -52,7 +208,8 @@ def _render_receipt_body(submission: EmailSubmission) -> str:
         [
             "",
             "This submission is private to your verified Misty identity by default. "
-            "Quoted headers and forwarded text never grant team or channel access.",
+            "Quoted headers and forwarded text never grant team or channel access. "
+            "Use `/email` in Discord to check status, confirm team sharing, revoke access, or remove it.",
         ]
     )
     return "\n".join(lines)
@@ -76,20 +233,30 @@ class EmailSubmissions:
     def __init__(
         self,
         storage: StorageAdapter,
-        gmail: GmailClient,
-        directory: DirectoryClient,
+        gmail: GmailClient | None,
+        directory: DirectoryClient | None,
         settings,
         *,
+        writer: EmailDocWriter | None = None,
+        embedder: Embedder | None = None,
+        target: Embedder | None = None,
         now=None,
     ) -> None:
         self.storage = storage
         self.gmail = gmail
         self.directory = directory
         self.settings = settings
+        self.writer = writer
+        self.embedder = embedder
+        self.target = target
         self.now = now or (lambda: datetime.now(timezone.utc))
 
     def _expected_mailbox(self) -> str:
         return self.settings.email_mailbox_identity.strip().lower()
+
+    # ------------------------------------------------------------------
+    # Inbound polling & receipt notifications (#457)
+    # ------------------------------------------------------------------
 
     def poll(
         self,
@@ -101,7 +268,21 @@ class EmailSubmissions:
         actor: str,
         disconnected=None,
     ) -> EmailPollResult:
+        if self.gmail is None or self.directory is None:
+            raise GmailError("gmail_not_configured")
+
         now = self.now()
+        # Expire >retention_days archived Google Docs cleanly before pruning DB rows.
+        if self.writer is not None:
+            retention_cutoff = now - timedelta(days=self.settings.email_submission_retention_days)
+            for sub in self.storage.list_email_submissions():
+                if (
+                    sub.created_at <= retention_cutoff
+                    and not sub.removed_at
+                    and (sub.google_document_id is not None or sub.doc_id is not None)
+                ):
+                    self.remove(sub.submission_id, actor="retention")
+
         cleaned = self.storage.prune_expired_email_records(
             now=now,
             failed_payload_days=self.settings.email_failed_payload_days,
@@ -342,6 +523,8 @@ class EmailSubmissions:
                 actor=actor,
             )
 
+        if self.writer is not None:
+            self.retry_due(limit=limit, actor=actor)
         self.retry_due_notifications(limit=limit, actor=actor, counts=counts)
         return EmailPollResult(
             **counts,
@@ -372,8 +555,6 @@ class EmailSubmissions:
         if inspected.received_at <= now - timedelta(
             days=self.settings.email_submission_retention_days
         ):
-            # Gmail `after:` queries match at thread granularity; never re-ingest
-            # an old message in an active thread past the retention horizon.
             return
         cls = inspected.classification
         if cls in {"ignored_non_inbox", "ignored_loop", "rejected_unauthenticated"}:
@@ -397,12 +578,10 @@ class EmailSubmissions:
         try:
             member = self.directory.get_active_member_by_verified_email(sender)
         except DirectoryUnavailable:
-            # Keep message unprocessed so transient directory outages retry cleanly.
             counts["directory_deferred"] += 1
             return
 
         if member is None:
-            # Unknown or inactive member: record and send ZERO outbound email (no backscatter).
             self.storage.record_processed_email_message(
                 mailbox,
                 message_id,
@@ -434,6 +613,8 @@ class EmailSubmissions:
             submission_id=stored.submission_id,
         )
         counts[outcome] += 1
+        if stored.status == "accepted" and self.writer is not None:
+            self.advance_persistence(stored.submission_id)
         self._advance_slot(stored.submission_id, kind="receipt", actor=actor, counts=counts)
 
     def _build_submission(
@@ -487,6 +668,778 @@ class EmailSubmissions:
             updated_by=actor,
         )
 
+    # ------------------------------------------------------------------
+    # Google Doc archival, reconciliation, indexing (#458, #460)
+    # ------------------------------------------------------------------
+
+    def _change(
+        self, sub: EmailSubmission, *, actor: str = "email-records", live_at=None, **values
+    ):
+        return self.storage.change_email_submission(
+            sub, values, actor=actor, now=self.now(), live_at=live_at
+        )
+
+    def _owns_lease(self, sub: EmailSubmission) -> bool:
+        current = self.storage.get_email_submission(sub.submission_id)
+        return (
+            current is not None
+            and current.version == sub.version
+            and current.create_attempt_id == sub.create_attempt_id
+            and current.create_lease_until is not None
+            and current.create_lease_until > self.now()
+            and not current.removed_at
+        )
+
+    def _adopt_doc(self, sub: EmailSubmission, document_id: str) -> EmailSubmission | None:
+        if (
+            not self._owns_lease(sub)
+            or sub.google_document_id
+            or document_id in sub.google_deletions
+            or document_id in sub.removed_google_document_ids
+        ):
+            return None
+        return self._change(
+            sub,
+            live_at=self.now(),
+            google_document_id=document_id,
+            doc_url=f"https://docs.google.com/document/d/{document_id}/edit",
+            persistence_status="doc_created",
+            pending_payload=None,
+            last_error=None,
+        )
+
+    def _persistence_failure(
+        self, sub: EmailSubmission, exc: EmailDocWriteError, *, creating: bool = False
+    ) -> None:
+        if not self._owns_lease(sub):
+            return
+        now = self.now()
+        if exc.code == "writer_not_configured":
+            self._change(
+                sub,
+                live_at=now,
+                persistence_status="pending" if creating else sub.persistence_status,
+                persistence_attempts=max(0, sub.persistence_attempts - 1),
+                last_error="writer_not_configured",
+                next_attempt_at=now + timedelta(minutes=15),
+                create_lease_until=None,
+            )
+            return
+
+        uncertain = creating and exc.uncertain
+        exhausted = (not uncertain) and (
+            sub.persistence_attempts >= self.settings.email_persistence_max_attempts
+        )
+        p_status = (
+            "create_uncertain"
+            if uncertain
+            else "failed"
+            if exhausted
+            else ("pending" if creating else sub.persistence_status)
+        )
+        values: dict = {
+            "persistence_status": p_status,
+            "last_error": exc.code,
+            "create_lease_until": sub.create_lease_until if uncertain else None,
+            "next_attempt_at": (
+                sub.create_lease_until
+                if uncertain
+                else now
+                if exhausted
+                else now + timedelta(seconds=min(3600, 30 * 2 ** min(sub.persistence_attempts, 7)))
+            ),
+        }
+        if exhausted:
+            values["status"] = "failed"
+            values["failed_at"] = now
+            if sub.failure_notice_status == "none":
+                values["failure_notice_status"] = "pending"
+        updated = self._change(sub, live_at=now, **values)
+        logger.warning(
+            "email.persistence_retry submission_id=%s status=%s attempts=%s code=%s",
+            sub.submission_id,
+            p_status,
+            sub.persistence_attempts,
+            exc.code,
+        )
+        if exhausted and updated is not None and self.gmail is not None:
+            self._advance_slot(updated.submission_id, kind="failure_notice", actor="email-records")
+
+    def _index(self, sub: EmailSubmission | None) -> None:
+        if (
+            self.embedder is None
+            or not sub
+            or sub.removed_at
+            or not sub.doc_id
+            or not sub.index_pending
+        ):
+            return
+        outcome = index_doc(
+            sub.doc_id,
+            storage=self.storage,
+            embedder=self.embedder,
+            target=self.target,
+        )
+        pending = outcome.status in {"failed", "skipped"}
+        now = self.now()
+        self._change(
+            sub,
+            index_pending=pending,
+            last_error="index_pending" if pending else None,
+            next_attempt_at=now + timedelta(minutes=5)
+            if pending
+            else self._notification_due(sub, now=now),
+        )
+        if pending:
+            logger.warning("email.index_pending submission_id=%s", sub.submission_id)
+
+    def advance_persistence(self, submission_id: UUID, *, explicit: bool = False) -> None:
+        if self.writer is None or self.directory is None:
+            return
+        sub = self.storage.get_email_submission(submission_id)
+        if sub is None or sub.removed_at or sub.status == "rejected_oversize":
+            return
+        if sub.persistence_status in {"failed", "inaccessible"} and not explicit:
+            return
+        now = self.now()
+        if sub.create_lease_until and sub.create_lease_until > now:
+            return
+        if (
+            not explicit
+            and sub.persistence_status != "pending"
+            and sub.next_attempt_at
+            and sub.next_attempt_at > now
+        ):
+            return
+        if sub.persistence_status == "saved":
+            self._index(sub)
+            return
+        if (
+            sub.persistence_attempts >= self.settings.email_persistence_max_attempts
+            and sub.persistence_status != "create_uncertain"
+            and not explicit
+        ):
+            updated = self._change(
+                sub,
+                status="failed",
+                persistence_status="failed",
+                last_error="attempt_limit",
+                failed_at=now,
+                failure_notice_status=(
+                    "pending" if sub.failure_notice_status == "none" else sub.failure_notice_status
+                ),
+                next_attempt_at=now,
+            )
+            if updated is not None and self.gmail is not None:
+                self._advance_slot(
+                    updated.submission_id, kind="failure_notice", actor="email-records"
+                )
+            return
+
+        leased = self._change(
+            sub,
+            create_attempt_id=uuid4(),
+            create_lease_until=now + timedelta(seconds=self.settings.email_doc_create_lease_s),
+            persistence_status="creating" if not sub.google_document_id else "doc_created",
+            persistence_attempts=sub.persistence_attempts + 1,
+            next_reconcile_at=now + timedelta(hours=1),
+        )
+        if leased is None:
+            return
+        sub = leased
+        creating = not sub.google_document_id
+        try:
+            if creating:
+                matches = self.writer.search(sub.submission_id)
+                if not self._owns_lease(sub):
+                    return
+                matches = [
+                    f
+                    for f in matches
+                    if f.document_id not in sub.google_deletions
+                    and f.document_id not in sub.removed_google_document_ids
+                ]
+                candidates = sorted(
+                    (f for f in matches if not f.trashed),
+                    key=lambda f: (f.created_at, f.document_id),
+                )
+                if candidates:
+                    sub = self._adopt_doc(sub, candidates[0].document_id)
+                elif matches:
+                    raise EmailDocWriteError("trashed_matches_require_admin")
+                elif not sub.pending_payload:
+                    raise EmailDocWriteError("payload_unavailable")
+                else:
+                    doc_id_str = self.writer.create(
+                        submission_id=sub.submission_id,
+                        attempt_id=sub.create_attempt_id,
+                        title=render_email_title(sub),
+                        html=render_email_html(sub),
+                    )
+                    sub = self._adopt_doc(sub, doc_id_str)
+                if sub is None:
+                    return
+                creating = False
+
+            if not self._owns_lease(sub):
+                return
+
+            # Confirm whether submitter is still active before granting personal Drive access.
+            is_active = self.directory.is_person_active(sub.submitter_person_id)
+            if is_active != sub.submitter_share_active:
+                sub = self._change(sub, live_at=self.now(), submitter_share_active=is_active)
+                if sub is None:
+                    return
+
+            target_submitter = sub.verified_sender_email if sub.submitter_share_active else None
+            self.writer.share(sub.google_document_id, target_submitter, sub.audience_group_emails)
+            if not self._owns_lease(sub):
+                return
+            sub = self._change(sub, live_at=self.now(), persistence_status="shared")
+            if sub is None or not self._owns_lease(sub):
+                return
+            result = self.writer.fetch(sub.google_document_id)
+            if not self._owns_lease(sub):
+                return
+            if result.permissions is None:
+                raise EmailDocWriteError("missing_acl")
+            resolved = resolve_google_permissions(result.permissions, self.directory)
+            cataloged = self.storage.catalog_email_submission(
+                sub,
+                result,
+                resolved.grants,
+                expires_at=source_grant_expiry(
+                    self.now(), self.settings.source_access_max_age_hours
+                ),
+                actor="email-records",
+            )
+            if cataloged:
+                self._index(self.storage.get_email_submission(submission_id))
+        except EmailDocWriteError as exc:
+            if exc.code == "unexpected_acl" and sub and sub.google_document_id:
+                self.remove(sub.submission_id, actor="security:unexpected_acl")
+            elif sub is not None:
+                self._persistence_failure(sub, exc, creating=creating)
+        except Exception:
+            if sub is not None:
+                self._persistence_failure(
+                    sub, EmailDocWriteError("persistence_unavailable"), creating=creating
+                )
+        finally:
+            current = self.storage.get_email_submission(submission_id)
+            if (
+                current
+                and sub
+                and current.create_attempt_id == sub.create_attempt_id
+                and not current.removed_at
+            ):
+                if current.persistence_status != "create_uncertain":
+                    self._change(current, create_lease_until=None)
+
+    # ------------------------------------------------------------------
+    # Explicit team sharing, revocation, departure & removal (#459)
+    # ------------------------------------------------------------------
+
+    def update_sharing(
+        self,
+        submission_id: UUID,
+        *,
+        caller_person_id: UUID,
+        team_ids: list[UUID],
+        actor: str,
+    ) -> EmailSubmission:
+        if self.directory is None:
+            raise DirectoryUnavailable("directory unavailable")
+        if self.writer is None:
+            raise EmailDocWriteError("writer_not_configured")
+
+        sub = self.storage.get_email_submission(submission_id)
+        if sub is None or sub.submitter_person_id != caller_person_id:
+            raise EmailNotFound("email submission not found")
+        if (
+            sub.removed_at is not None
+            or sub.status in {"rejected_oversize", "failed", "removed"}
+            or sub.persistence_status in {"failed", "inaccessible", "removing", "removed"}
+        ):
+            raise EmailConflict(
+                f"cannot update sharing while submission is {sub.persistence_status}"
+            )
+
+        if not self.directory.is_person_active(caller_person_id):
+            self._reconcile_departure(sub.submission_id, actor="departure-check")
+            raise EmailForbidden("submitter account is no longer active")
+
+        ordered_ids = list(dict.fromkeys(team_ids))
+        resolved_teams = self.directory.resolve_teams_for_sharing(ordered_ids)
+        for tid in ordered_ids:
+            target = resolved_teams.get(tid)
+            if target is None or not target.active:
+                raise EmailBadTeam(f"team not found or inactive: {tid}")
+            if not target.synced_group_email:
+                raise EmailConflict(
+                    f"team '{target.label}' does not have a healthy synced Google Group"
+                )
+
+        sorted_targets = sorted(
+            (resolved_teams[tid] for tid in ordered_ids),
+            key=lambda item: (item.slug, str(item.team_id)),
+        )
+        new_team_ids = [t.team_id for t in sorted_targets]
+        new_team_labels = [t.label for t in sorted_targets]
+        new_group_emails = [t.synced_group_email for t in sorted_targets if t.synced_group_email]
+
+        if not sub.google_document_id:
+            self.advance_persistence(submission_id, explicit=True)
+            sub = self.storage.get_email_submission(submission_id)
+            if sub is None or sub.removed_at:
+                raise EmailConflict("email submission was removed")
+            if not sub.google_document_id:
+                raise EmailConflict(
+                    "email archive Google Doc is still being created; retry shortly"
+                )
+
+        now = self.now()
+        if sub.create_lease_until and sub.create_lease_until > now:
+            raise EmailConflict("another persistence operation is in progress")
+
+        leased = self._change(
+            sub,
+            actor=actor,
+            create_attempt_id=uuid4(),
+            create_lease_until=now + timedelta(seconds=self.settings.email_doc_create_lease_s),
+        )
+        if leased is None:
+            raise EmailConflict("email submission was modified concurrently; retry")
+
+        try:
+            self.writer.share(
+                leased.google_document_id,
+                leased.verified_sender_email,
+                new_group_emails,
+            )
+            result = self.writer.fetch(leased.google_document_id)
+            if result.permissions is None:
+                raise EmailDocWriteError("missing_acl")
+            resolved = resolve_google_permissions(result.permissions, self.directory)
+            granted_team_ids = {g.grantee_id for g in resolved.grants if g.grantee_type == "team"}
+            if not set(new_team_ids).issubset(granted_team_ids):
+                raise EmailDocWriteError("sharing_incomplete")
+
+            updated = self._change(
+                leased,
+                actor=actor,
+                live_at=self.now(),
+                submitter_share_active=True,
+                audience_team_ids=new_team_ids,
+                audience_team_labels=new_team_labels,
+                audience_group_emails=new_group_emails,
+                next_reconcile_at=self.now() + timedelta(hours=1),
+            )
+            if updated is None:
+                raise EmailConflict("email submission changed during sharing")
+
+            cataloged = self.storage.catalog_email_submission(
+                updated,
+                result,
+                resolved.grants,
+                expires_at=source_grant_expiry(
+                    self.now(), self.settings.source_access_max_age_hours
+                ),
+                actor=actor,
+            )
+            if cataloged:
+                self._index(self.storage.get_email_submission(submission_id))
+        except EmailDocWriteError as exc:
+            if exc.code == "unexpected_acl":
+                self.remove(submission_id, actor="security:unexpected_acl")
+            else:
+                cur = self.storage.get_email_submission(submission_id)
+                if cur and not cur.removed_at:
+                    self._change(cur, actor=actor, next_reconcile_at=self.now())
+            raise
+        finally:
+            cur = self.storage.get_email_submission(submission_id)
+            if cur and cur.create_attempt_id == leased.create_attempt_id and not cur.removed_at:
+                self._change(cur, actor=actor, create_lease_until=None)
+
+        final = self.storage.get_email_submission(submission_id)
+        if final is None:
+            raise EmailNotFound("email submission not found")
+        return final
+
+    def _reconcile_departure(self, submission_id: UUID, *, actor: str) -> None:
+        if self.writer is None or self.directory is None:
+            return
+        sub = self.storage.get_email_submission(submission_id)
+        if sub is None or sub.removed_at or not sub.submitter_share_active:
+            return
+        if not sub.google_document_id:
+            self._change(sub, actor=actor, submitter_share_active=False)
+            return
+        self.writer.share(sub.google_document_id, None, sub.audience_group_emails)
+        result = self.writer.fetch(sub.google_document_id)
+        if result.permissions is None:
+            raise EmailDocWriteError("missing_acl")
+        resolved = resolve_google_permissions(result.permissions, self.directory)
+        updated = self._change(sub, actor=actor, submitter_share_active=False)
+        if updated is not None:
+            if self.storage.catalog_email_submission(
+                updated,
+                result,
+                resolved.grants,
+                expires_at=source_grant_expiry(
+                    self.now(), self.settings.source_access_max_age_hours
+                ),
+                actor=actor,
+            ):
+                self._index(self.storage.get_email_submission(submission_id))
+
+    def _delete_doc(
+        self, submission_id: UUID, document_id: str, *, cleanup_attempt: UUID | None = None
+    ) -> None:
+        while True:
+            current = self.storage.get_email_submission(submission_id)
+            if current is None:
+                return
+            if current.google_deletions.get(document_id) == "confirmed" or (
+                current.google_document_id == document_id and current.google_deleted_at
+            ):
+                return
+            if cleanup_attempt is not None and (
+                current.create_attempt_id != cleanup_attempt
+                or not current.create_lease_until
+                or current.create_lease_until <= self.now()
+            ):
+                return
+            if document_id in current.google_deletions:
+                break
+            if (
+                self._change(
+                    current,
+                    google_deletions=current.google_deletions | {document_id: "pending"},
+                )
+                is not None
+            ):
+                break
+        self.writer.delete(document_id)
+        while True:
+            current = self.storage.get_email_submission(submission_id)
+            if current is None:
+                return
+            values: dict = {
+                "google_deletions": current.google_deletions | {document_id: "confirmed"}
+            }
+            if current.google_document_id == document_id and not current.google_deleted_at:
+                values["google_deleted_at"] = self.now()
+            if self._change(current, **values) is not None:
+                return
+
+    def remove(
+        self,
+        submission_id: UUID,
+        *,
+        actor: str,
+        caller_person_id: UUID | None = None,
+    ) -> EmailSubmission | None:
+        sub = self.storage.get_email_submission(submission_id)
+        if sub is None or (
+            caller_person_id is not None and sub.submitter_person_id != caller_person_id
+        ):
+            return None
+        if sub.persistence_status == "removed" and "pending" not in sub.google_deletions.values():
+            return self.storage.purge_email_submission_catalog(submission_id, [], actor=actor)
+
+        now = self.now()
+        while not sub.removed_at:
+            updated = self.storage.change_email_submission(
+                sub,
+                {
+                    "removed_at": now,
+                    "removed_by": actor,
+                    "status": "removed",
+                    "persistence_status": "removing",
+                    "create_attempt_id": uuid4(),
+                    "create_lease_until": None,
+                    "index_pending": False,
+                    "pending_payload": None,
+                    "subject": None,
+                    "submitter_label": None,
+                    "submitter_share_active": False,
+                    "audience_team_ids": [],
+                    "audience_team_labels": [],
+                    "audience_group_emails": [],
+                    "next_reconcile_at": now,
+                },
+                actor=actor,
+                now=now,
+            )
+            sub = (
+                updated if updated is not None else self.storage.get_email_submission(submission_id)
+            )
+            if sub is None:
+                return None
+
+        # Immediately purge catalog content, chunks, and grants before external calls.
+        sub = self.storage.purge_email_submission_catalog(submission_id, [], actor=actor)
+        if self.writer is None:
+            if not sub.google_document_id:
+                return self._change(
+                    sub,
+                    actor=actor,
+                    doc_url=None,
+                    persistence_status="removed",
+                    last_error=None,
+                    next_reconcile_at=None,
+                )
+            return sub
+
+        try:
+            matches = self.writer.search(submission_id)
+            ids = {m.document_id for m in matches}
+            sub = self.storage.purge_email_submission_catalog(
+                submission_id, sorted(ids), actor=actor
+            )
+            ids.update(sub.removed_google_document_ids)
+            if sub.google_document_id and not sub.google_deleted_at:
+                ids.add(sub.google_document_id)
+            for file_id in sorted(ids, key=lambda fid: (fid != sub.google_document_id, fid)):
+                self._delete_doc(submission_id, file_id)
+        except Exception:
+            cur = self.storage.get_email_submission(submission_id)
+            if cur is not None:
+                self._change(
+                    cur,
+                    actor=actor,
+                    persistence_status="removing",
+                    last_error=(
+                        "unexpected_acl_removal_pending"
+                        if cur.removed_by == "security:unexpected_acl"
+                        else "removal_pending"
+                    ),
+                    next_reconcile_at=self.now() + timedelta(hours=1),
+                )
+            return self.storage.get_email_submission(submission_id)
+
+        cur = self.storage.get_email_submission(submission_id)
+        if cur is None:
+            return None
+        return self._change(
+            cur,
+            actor=actor,
+            subject=None,
+            submitter_label=None,
+            pending_payload=None,
+            submitter_share_active=False,
+            audience_team_ids=[],
+            audience_team_labels=[],
+            audience_group_emails=[],
+            doc_url=None,
+            persistence_status="removed",
+            last_error="unexpected_acl" if actor == "security:unexpected_acl" else None,
+            next_reconcile_at=self.now() + timedelta(hours=1),
+        )
+
+    def reconcile(self, submission_id: UUID) -> None:
+        if self.writer is None:
+            return
+        sub = self.storage.get_email_submission(submission_id)
+        now = self.now()
+        if not sub or not sub.next_reconcile_at or sub.next_reconcile_at > now:
+            return
+        if sub.create_lease_until and sub.create_lease_until > now:
+            return
+        leased = self._change(
+            sub,
+            create_attempt_id=uuid4(),
+            create_lease_until=now + timedelta(seconds=self.settings.email_doc_create_lease_s),
+        )
+        if leased is None:
+            return
+        sub = leased
+        error = None
+        try:
+            if sub.removed_at:
+                sub = self.storage.purge_email_submission_catalog(
+                    submission_id, [], actor="email-reconcile"
+                )
+            matches = self.writer.search(sub.submission_id)
+            ids = {m.document_id for m in matches}
+            ids.update(
+                doc_id for doc_id, state in sub.google_deletions.items() if state == "pending"
+            )
+            if sub.removed_at:
+                ids.update(sub.removed_google_document_ids)
+            for doc_id in sorted(ids):
+                current = self.storage.get_email_submission(submission_id)
+                if (
+                    current is None
+                    or current.create_attempt_id != sub.create_attempt_id
+                    or not current.create_lease_until
+                    or current.create_lease_until <= self.now()
+                ):
+                    return
+                if (
+                    current.removed_at
+                    or current.google_deletions.get(doc_id) == "pending"
+                    or (current.persistence_status == "failed" and not current.google_document_id)
+                    or (current.google_document_id and doc_id != current.google_document_id)
+                ):
+                    if current.removed_at:
+                        self.storage.purge_email_submission_catalog(
+                            submission_id, [doc_id], actor="email-reconcile"
+                        )
+                    self._delete_doc(submission_id, doc_id, cleanup_attempt=sub.create_attempt_id)
+
+            # Reconcile active-member departure for saved Docs without redundant Drive/embed work.
+            current = self.storage.get_email_submission(submission_id)
+            if (
+                current is not None
+                and not current.removed_at
+                and current.google_document_id
+                and current.persistence_status == "saved"
+                and self.directory is not None
+            ):
+                is_active = self.directory.is_person_active(current.submitter_person_id)
+                if is_active != current.submitter_share_active:
+                    target_submitter = current.verified_sender_email if is_active else None
+                    self.writer.share(
+                        current.google_document_id,
+                        target_submitter,
+                        current.audience_group_emails,
+                    )
+                    fetched = self.writer.fetch(current.google_document_id)
+                    if fetched.permissions is not None:
+                        resolved = resolve_google_permissions(fetched.permissions, self.directory)
+                        current = self._change(current, submitter_share_active=is_active) or current
+                        if self.storage.catalog_email_submission(
+                            current,
+                            fetched,
+                            resolved.grants,
+                            expires_at=source_grant_expiry(
+                                self.now(), self.settings.source_access_max_age_hours
+                            ),
+                            actor="email-reconcile",
+                        ):
+                            self._index(self.storage.get_email_submission(submission_id))
+        except EmailDocWriteError as exc:
+            if exc.code == "unexpected_acl":
+                self.remove(submission_id, actor="security:unexpected_acl")
+                return
+            error = "reconcile_failed"
+            logger.warning("email.reconcile_failed submission_id=%s", submission_id)
+        except Exception:
+            error = "reconcile_failed"
+            logger.warning("email.reconcile_failed submission_id=%s", submission_id)
+        finally:
+            current = self.storage.get_email_submission(submission_id)
+            if current and current.create_attempt_id == sub.create_attempt_id:
+                self._change(
+                    current,
+                    create_lease_until=None,
+                    next_reconcile_at=self.now() + timedelta(hours=1),
+                    last_error=error
+                    or (None if current.last_error == "reconcile_failed" else current.last_error),
+                )
+
+    def retry_due(self, *, limit: int = 25, actor: str = "email-records") -> EmailRetryResult:
+        if self.writer is None:
+            return EmailRetryResult()
+        now = self.now()
+        due: list[tuple[datetime, UUID]] = []
+        for sub in self.storage.list_email_submissions():
+            if sub.status == "rejected_oversize":
+                continue
+            times = [
+                t
+                for t in (
+                    sub.next_attempt_at
+                    if sub.persistence_status not in TERMINAL_PERSISTENCE
+                    or (sub.persistence_status == "saved" and sub.index_pending)
+                    else None,
+                    sub.next_reconcile_at,
+                    sub.received_at + timedelta(days=self.settings.email_submission_retention_days)
+                    if not sub.removed_at
+                    else None,
+                )
+                if t is not None
+            ]
+            if sub.persistence_status == "removing":
+                times.append(sub.next_reconcile_at or now)
+            if sub.persistence_status == "failed" and sub.pending_payload is not None:
+                times.append(
+                    (sub.failed_at or sub.created_at)
+                    + timedelta(days=self.settings.email_failed_payload_days)
+                )
+            if (
+                times
+                and min(times) <= now
+                and not (sub.create_lease_until and sub.create_lease_until > now)
+            ):
+                due.append((min(times), sub.submission_id))
+
+        result = EmailRetryResult()
+        for _, submission_id in sorted(due)[:limit]:
+            sub = self.storage.get_email_submission(submission_id)
+            if sub is None:
+                continue
+            phase = "persistence"
+            errors: set[str] = set()
+            try:
+                if (
+                    sub.persistence_status == "removing"
+                    or (sub.removed_at and "pending" in sub.google_deletions.values())
+                ) or (
+                    not sub.removed_at
+                    and sub.received_at
+                    + timedelta(days=self.settings.email_submission_retention_days)
+                    <= now
+                ):
+                    phase = "cleanup"
+                    self.remove(submission_id, actor=sub.removed_by or "retention")
+                elif (
+                    sub.persistence_status == "failed"
+                    and sub.pending_payload is not None
+                    and (sub.failed_at or sub.created_at)
+                    + timedelta(days=self.settings.email_failed_payload_days)
+                    <= now
+                ):
+                    self._change(sub, actor=actor, pending_payload=None)
+                phase = "cleanup"
+                self.reconcile(submission_id)
+                latest = self.storage.get_email_submission(submission_id)
+                if latest and latest.last_error == "reconcile_failed":
+                    errors.add("cleanup")
+                if latest:
+                    phase = "index" if latest.persistence_status == "saved" else "persistence"
+                    self.advance_persistence(submission_id)
+            except Exception:
+                errors.add(phase)
+                logger.warning("email.retry_failed submission_id=%s phase=%s", submission_id, phase)
+
+            current = self.storage.get_email_submission(submission_id)
+            if current is not None:
+                if (
+                    current.persistence_status == "removing"
+                    or "pending" in current.google_deletions.values()
+                ):
+                    errors.add("cleanup")
+                if not current.removed_at:
+                    if current.persistence_status != "saved":
+                        errors.add("persistence")
+                    elif current.index_pending:
+                        errors.add("index")
+            result.attempted += 1
+            result.failed += bool(errors)
+            result.succeeded += not errors
+            result.persistence_failed += "persistence" in errors
+            result.index_failed += "index" in errors
+            result.cleanup_failed += "cleanup" in errors
+        return result
+
+    # ------------------------------------------------------------------
+    # Failure & receipt notifications (#457)
+    # ------------------------------------------------------------------
+
     def mark_failed(
         self,
         submission_id: UUID,
@@ -497,8 +1450,8 @@ class EmailSubmissions:
         current = self.storage.get_email_submission(submission_id)
         if current is None:
             return None
-        if current.status == "rejected_oversize":
-            raise ValueError("rejected_oversize submission cannot be marked failed")
+        if current.status in {"rejected_oversize", "removed"} or current.removed_at is not None:
+            raise ValueError(f"{current.status} submission cannot be marked failed")
         now = self.now()
         if current.status == "failed":
             return current
@@ -515,10 +1468,10 @@ class EmailSubmissions:
             "next_attempt_at": now,
         }
         updated = self.storage.change_email_submission(current, values, actor=actor, now=now)
-        if updated is not None:
+        if updated is not None and self.gmail is not None:
             self._advance_slot(updated.submission_id, kind="failure_notice", actor=actor)
             return self.storage.get_email_submission(updated.submission_id)
-        return None
+        return updated
 
     def retry_due_notifications(
         self,
@@ -527,6 +1480,8 @@ class EmailSubmissions:
         actor: str,
         counts: dict[str, int] | None = None,
     ) -> None:
+        if self.gmail is None:
+            return
         now = self.now()
         for submission_id in self.storage.list_due_email_submission_ids(now=now, limit=limit):
             sub = self.storage.get_email_submission(submission_id)
@@ -551,6 +1506,13 @@ class EmailSubmissions:
             return True
         return False
 
+    def _notification_due(self, sub: EmailSubmission, *, now: datetime) -> datetime | None:
+        if self._slot_due(sub, kind="receipt", now=now) or self._slot_due(
+            sub, kind="failure_notice", now=now
+        ):
+            return now
+        return None
+
     def _advance_slot(
         self,
         submission_id: UUID,
@@ -559,6 +1521,8 @@ class EmailSubmissions:
         actor: str,
         counts: dict[str, int] | None = None,
     ) -> None:
+        if self.gmail is None:
+            return
         sub = self.storage.get_email_submission(submission_id)
         if sub is None:
             return
@@ -639,7 +1603,6 @@ class EmailSubmissions:
         if counts is not None:
             counts["receipts_attempted"] += 1
 
-        # 2. Enforce durable per-member and global hourly outbound send budgets.
         allowed = self.storage.reserve_email_outbound_send(
             person_id=sub.submitter_person_id,
             now=now,
@@ -661,7 +1624,6 @@ class EmailSubmissions:
                 counts["receipts_suppressed"] += 1
             return
 
-        # 3. Acquire send lease via CAS before touching Gmail.
         attempt_id = uuid4()
         next_attempts = cur_attempts + 1
         leased = self.storage.change_email_submission(
@@ -750,4 +1712,9 @@ class EmailSubmissions:
         other = "failure_notice" if finished_kind == "receipt" else "receipt"
         if self._slot_due(sub, kind=other, now=now):
             return now
+        if not sub.removed_at and sub.status == "accepted":
+            if sub.persistence_status not in {"saved", "failed", "inaccessible"}:
+                return now
+            if sub.persistence_status == "saved" and sub.index_pending:
+                return now + timedelta(minutes=5)
         return None

@@ -210,6 +210,10 @@ class StorageAdapter(Protocol):
 
     def get_email_submission(self, submission_id: UUID) -> EmailSubmission | None: ...
 
+    def get_email_submission_by_google_id(self, document_id: str) -> EmailSubmission | None:
+        """Match a canonical Google ID or a recorded removed duplicate identity."""
+        ...
+
     def list_email_submissions(
         self,
         *,
@@ -231,8 +235,35 @@ class StorageAdapter(Protocol):
         *,
         actor: str,
         now: datetime | None = None,
+        live_at: datetime | None = None,
     ) -> EmailSubmission | None:
-        """Atomic compare-and-swap on version; None on conflict or missing."""
+        """Atomic compare-and-swap on version; None on conflict or missing.
+
+        With live_at, also require the same create_attempt_id, an unexpired
+        create_lease_until, and no removal marker in the atomic write predicate."""
+        ...
+
+    def catalog_email_submission(
+        self,
+        submission: EmailSubmission,
+        result: FetchResult,
+        grants: list[SourceGrant],
+        *,
+        expires_at: datetime,
+        actor: str,
+    ) -> bool:
+        """Commit Doc, content, source grants, saved state and index_pending in one transaction.
+
+        Verify submission.version, canonical ID and absence of removal under the
+        same lock. False on conflict. No network calls inside the transaction."""
+        ...
+
+    def purge_email_submission_catalog(
+        self, submission_id: UUID, google_document_ids: list[str], *, actor: str
+    ) -> EmailSubmission:
+        """For an already marked removal, atomically fence the supplied Google
+        identities plus the canonical ID and every google_deletions identity,
+        and purge ALL matching catalog aliases and the linked doc_id."""
         ...
 
     def reserve_email_outbound_send(

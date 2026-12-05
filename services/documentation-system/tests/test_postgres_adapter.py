@@ -23,6 +23,7 @@ from tests.chunk_storage_cases import ChunkStorageCases, make_chunk, make_doc
 from tests.ingestion_retrieval_cases import IngestionRetrievalCases
 from tests.retrieval_cases import RetrievalCases
 from tests.fake_embedder import FAKE_MODEL
+from tests.email_pipeline_cases import EmailPipelineCases
 from tests.email_submission_cases import EmailSubmissionCases
 from tests.meeting_record_cases import MeetingRecordCases
 
@@ -36,6 +37,10 @@ class TestDocChunks(ChunkStorageCases):
 
 
 class TestEmailSubmissions(EmailSubmissionCases):
+    pass
+
+
+class TestEmailPipeline(EmailPipelineCases):
     pass
 
 

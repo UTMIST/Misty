@@ -998,11 +998,16 @@ are separate work.
    staging, `misty@utmist.ca` in production) on `connectors` following its
    [Gmail setup runbook](../../connectors/docs/DEPLOYMENT.md#gmail-forwarding-mailbox-setup),
    confirming `utmist.ca` custom-domain DKIM and DMARC are enabled.
-2. Add `email-read,email-send` to `documentation-system`'s `connectors_` entry
-   in `connectors` `CONSUMER_KEYS` and redeploy `connectors`.
+2. Add `email-read,email-send,email-doc-write,email-doc-fetch` to
+   `documentation-system`'s `connectors_` entry in `connectors` `CONSUMER_KEYS`,
+   configure `GOOGLE_EMAIL_ROOT_FOLDER_ID` and `GOOGLE_EMAIL_ADMIN_EMAILS` on
+   `connectors`, and redeploy `connectors`.
 3. Set `EMAIL_MAILBOX_IDENTITY` on `documentation-system` (`misty-staging@utmist.ca`
-   or `misty@utmist.ca`) and deploy migration `022`. Ensure `DIRECTORY_API_KEY`
-   retains `people:read` and `identifiers:read`.
+   or `misty@utmist.ca`) and deploy migrations `022` and `023`. Ensure
+   `DIRECTORY_API_KEY` retains `people:read`, `teams:read`, and `identifiers:read`.
+   Grant `emails:read emails:write` (alongside `act-as-user`) on the Discord bot's
+   `DOC_API_KEY` so linked submitters can inspect, share, unshare, and remove
+   their own archived forwards via `/email`.
 4. Issue a dedicated poller key from `services/documentation-system`:
    ```bash
    uv --project . run python -m src.cli issue --name email-poll-staging --scopes emails:write
