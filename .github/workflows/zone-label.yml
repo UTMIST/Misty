@@ -1,27 +1,109 @@
-name: Label PR zone
-
-# Applies `zone: <name>` labels from the paths a PR touches, per
-# .github/labeler.yml. Complements pr-zone-check.yml: that one warns when a PR
-# spans several zones, this one makes the zones visible on the PR list without
-# opening anything.
-#
-# `zone: *` is a different axis from the `area/*` issue labels — see
-# docs/CODE-OWNERSHIP.md.
+name: Label PR size and zone
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
+  workflow_run:
+    workflows: [PR label events]
+    types: [completed]
 
-permissions:
-  pull-requests: write
-  contents: read
+permissions: {}
 
 jobs:
-  label-zone:
+  resolve:
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      numbers: ${{ steps.prs.outputs.result }}
     steps:
-      - uses: actions/labeler@v5
+      - name: Find the open PRs for this branch
+        id: prs
+        uses: actions/github-script@v8
         with:
+          script: |
+            // Fork runs may have an empty workflow_run.pull_requests array.
+            const { head_repository, head_branch } = context.payload.workflow_run;
+            if (!head_repository || !head_branch) return [];
+            const prs = await github.paginate(github.rest.pulls.list, {
+              ...context.repo, state: 'open', per_page: 100,
+              head: `${head_repository.owner.login}:${head_branch}`,
+            });
+            return prs.filter(pr => pr.head.repo?.id === head_repository.id &&
+              pr.head.ref === head_branch).map(pr => pr.number);
+
+  label:
+    needs: resolve
+    if: needs.resolve.outputs.numbers != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        pr: ${{ fromJSON(needs.resolve.outputs.numbers) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    concurrency:
+      group: pr-labels-${{ matrix.pr }}
+      cancel-in-progress: false
+    steps:
+      - name: Label PR size
+        id: size
+        uses: actions/github-script@v8
+        env:
+          PR_NUMBER: ${{ matrix.pr }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const issue_number = Number(process.env.PR_NUMBER);
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: issue_number });
+            core.setOutput("open", pr.state === "open");
+            if (pr.state !== "open") return;
+            const changed = pr.additions + pr.deletions;
+
+            const labels = [
+              { name: "size/xs", max: 10 },
+              { name: "size/s", max: 50 },
+              { name: "size/m", max: 200 },
+              { name: "size/l", max: 500 },
+              { name: "size/xl", max: Infinity },
+            ];
+
+            const sizeLabels = labels.map(label => label.name);
+            const newLabel = labels.find(label => changed <= label.max).name;
+
+            const currentLabels = pr.labels.map(label => label.name);
+
+            for (const label of sizeLabels) {
+              if (currentLabels.includes(label) && label !== newLabel) {
+                // Another actor can change labels after our read, so the
+                // label may already be gone. A 404 here is the expected race,
+                // not a failure worth reporting on the PR.
+                try {
+                  await github.rest.issues.removeLabel({
+                    owner,
+                    repo,
+                    issue_number,
+                    name: label,
+                  });
+                } catch (e) {
+                  if (e.status !== 404) throw e;
+                }
+              }
+            }
+
+            if (!currentLabels.includes(newLabel)) {
+              await github.rest.issues.addLabels({
+                owner,
+                repo,
+                issue_number,
+                labels: [newLabel],
+              });
+            }
+      - name: Label PR zone
+        if: ${{ !cancelled() && steps.size.outputs.open == 'true' }}
+        uses: actions/labeler@v5
+        with:
+          pr-number: ${{ matrix.pr }}
           # Never strip manually-applied zone labels: with sync-labels on, a
           # maintainer's hand-applied label is removed on the next push if the
           # PR's changed files match no glob for it.

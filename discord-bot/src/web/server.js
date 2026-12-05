@@ -1,3 +1,4 @@
+import { createGithubLinkPreview } from './githubLinkPreview.js';
 import Fastify from 'fastify';
 import fastifyStatic from '@fastify/static';
 import path from 'node:path';
@@ -16,6 +17,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
  */
 export async function buildServer({ commands, appContext, onReset }) {
   const server = Fastify({ logger: false });
+  const webContext = { ...appContext, githubLinks: createGithubLinkPreview() };
   let helperTurns = [];
   const dmHistory = new Map();
   const dmRequestTails = new Map();
@@ -96,6 +98,7 @@ export async function buildServer({ commands, appContext, onReset }) {
     dmHistory.clear();
     dmGeneration += 1;
     await onReset();
+    Object.assign(webContext, appContext, { githubLinks: createGithubLinkPreview() });
     return { ok: true };
   });
 
@@ -219,7 +222,7 @@ export async function buildServer({ commands, appContext, onReset }) {
         typeof channelId === 'string' && channelId.trim() ? channelId.trim() : '222222222222222222',
       channelUsedParent: false,
     };
-    const payload = await dispatch(intent, { commands, appContext });
+    const payload = await dispatch(intent, { commands, appContext: webContext });
     return payload ?? {};
   });
 

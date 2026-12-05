@@ -1,6 +1,6 @@
 # connectors
 
-HTTP adapter for UTMIST's internal consumers: document fetching, Google metadata discovery, and an optional Google meeting-Doc writer, with scoped API-key auth and no local database.
+HTTP adapter for UTMIST's internal consumers: document fetching, Google metadata discovery, and an optional Google meeting-Doc writer, with scoped API-key auth and an optional encrypted GitHub OAuth credential vault.
 
 ## What this service does
 
@@ -11,7 +11,7 @@ Two things this service deliberately is **not**:
 - **Not a gateway.** It does not sit in front of other UTMIST services or route traffic to them.
 - **Not the final authorization boundary.** It authenticates the *calling service*, not an end user. For Google sources it returns the complete effective Drive ACL with the text; documentation-system resolves that evidence to verified people and membership-synced team groups before storing or disclosing content. The ACL is read before export/download, and an ACL-read failure blocks the content fetch.
 
-There is no local database, migration, or persisted key store. API keys are seeded from a config env var at boot. The meeting writer changes durable Google state; interrupted writes need [catalog reconciliation](docs/DEPLOYMENT.md#rollback).
+API keys have no local database, migration, or persisted key store; optional GitHub OAuth credentials use the separate encrypted vault below. API keys are seeded from a config env var at boot. The meeting writer changes durable Google state; interrupted writes need [catalog reconciliation](docs/DEPLOYMENT.md#rollback).
 
 ## Quick start
 
@@ -69,6 +69,10 @@ All settings load from the environment (`src/config.py`, `.env` in dev):
 | `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, `GOOGLE_OAUTH_REFRESH_TOKEN` | `""` | Optional Workspace user OAuth writer credentials (`drive.file`), separate from the read account. |
 | `GOOGLE_MEETING_ROOT_FOLDER_ID` | `""` | Admin-only root folder accessible to the writer OAuth app. |
 | `GOOGLE_MEETING_ADMIN_EMAILS` | `[]` | JSON array of explicitly trusted infra user/group emails, including inherited Drive admins. |
+| `GOOGLE_GMAIL_ADDRESS` | `""` | Optional dedicated Workspace forwarding mailbox (`misty@utmist.ca` in prod, `misty-staging@utmist.ca` in staging). |
+| `GOOGLE_GMAIL_OAUTH_CLIENT_ID`, `GOOGLE_GMAIL_OAUTH_CLIENT_SECRET`, `GOOGLE_GMAIL_OAUTH_REFRESH_TOKEN` | `""` | Optional Workspace user OAuth credentials (`gmail.readonly`, `gmail.send`) for the forwarding mailbox, separate from the Drive writer. |
+| `MAX_EMAIL_BYTES` | `5242880` | Metadata precheck and decoded raw MIME cap (5 MiB) for forwarded emails. |
+| `MAX_EMAIL_TEXT_CHARS` | `500000` | Extracted forwarded-email plain-text cap before transport (at most 1,200,000). |
 
 ## Auth model
 
@@ -80,15 +84,15 @@ Auth is scoped API keys via the shared `platform_auth` package, matching `llm`, 
 
 ### Minting consumer keys
 
-Use the `connectors-keys` CLI. It prints the plaintext key **once** to stdout and the `CONSUMER_KEYS` JSON entry to stderr — it does not (and cannot) write to any store:
+From `services/connectors`, run the `connectors-keys` CLI as a module. It prints the plaintext key **once** to stdout and the `CONSUMER_KEYS` JSON entry to stderr — it does not (and cannot) write to any store:
 
 ```bash
-uv run connectors-keys --name documentation-system --scopes fetch
+uv run python -m src.mint_key --name documentation-system --scopes fetch
 # stdout: connectors_<prefix>_<secret>   (the key — give it to the consumer, shown ONCE)
 # stderr: {"name": "documentation-system", "prefix": "...", "key_hash": "$argon2id$...", "scopes": ["fetch"]}
 ```
 
-Append the printed JSON object to the service's `CONSUMER_KEYS` array and redeploy. To **revoke** a key, drop its entry from `CONSUMER_KEYS` and redeploy — there is no revoke command because there is no database.
+Append the printed JSON object to the service's `CONSUMER_KEYS` array and redeploy. To **revoke** a key, drop its entry from `CONSUMER_KEYS` and redeploy — there is no API-key revoke command because that key store is config-seeded.
 
 ## API at a glance
 
@@ -99,6 +103,7 @@ Business endpoints require `X-API-Key`. `/health` and the API documentation/sche
 | POST | `/fetch` | `fetch` | Fetch a document's text content from a source. |
 | POST | `/discover/google` | `discover` | List a bounded metadata page; see the [discovery contract](docs/API.md#post-discovergoogle). |
 | POST / PUT / GET / DELETE | `/google/docs` route group | `meeting-write` / `meeting-fetch` | Create, find, share, read, check, or delete meeting Docs; see [per-route scopes](docs/API.md#meeting-writer-googledocs). |
+| POST | `/google/gmail` route group | `email-read` / `email-send` | List/inspect inbound forwarded emails and send threaded receipts; see [Gmail forwarding mailbox](docs/API.md#gmail-forwarding-mailbox-googlegmail). |
 | GET | `/health` | none | Liveness probe → `{"status": "ok"}`. |
 
 `POST /fetch` requires the `fetch` scope (`require_scope("fetch")`); the `admin` wildcard satisfies it, so the bootstrap key and any admin key also work.
@@ -246,12 +251,12 @@ connectors/
 │                          Build context is the repo root; installs via `uv sync --frozen --no-dev --package connectors`.
 ├── docker-compose.yml     Builds/runs the image locally on port 8005 (no DB service).
 └── railway.json           Railway deploy config: Dockerfile builder, /health check, NO preDeployCommand
-                            (stateless — nothing to migrate).
+                            (no Alembic migration; enabled OAuth initializes its vault).
 ```
 
 ## Testing
 
-The suite is single-mode — no Docker, no database, no network:
+The suite is single-mode — no Docker, no external database, no network (OAuth tests use temporary SQLite vaults):
 
 ```bash
 uv run pytest
@@ -274,7 +279,7 @@ The service fetches Google and GitHub text, enumerates Google metadata, and opti
 
 **Not implemented (by design):**
 
-- **Local persistence** — no database. Consumers own fetched-content caches and reconciliation of external Google writes.
+- **Source-content persistence** — consumers own fetched-content caches and reconciliation of external Google writes. Only optional GitHub OAuth credentials/state are persisted locally.
 - **Per-end-user authorization** — connectors authenticates the calling service, not the end user on whose behalf a fetch happens; that check belongs in the consumer.
 - **GitHub harvesting** — `github` fetches one explicitly supplied README or file; it does not enumerate repositories, sync, or read issues/PRs/wikis.
 - **OCR** — a scanned PDF with no embedded text layer captures nothing; see "Known limitations" above.
@@ -289,6 +294,27 @@ The service fetches Google and GitHub text, enumerates Google metadata, and opti
 
 Automatic sharing discovery also exposes [`POST /discover/google`](docs/API.md#post-discovergoogle)
 with a separate `discover` scope. See the [operator/member runbook](../documentation-system/docs/DISCOVERY.md).
+
+### Optional GitHub OAuth vault (#406)
+
+When enabled, connectors now owns a small encrypted SQLite credential vault on a
+persistent volume; the disabled service still needs no database. This is separate
+from content retrieval and does not expose tokens over HTTP.
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `GITHUB_OAUTH_ENABLED` | `false` | Enable browser linking only after setup |
+| `GITHUB_OAUTH_CLIENT_ID` | empty | GitHub App client ID |
+| `GITHUB_OAUTH_CLIENT_SECRET` | empty | Secret App client credential |
+| `GITHUB_OAUTH_CALLBACK_URL` | empty | Fixed HTTPS URL ending `/github/oauth/callback`, without query/fragment |
+| `GITHUB_OAUTH_WEBHOOK_SECRET` | empty | Secret used to authenticate revocation events |
+| `GITHUB_OAUTH_VAULT_PATH` | empty | Absolute SQLite path on a persistent connector volume |
+| `GITHUB_OAUTH_VAULT_KEY` | empty | Secret Fernet key for encrypted records |
+| `GITHUB_DIRECTORY_URL` | empty | Internal team-tracking URL |
+| `GITHUB_DIRECTORY_API_KEY` | empty | Secret directory key for identity verification and binding reads |
+
+Enabled linking fails at boot for incomplete configuration. See
+[GitHub OAuth operations](docs/GITHUB-LINKING.md).
 
 ### Managed GitHub teams (#405)
 

@@ -1,0 +1,13 @@
+name: Project board PR events
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, closed, ready_for_review, converted_to_draft, review_requested, review_request_removed, labeled, unlabeled, synchronize]
+
+permissions: {}
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "PR event received for project board synchronization."

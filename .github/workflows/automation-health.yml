@@ -41,9 +41,7 @@ jobs:
           script: |
             const { health } = require('./.github/scripts/board-reports.cjs');
             const result = await health({ github, ...context.repo,
-              projectGraphql: process.env.PROJECTS_TOKEN ? (query, variables) => github.graphql(query, {
-                ...variables, headers: { authorization: `token ${process.env.PROJECTS_TOKEN}` },
-              }) : null,
+              projectGraphql: process.env.PROJECTS_TOKEN ? getOctokit(process.env.PROJECTS_TOKEN).graphql : null,
               dryRun: process.env.DRY_RUN === 'true' });
             for (const finding of result.findings) core.warning(finding);
             await core.summary.addHeading('Automation health')

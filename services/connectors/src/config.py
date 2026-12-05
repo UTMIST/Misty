@@ -41,6 +41,14 @@ class Settings(BaseSettings):
     google_oauth_refresh_token: SecretStr = SecretStr("")
     google_meeting_root_folder_id: str = ""
     google_meeting_admin_emails: list[str] = []
+    # Optional dedicated Gmail forwarding mailbox (separate Workspace user OAuth
+    # with gmail.readonly and gmail.send; isolated from the Drive meeting writer).
+    google_gmail_address: str = ""
+    google_gmail_oauth_client_id: SecretStr = SecretStr("")
+    google_gmail_oauth_client_secret: SecretStr = SecretStr("")
+    google_gmail_oauth_refresh_token: SecretStr = SecretStr("")
+    max_email_bytes: int = Field(default=5 * 1024 * 1024, gt=0)
+    max_email_text_chars: int = Field(default=500_000, gt=0, le=1_200_000)
     # Optional GitHub token (a fine-grained, read-only PAT). Empty is valid:
     # public repositories are fetched unauthenticated, so this is never part
     # of verify_production_secrets. SecretStr for the same reason as
@@ -52,6 +60,16 @@ class Settings(BaseSettings):
     # MAX_CONTENT_CHARS (1,000,000) so this guard never trips first — the
     # catalog's clamp must remain the authoritative one, or its "content
     # truncated" warning can never fire.
+    github_oauth_enabled: bool = False
+    github_oauth_client_id: SecretStr = SecretStr("")
+    github_oauth_client_secret: SecretStr = SecretStr("")
+    github_oauth_callback_url: str = ""
+    github_oauth_webhook_secret: SecretStr = SecretStr("")
+    github_oauth_vault_path: str = ""
+    github_oauth_vault_key: SecretStr = SecretStr("")
+    github_directory_url: str = ""
+    github_directory_api_key: SecretStr = SecretStr("")
+
     github_admin_token: SecretStr = SecretStr("")
     github_organization_id: int = Field(default=0, ge=0)
     github_organization: str = "UTMIST"
@@ -79,6 +97,40 @@ def verify_production_secrets(settings: Settings | None = None) -> None:
     # The optional OAuth writer may be disabled, but an enabled writer must
     # have complete configuration outside local (checked below).
     settings = settings or get_settings()
+    if settings.github_oauth_enabled:
+        from urllib.parse import urlsplit
+        from cryptography.fernet import Fernet
+
+        fields = [
+            settings.github_oauth_client_id.get_secret_value(),
+            settings.github_oauth_client_secret.get_secret_value(),
+            settings.github_oauth_callback_url,
+            settings.github_oauth_webhook_secret.get_secret_value(),
+            settings.github_oauth_vault_path,
+            settings.github_oauth_vault_key.get_secret_value(),
+            settings.github_directory_url,
+            settings.github_directory_api_key.get_secret_value(),
+        ]
+        if not all(fields):
+            raise RuntimeError("Enabled GitHub OAuth requires complete configuration")
+        url = urlsplit(settings.github_oauth_callback_url)
+        if (
+            url.scheme != "https"
+            or not url.hostname
+            or url.username
+            or url.password
+            or url.query
+            or url.fragment
+            or url.path != "/github/oauth/callback"
+        ):
+            raise RuntimeError("GitHub callback must be a fixed HTTPS /github/oauth/callback URL")
+        try:
+            Fernet(settings.github_oauth_vault_key.get_secret_value().encode())
+        except (ValueError, TypeError):
+            raise RuntimeError("Invalid GitHub vault encryption key") from None
+        if not settings.github_oauth_vault_path.startswith("/"):
+            raise RuntimeError("GitHub vault path must be absolute on a persistent volume")
+
     fields = [settings.github_admin_token.get_secret_value(), settings.github_organization_id]
     if any(fields) and not all(fields):
         raise RuntimeError(
@@ -98,6 +150,18 @@ def verify_production_secrets(settings: Settings | None = None) -> None:
     }
     if any(writer_fields.values()):
         insecure.extend(name for name, value in writer_fields.items() if not value)
+    gmail_fields = {
+        "GOOGLE_GMAIL_ADDRESS": settings.google_gmail_address.strip(),
+        "GOOGLE_GMAIL_OAUTH_CLIENT_ID": settings.google_gmail_oauth_client_id.get_secret_value(),
+        "GOOGLE_GMAIL_OAUTH_CLIENT_SECRET": (
+            settings.google_gmail_oauth_client_secret.get_secret_value()
+        ),
+        "GOOGLE_GMAIL_OAUTH_REFRESH_TOKEN": (
+            settings.google_gmail_oauth_refresh_token.get_secret_value()
+        ),
+    }
+    if any(gmail_fields.values()):
+        insecure.extend(name for name, value in gmail_fields.items() if not value)
     if insecure:
         raise RuntimeError(
             f"Refusing to start in connectors_env={settings.connectors_env!r}: "

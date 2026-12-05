@@ -271,6 +271,30 @@ def test_wrong_scope_stops_before_upstream_construction(login, endpoint, body):
     assert client.post(endpoint, headers={"X-API-Key": token}, json=body).status_code == 403
 
 
+def test_a_key_named_like_the_mcp_login_page_is_refused(login):
+    # A key issued before `mcp` was reserved must not reach the MCP page's
+    # challenges or quotas, which are filed under the same name.
+    client, store, _, verification = login
+    token, prefix, key_hash = generate_key()
+    store.create_api_key(
+        name=policy.MCP_APP_NAME,
+        prefix=prefix,
+        key_hash=key_hash,
+        scopes=["auth:email", "auth:status"],
+        actor="test",
+    )
+    headers = {"X-API-Key": token}
+    body = {"email": EMAIL, "client_ip": "192.0.2.1"}
+    assert client.post("/v1/auth/email/start", headers=headers, json=body).status_code == 403
+    confirm_body = {"challenge_id": str(uuid4()), "code": "123456", "client_ip": "192.0.2.1"}
+    assert (
+        client.post("/v1/auth/email/confirm", headers=headers, json=confirm_body).status_code == 403
+    )
+    assert client.get("/v1/auth/issuer", headers=headers).status_code == 403
+    assert client.get(f"/v1/auth/people/{PERSON_ID}/status", headers=headers).status_code == 403
+    assert not verification.sent
+
+
 def test_strict_inputs_and_no_input_echo_in_errors(login):
     client, _, _, verification = login
     assert start(client, subject="attacker-chosen").status_code == 422

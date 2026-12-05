@@ -1,3 +1,5 @@
+from contracts.github_identity import VerifiedGitHubIdentity
+from src.storage.schema import retired_github_generations, verified_github_identities
 from contracts.github import GitHubTeamMapping
 from src.storage.schema import team_github_mappings
 from collections.abc import Iterator
@@ -703,7 +705,9 @@ class PostgresStorageAdapter:
         last_synced_at: datetime | None,
         actor: str,
         pending_changes: list[PendingGroupChange] | None = None,
+        rejected_additions: list[str] | None = None,
     ) -> TeamGoogleGroup:
+        now = _now()
         values = {
             "group_email": group_email,
             "group_name": group_name,
@@ -711,7 +715,9 @@ class PostgresStorageAdapter:
             "last_error": last_error,
             "last_synced_at": last_synced_at,
             "pending_changes": [p.model_dump() for p in pending_changes or []],
-            "updated_at": _now(),
+            "rejected_additions": rejected_additions or [],
+            "roster_checked_at": now if rejected_additions else None,
+            "updated_at": now,
             "updated_by": actor,
         }
         stmt = pg_insert(team_google_groups).values(team_id=team_id, created_by=actor, **values)
@@ -1036,3 +1042,106 @@ class PostgresStorageAdapter:
                 .first()
             )
             return GitHubTeamMapping(**row) if row else None
+
+    def get_verified_github(self, person_id):
+        with self._engine.connect() as conn:
+            row = (
+                conn.execute(
+                    select(verified_github_identities)
+                    .join(people)
+                    .where(
+                        people.c.id == person_id,
+                        people.c.active.is_(True),
+                        verified_github_identities.c.github_id.is_not(None),
+                    )
+                )
+                .mappings()
+                .first()
+            )
+            return VerifiedGitHubIdentity(**row) if row else None
+
+    def set_verified_github(self, person_id, discord_id, github_id, login, *, generation, actor):
+        try:
+            with self._engine.begin() as conn:
+                person = conn.execute(
+                    select(people).where(people.c.id == person_id).with_for_update()
+                ).first()
+                owner = conn.execute(
+                    select(person_identifiers)
+                    .where(
+                        person_identifiers.c.provider == "discord",
+                        person_identifiers.c.external_id == discord_id,
+                    )
+                    .with_for_update()
+                ).first()
+                if not person or not person.active or not owner or owner.person_id != person_id:
+                    raise ValueError("identity_binding_changed")
+                retired = conn.execute(
+                    select(retired_github_generations.c.generation).where(
+                        retired_github_generations.c.person_id == person_id,
+                        retired_github_generations.c.generation == generation,
+                    )
+                ).first()
+                if retired:
+                    raise ValueError("github_generation_retired")
+                old = conn.execute(
+                    select(verified_github_identities)
+                    .where(verified_github_identities.c.person_id == person_id)
+                    .with_for_update()
+                ).first()
+                if old and old.github_id is not None and int(old.github_id) != github_id:
+                    raise ValueError("unlink_before_switching_accounts")
+                if old and old.generation != generation:
+                    self._retire_github_generation(conn, person_id, old.generation)
+                row = (
+                    conn.execute(
+                        pg_insert(verified_github_identities)
+                        .values(
+                            person_id=person_id,
+                            generation=generation,
+                            github_id=str(github_id),
+                            login=login,
+                            updated_by=actor,
+                        )
+                        .on_conflict_do_update(
+                            index_elements=[verified_github_identities.c.person_id],
+                            set_={
+                                "generation": generation,
+                                "github_id": str(github_id),
+                                "login": login,
+                                "verified_at": _now(),
+                                "updated_by": actor,
+                            },
+                        )
+                        .returning(verified_github_identities)
+                    )
+                    .mappings()
+                    .one()
+                )
+                return VerifiedGitHubIdentity(**row)
+        except IntegrityError:
+            raise ValueError("github_account_already_linked") from None
+
+    @staticmethod
+    def _retire_github_generation(conn, person_id, generation):
+        conn.execute(
+            pg_insert(retired_github_generations)
+            .values(person_id=person_id, generation=generation)
+            .on_conflict_do_nothing()
+        )
+
+    def unlink_verified_github(self, person_id, *, generation, actor):
+        with self._engine.begin() as conn:
+            # Use the same lock as verification, including when no identity exists yet.
+            person = conn.execute(
+                select(people.c.id).where(people.c.id == person_id).with_for_update()
+            ).first()
+            if person is None:
+                return
+            self._retire_github_generation(conn, person_id, generation)
+            conn.execute(
+                update(verified_github_identities)
+                .where(verified_github_identities.c.person_id == person_id)
+                .where(verified_github_identities.c.generation == generation)
+                .values(github_id=None, login=None, verified_at=_now(), updated_by=actor)
+            )

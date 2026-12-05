@@ -1,3 +1,4 @@
+from contracts.github_identity import VerifiedGitHubIdentity
 from contracts.github import GitHubTeamMapping
 import threading
 from datetime import date, datetime, timezone
@@ -70,6 +71,9 @@ class InMemoryStorageAdapter:
         seed_role_kinds: list[RoleKind] | None = None,
         seed_providers: list[Provider] | None = None,
     ) -> None:
+        self._github_identities = {}
+        self._retired_github_generations: set[tuple[UUID, UUID]] = set()
+        self._github_identity_lock = threading.RLock()
         self._github_mappings = {}
         self._github_lock = threading.RLock()
         self._people: dict[UUID, Person] = {}
@@ -623,6 +627,7 @@ class InMemoryStorageAdapter:
         last_synced_at: datetime | None,
         actor: str,
         pending_changes: list[PendingGroupChange] | None = None,
+        rejected_additions: list[str] | None = None,
     ) -> TeamGoogleGroup:
         if team_id not in self._teams:
             raise ValueError("team_id not found")
@@ -635,6 +640,8 @@ class InMemoryStorageAdapter:
             status=status,
             last_error=last_error,
             last_synced_at=last_synced_at,
+            rejected_additions=list(rejected_additions or []),
+            roster_checked_at=now if rejected_additions else None,
             pending_changes=[p.model_copy(deep=True) for p in pending_changes or []],
             created_at=existing.created_at if existing else now,
             created_by=existing.created_by if existing else actor,
@@ -770,3 +777,58 @@ class InMemoryStorageAdapter:
             )
             self._github_mappings[team_id] = item
             return item.model_copy()
+
+    def get_verified_github(self, person_id):
+        with self._github_identity_lock:
+            p = self.get_person(person_id)
+            item = self._github_identities.get(person_id)
+            return (
+                item.model_copy()
+                if item and item.github_id is not None and p and p.active
+                else None
+            )
+
+    def set_verified_github(self, person_id, discord_id, github_id, login, *, generation, actor):
+        with self._github_identity_lock:
+            p = self.get_person(person_id)
+            owner = self.get_person_by_identifier("discord", discord_id)
+            if not p or not p.active or not owner or owner.id != person_id:
+                raise ValueError("identity_binding_changed")
+            if (person_id, generation) in self._retired_github_generations:
+                raise ValueError("github_generation_retired")
+            existing = self._github_identities.get(person_id)
+            if existing and existing.github_id is not None and existing.github_id != github_id:
+                raise ValueError("unlink_before_switching_accounts")
+            if any(
+                i.github_id == github_id and i.person_id != person_id
+                for i in self._github_identities.values()
+            ):
+                raise ValueError("github_account_already_linked")
+            item = VerifiedGitHubIdentity(
+                person_id=person_id,
+                generation=generation,
+                github_id=github_id,
+                login=login,
+                verified_at=_now(),
+                updated_by=actor,
+            )
+            if existing is not None and existing.generation != generation:
+                self._retired_github_generations.add((person_id, existing.generation))
+            self._github_identities[person_id] = item
+            return item.model_copy()
+
+    def unlink_verified_github(self, person_id, *, generation, actor):
+        with self._github_identity_lock:
+            if self.get_person(person_id) is None:
+                return
+            self._retired_github_generations.add((person_id, generation))
+            item = self._github_identities.get(person_id)
+            if item is not None and item.generation == generation:
+                self._github_identities[person_id] = item.model_copy(
+                    update={
+                        "github_id": None,
+                        "login": None,
+                        "verified_at": _now(),
+                        "updated_by": actor,
+                    }
+                )
