@@ -5,6 +5,7 @@ from fastapi import FastAPI
 from platform_auth import AuditLogMiddleware
 
 from src.api.routers.meetings import router as meetings_router
+from src.api.routers.spike import router as spike_router
 from src.api.wiring import get_qna_runner, get_record_handoff, shutdown_qna_runner
 from src.config import get_settings, verify_production_secrets
 from src.logging_setup import configure_logging
@@ -57,6 +58,8 @@ def create_app() -> FastAPI:
     )
     app.add_middleware(AuditLogMiddleware, logger_name="meeting.audit")
     app.include_router(meetings_router)
+    # Measurement spike (#334); answers 404 outside local and the dev instance.
+    app.include_router(spike_router)
 
     @app.get("/health")
     def health() -> dict[str, str]:
