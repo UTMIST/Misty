@@ -26,6 +26,11 @@ const titles = {
   'doc:list': 'Browse documents',
   'doc:add': 'Add a document',
   'doc:remove': 'Remove a document',
+  'email:list': 'Forwarded emails',
+  'email:status': 'Email submission status',
+  'email:share': 'Share an email with teams',
+  'email:unshare': 'Revoke email team sharing',
+  'email:remove': 'Remove an archived email',
   'record:start': 'Start a recording',
   'record:status': 'Recording status',
   'record:stop': 'Stop a recording',
@@ -45,7 +50,7 @@ export function humanize(value) {
 
 function categoryFor(name, auth) {
   if (name === 'team' || name === 'my-teams') return 'teams';
-  if (name === 'doc') return 'documents';
+  if (name === 'doc' || name === 'email') return 'documents';
   if (name === 'record') return 'meetings';
   if (['link', 'verify-code', 'add-email', 'verify-email', 'whoami'].includes(name)) {
     return 'account';
