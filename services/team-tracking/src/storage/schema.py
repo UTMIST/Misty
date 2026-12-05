@@ -6,18 +6,20 @@ PostgresStorageAdapter use core-style expressions against these tables.
 
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     Column,
     Date,
     DateTime,
     ForeignKey,
     Index,
+    Integer,
     MetaData,
     Table,
     Text,
     UniqueConstraint,
     text,
 )
-from sqlalchemy.dialects.postgresql import ARRAY, CITEXT, UUID
+from sqlalchemy.dialects.postgresql import ARRAY, CITEXT, JSONB, UUID
 from sqlalchemy.dialects.postgresql import ExcludeConstraint
 
 metadata = MetaData()
@@ -169,4 +171,76 @@ channel_team_access = Table(
     Column("team_id", UUID(as_uuid=True), ForeignKey("teams.id"), primary_key=True),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
     Column("created_by", Text, nullable=False),
+)
+
+# Each team's managed Google Group and its last sync outcome. Google is the
+# authority for who is actually in the group; this row records the mapping
+# and whether the last reconcile converged.
+team_google_groups = Table(
+    "team_google_groups",
+    metadata,
+    Column("team_id", UUID(as_uuid=True), ForeignKey("teams.id"), primary_key=True),
+    Column("group_email", Text, nullable=False),
+    Column("group_name", Text, nullable=True),
+    Column("status", Text, nullable=False),
+    Column("last_error", Text, nullable=True),
+    Column("last_synced_at", DateTime(timezone=True), nullable=True),
+    Column("rejected_additions", ARRAY(Text), nullable=False, server_default=text("'{}'")),
+    Column("roster_checked_at", DateTime(timezone=True), nullable=True),
+    Column("pending_changes", JSONB, nullable=False, server_default=text("'[]'::jsonb")),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
+    Column("updated_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
+    Column("created_by", Text, nullable=False),
+    Column("updated_by", Text, nullable=False),
+    CheckConstraint(
+        "status IN ('synced', 'needs_external_members', 'failed')",
+        name="ck_team_google_groups_status",
+    ),
+)
+
+
+team_github_mappings = Table(
+    "team_github_mappings",
+    metadata,
+    Column("attempt_id", UUID(as_uuid=True), nullable=True),
+    Column("team_id", UUID(as_uuid=True), ForeignKey("teams.id"), primary_key=True),
+    Column("organization_id", Text, nullable=False),
+    Column("github_team_id", Text, nullable=True),
+    Column("slug", Text),
+    Column("name", Text),
+    Column("status", Text, nullable=False, server_default=text("'pending'")),
+    Column("version", Integer, nullable=False, server_default=text("1")),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
+    Column("updated_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
+    Column("created_by", Text, nullable=False),
+    Column("updated_by", Text, nullable=False),
+    UniqueConstraint("organization_id", "github_team_id", name="uq_github_team_identity"),
+    CheckConstraint(
+        "status IN ('pending', 'retryable', 'active', 'inactive')", name="ck_github_mapping_status"
+    ),
+)
+
+
+verified_github_identities = Table(
+    "verified_github_identities",
+    metadata,
+    Column(
+        "generation",
+        UUID(as_uuid=True),
+        nullable=False,
+        server_default=text("'00000000-0000-0000-0000-000000000000'::uuid"),
+    ),
+    Column("person_id", UUID(as_uuid=True), ForeignKey("people.id"), primary_key=True),
+    Column("github_id", Text, nullable=True, unique=True),
+    Column("login", Text, nullable=True),
+    Column("verified_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
+    Column("updated_by", Text, nullable=False),
+)
+
+
+retired_github_generations = Table(
+    "retired_github_generations",
+    metadata,
+    Column("person_id", UUID(as_uuid=True), ForeignKey("people.id"), primary_key=True),
+    Column("generation", UUID(as_uuid=True), primary_key=True),
 )

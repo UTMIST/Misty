@@ -2,6 +2,8 @@
 
 import asyncio
 
+import pytest
+
 from src.sessions import SessionRegistry
 from tests.test_sessions import FakeTranscriptionStream, _make_deps
 
@@ -167,16 +169,20 @@ def test_sender_timeout_stops_events_without_blocking_finalization():
     asyncio.run(scenario())
 
 
-def test_completion_reports_a_speaker_that_could_not_flush():
+@pytest.mark.parametrize(
+    ("flush", "disconnected"), [("failed", False), ("timed_out", False), ("success", True)]
+)
+def test_completion_reports_an_incomplete_drain_or_speaker_flush(flush, disconnected):
     async def scenario():
         stream = FinalStream()
-        stream.incomplete = True
+        stream.flush_outcome = flush
         session = SessionRegistry(_make_deps([stream])).create("s1", "g1")
         events = []
         session.set_subtitle_sink(events.append)
         session.feed("u1", "Alice", b"\x00" * 640, 0)
-        session.mark_audio_complete()
-        await session.stop()
+        session.mark_audio_complete(disconnected=disconnected)
+        response = await session.stop()
+        assert response.audio_drain == ("disconnected" if disconnected else "confirmed")
         assert events[-1] == {"type": "subtitles.complete", "status": "incomplete"}
 
     asyncio.run(scenario())

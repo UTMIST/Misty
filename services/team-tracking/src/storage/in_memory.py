@@ -1,19 +1,28 @@
+from contracts.github_identity import VerifiedGitHubIdentity
+from contracts.github import GitHubTeamMapping
+import threading
 from datetime import date, datetime, timezone
 from uuid import UUID, uuid4
 
 from contracts.types import (
     ApiKey,
     ChannelTeams,
+    GoogleGroupStatus,
+    PendingGroupChange,
     Person,
     PersonCreate,
     PersonIdentifier,
     PersonIdentifierCreate,
     PersonIdentifierUpdate,
+    PersonSearch,
+    PersonSearchMatch,
+    PersonSearchResult,
     PersonUpdate,
     Provider,
     RoleKind,
     Team,
     TeamCreate,
+    TeamGoogleGroup,
     TeamMembership,
     TeamMembershipCreate,
     TeamMembershipUpdate,
@@ -49,8 +58,9 @@ def _ranges_overlap(start1: date, end1: date | None, start2: date, end2: date | 
 class InMemoryStorageAdapter:
     """In-process storage adapter used in tests and for quick prototyping.
 
-    Not thread-safe. Not persistent. Enforces the same semantic invariants as
-    the Postgres adapter (email uniqueness, slug uniqueness, no schema surprises).
+    Not generally thread-safe; channel writes and Google Group claims are
+    serialized. Not persistent. Enforces the same semantic invariants as the
+    Postgres adapter (email uniqueness, slug uniqueness, no schema surprises).
     """
 
     def is_ready(self) -> bool:
@@ -61,6 +71,11 @@ class InMemoryStorageAdapter:
         seed_role_kinds: list[RoleKind] | None = None,
         seed_providers: list[Provider] | None = None,
     ) -> None:
+        self._github_identities = {}
+        self._retired_github_generations: set[tuple[UUID, UUID]] = set()
+        self._github_identity_lock = threading.RLock()
+        self._github_mappings = {}
+        self._github_lock = threading.RLock()
         self._people: dict[UUID, Person] = {}
         self._teams: dict[UUID, Team] = {}
         self._role_kinds: dict[str, RoleKind] = {rk.id: rk for rk in (seed_role_kinds or [])}
@@ -71,6 +86,10 @@ class InMemoryStorageAdapter:
         self._identifiers: dict[UUID, PersonIdentifier] = {}
         # (guild_id, channel_id) -> (team_ids, created_by)
         self._channel_teams: dict[tuple[str, str], tuple[list[UUID], str]] = {}
+        # Append holds this across read/merge/replace; replace re-enters it.
+        self._channel_teams_lock = threading.RLock()
+        self._google_groups: dict[UUID, TeamGoogleGroup] = {}
+        self._google_group_lock = threading.Lock()
 
     # --- People ---
 
@@ -108,6 +127,32 @@ class InMemoryStorageAdapter:
         if active_only:
             people = [p for p in people if p.active]
         return people
+
+    def search_people(self, query: PersonSearch) -> PersonSearchResult:
+        email_people = {
+            identifier.person_id
+            for identifier in self._identifiers.values()
+            if identifier.provider == "email" and identifier.external_id == query.email
+        }
+        matches = sorted(
+            (
+                person
+                for person in self._people.values()
+                if (not query.active_only or person.active)
+                and (query.name is None or query.name in person.display_name.lower())
+                and (
+                    query.email is None
+                    or person.primary_email == query.email
+                    or person.id in email_people
+                )
+            ),
+            key=lambda person: (person.display_name.lower(), person.id),
+        )
+        return PersonSearchResult(
+            matches=[PersonSearchMatch.model_validate(p) for p in matches[: query.limit]],
+            has_more=len(matches) > query.limit,
+            needs_disambiguation=len(matches) > 1,
+        )
 
     def update_person(self, person_id: UUID, payload: PersonUpdate, *, actor: str) -> Person | None:
         existing = self._people.get(person_id)
@@ -169,20 +214,23 @@ class InMemoryStorageAdapter:
         return teams
 
     def update_team(self, team_id: UUID, payload: TeamUpdate, *, actor: str) -> Team | None:
-        existing = self._teams.get(team_id)
-        if existing is None:
-            return None
-        data = existing.model_dump()
-        patch = payload.model_dump(exclude_unset=True)
-        if "slug" in patch and patch["slug"] != existing.slug:
-            if any(t.slug == patch["slug"] and t.id != team_id for t in self._teams.values()):
-                raise ValueError(f"slug already exists: {patch['slug']}")
-        data.update(patch)
-        data["updated_at"] = _now()
-        data["updated_by"] = actor
-        updated = Team(**data)
-        self._teams[team_id] = updated
-        return updated
+        with self._github_lock:
+            existing = self._teams.get(team_id)
+            if existing is None:
+                return None
+            data = existing.model_dump()
+            patch = payload.model_dump(exclude_unset=True)
+            if "slug" in patch and patch["slug"] != existing.slug:
+                if any(t.slug == patch["slug"] and t.id != team_id for t in self._teams.values()):
+                    raise ValueError(f"slug already exists: {patch['slug']}")
+            data.update(patch)
+            data["updated_at"] = _now()
+            data["updated_by"] = actor
+            updated = Team(**data)
+            self._teams[team_id] = updated
+            if not updated.active:
+                self.deactivate_github_mapping(team_id, actor=actor)
+            return updated
 
     # --- Role kinds ---
 
@@ -529,15 +577,258 @@ class InMemoryStorageAdapter:
     def replace_channel_teams(
         self, guild_id: str, channel_id: str, team_ids: list[UUID], *, actor: str
     ) -> ChannelTeams:
-        for t in team_ids:
-            team = self._teams.get(t)
-            if team is None or not team.active:
-                raise ValueError("unknown_or_inactive_team")
-        if team_ids:
-            self._channel_teams[(guild_id, channel_id)] = (list(team_ids), actor)
-        else:
-            self._channel_teams.pop((guild_id, channel_id), None)
-        return self.get_channel_teams(guild_id, channel_id)
+        with self._channel_teams_lock:
+            for t in team_ids:
+                team = self._teams.get(t)
+                if team is None or not team.active:
+                    raise ValueError("unknown_or_inactive_team")
+            if team_ids:
+                self._channel_teams[(guild_id, channel_id)] = (list(team_ids), actor)
+            else:
+                self._channel_teams.pop((guild_id, channel_id), None)
+            return self.get_channel_teams(guild_id, channel_id)
+
+    def append_channel_teams(
+        self, guild_id: str, channel_id: str, team_ids: list[UUID], *, actor: str
+    ) -> ChannelTeams:
+        with self._channel_teams_lock:
+            current = self.get_channel_teams(guild_id, channel_id)
+            # Empty input must not rewrite: a replace would stamp updated_by and
+            # drop stored ids for retired teams that still belong to the configuration.
+            if not team_ids:
+                return current
+            for t in team_ids:
+                team = self._teams.get(t)
+                if team is None or not team.active:
+                    raise ValueError("unknown_or_inactive_team")
+            merged = list(dict.fromkeys([*current.team_ids, *team_ids]))
+            return self.replace_channel_teams(guild_id, channel_id, merged, actor=actor)
 
     def clear_channel_teams(self, guild_id: str, channel_id: str) -> None:
-        self._channel_teams.pop((guild_id, channel_id), None)
+        with self._channel_teams_lock:
+            self._channel_teams.pop((guild_id, channel_id), None)
+
+    # --- Team Google Groups ---
+
+    def get_team_google_group(self, team_id: UUID) -> TeamGoogleGroup | None:
+        return self._google_groups.get(team_id)
+
+    def list_team_google_groups(self) -> list[TeamGoogleGroup]:
+        return list(self._google_groups.values())
+
+    def put_team_google_group(
+        self,
+        team_id: UUID,
+        *,
+        group_email: str,
+        group_name: str | None,
+        status: GoogleGroupStatus,
+        last_error: str | None,
+        last_synced_at: datetime | None,
+        actor: str,
+        pending_changes: list[PendingGroupChange] | None = None,
+        rejected_additions: list[str] | None = None,
+    ) -> TeamGoogleGroup:
+        if team_id not in self._teams:
+            raise ValueError("team_id not found")
+        now = _now()
+        existing = self._google_groups.get(team_id)
+        row = TeamGoogleGroup(
+            team_id=team_id,
+            group_email=group_email,
+            group_name=group_name,
+            status=status,
+            last_error=last_error,
+            last_synced_at=last_synced_at,
+            rejected_additions=list(rejected_additions or []),
+            roster_checked_at=now if rejected_additions else None,
+            pending_changes=[p.model_copy(deep=True) for p in pending_changes or []],
+            created_at=existing.created_at if existing else now,
+            created_by=existing.created_by if existing else actor,
+            updated_at=now,
+            updated_by=actor,
+        )
+        self._google_groups[team_id] = row
+        return row
+
+    def lock_team_google_group(self, team_id: UUID) -> threading.Lock:
+        # One process is all that can share this storage, so one lock suffices.
+        return self._google_group_lock
+
+    def get_github_mapping(self, team_id):
+        with self._github_lock:
+            item = self._github_mappings.get(team_id)
+            if item is None:
+                return None
+            team = self.get_team(team_id)
+            if not team or not team.active:
+                return item.model_copy(update={"status": "inactive"})
+            return item.model_copy()
+
+    def reserve_github_mapping(self, team_id, organization_id, *, actor, github_team_id=None):
+        with self._github_lock:
+            team = self.get_team(team_id)
+            if not team or not team.active:
+                raise ValueError("unknown_or_inactive_team")
+            if github_team_id is not None and any(
+                m.organization_id == organization_id and m.github_team_id == github_team_id
+                for m in self._github_mappings.values()
+            ):
+                raise ValueError("mapping_exists")
+            old = self._github_mappings.get(team_id)
+            if old is not None:
+                if old.status != "retryable" or old.github_team_id is not None:
+                    raise ValueError("mapping_exists")
+                item = old.model_copy(
+                    update={
+                        "status": "pending",
+                        "organization_id": organization_id,
+                        "github_team_id": github_team_id,
+                        "attempt_id": uuid4() if github_team_id is None else None,
+                        "version": old.version + 1,
+                        "updated_at": _now(),
+                        "updated_by": actor,
+                    }
+                )
+                self._github_mappings[team_id] = item
+                return item.model_copy()
+            now = _now()
+            item = GitHubTeamMapping(
+                team_id=team_id,
+                organization_id=organization_id,
+                github_team_id=github_team_id,
+                attempt_id=uuid4() if github_team_id is None else None,
+                created_at=now,
+                updated_at=now,
+                created_by=actor,
+                updated_by=actor,
+            )
+            self._github_mappings[team_id] = item
+            return item.model_copy()
+
+    def mark_github_mapping_retryable(self, team_id, version, *, actor):
+        with self._github_lock:
+            item = self._github_mappings.get(team_id)
+            if (
+                item
+                and item.status == "pending"
+                and item.github_team_id is None
+                and item.version == version
+            ):
+                self._github_mappings[team_id] = item.model_copy(
+                    update={
+                        "status": "retryable",
+                        "attempt_id": None,
+                        "version": item.version + 1,
+                        "updated_at": _now(),
+                        "updated_by": actor,
+                    }
+                )
+
+    def finish_github_mapping(
+        self, team_id, organization_id, github_team_id, slug, name, *, attempt_id=None, actor
+    ):
+        with self._github_lock:
+            item = self.get_github_mapping(team_id)
+            if not item or item.organization_id != organization_id:
+                raise ValueError("inactive_or_unknown_mapping")
+            original_create = attempt_id is not None and attempt_id == item.attempt_id
+            if item.status not in ("pending", "active") and not (
+                item.status == "inactive" and item.github_team_id is None and original_create
+            ):
+                raise ValueError("inactive_or_unknown_mapping")
+            if (attempt_id is not None or item.github_team_id is None) and not original_create:
+                raise ValueError("reservation_attempt_mismatch")
+            if item.github_team_id not in (None, github_team_id):
+                raise ValueError("identity_change_forbidden")
+            if any(
+                m.team_id != team_id
+                and m.organization_id == organization_id
+                and m.github_team_id == github_team_id
+                for m in self._github_mappings.values()
+            ):
+                raise ValueError("github_team_already_mapped")
+            item = item.model_copy(
+                update={
+                    "github_team_id": github_team_id,
+                    "slug": slug,
+                    "name": name,
+                    "status": "inactive" if item.status == "inactive" else "active",
+                    "version": item.version + 1,
+                    "updated_at": _now(),
+                    "updated_by": actor,
+                }
+            )
+            self._github_mappings[team_id] = item
+            return item.model_copy()
+
+    def deactivate_github_mapping(self, team_id, *, actor):
+        with self._github_lock:
+            item = self._github_mappings.get(team_id)
+            if item is None:
+                return None
+            item = item.model_copy(
+                update={
+                    "status": "inactive",
+                    "version": item.version + 1,
+                    "updated_at": _now(),
+                    "updated_by": actor,
+                }
+            )
+            self._github_mappings[team_id] = item
+            return item.model_copy()
+
+    def get_verified_github(self, person_id):
+        with self._github_identity_lock:
+            p = self.get_person(person_id)
+            item = self._github_identities.get(person_id)
+            return (
+                item.model_copy()
+                if item and item.github_id is not None and p and p.active
+                else None
+            )
+
+    def set_verified_github(self, person_id, discord_id, github_id, login, *, generation, actor):
+        with self._github_identity_lock:
+            p = self.get_person(person_id)
+            owner = self.get_person_by_identifier("discord", discord_id)
+            if not p or not p.active or not owner or owner.id != person_id:
+                raise ValueError("identity_binding_changed")
+            if (person_id, generation) in self._retired_github_generations:
+                raise ValueError("github_generation_retired")
+            existing = self._github_identities.get(person_id)
+            if existing and existing.github_id is not None and existing.github_id != github_id:
+                raise ValueError("unlink_before_switching_accounts")
+            if any(
+                i.github_id == github_id and i.person_id != person_id
+                for i in self._github_identities.values()
+            ):
+                raise ValueError("github_account_already_linked")
+            item = VerifiedGitHubIdentity(
+                person_id=person_id,
+                generation=generation,
+                github_id=github_id,
+                login=login,
+                verified_at=_now(),
+                updated_by=actor,
+            )
+            if existing is not None and existing.generation != generation:
+                self._retired_github_generations.add((person_id, existing.generation))
+            self._github_identities[person_id] = item
+            return item.model_copy()
+
+    def unlink_verified_github(self, person_id, *, generation, actor):
+        with self._github_identity_lock:
+            if self.get_person(person_id) is None:
+                return
+            self._retired_github_generations.add((person_id, generation))
+            item = self._github_identities.get(person_id)
+            if item is not None and item.generation == generation:
+                self._github_identities[person_id] = item.model_copy(
+                    update={
+                        "github_id": None,
+                        "login": None,
+                        "verified_at": _now(),
+                        "updated_by": actor,
+                    }
+                )

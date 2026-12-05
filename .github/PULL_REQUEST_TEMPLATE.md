@@ -30,7 +30,7 @@ label-consistency.yml fails the build if you miss one — docs/CODE-OWNERSHIP.md
 Full list, and what each zone covers: docs/CODE-OWNERSHIP.md
 -->
 
-`discord-bot` · `packages/auth` · `services/connectors` · `services/documentation-system` · `services/llm` · `services/meeting` · `services/team-tracking` · `services/verification` · `docs` · `scripts` · `.github` · `root`
+`discord-bot` · `packages/auth` · `services/connectors` · `services/documentation-system` · `services/gateway` · `services/llm` · `services/meeting` · `services/team-tracking` · `services/verification` · `docs` · `scripts` · `.github` · `root`
 
 <!-- If this spans more than one zone, explain why it can't be split: -->
 
@@ -52,6 +52,14 @@ expected status, a command with the expected output, or the playground flow.
 - [ ] `uv run ruff check .` and `uv run ruff format --check .` clean — CI gates both on every Python job.
 - [ ] Read and followed the service's `docs/CONTRIBUTING.md` pre-push checklist.
 - [ ] Docs updated in this PR where the change makes them wrong — `API.md` for a new endpoint, the README config table **and** `.env.example` for a new setting, `ARCHITECTURE.md` for a new trade-off, `DEPLOYMENT.md` for a new variable or scope.
+
+- [ ] User-visible changes: listed affected wiki pages and release-note items below, or marked not applicable. Publish wiki changes with the release; see the [release guide](https://github.com/UTMIST/Misty/blob/staging/docs/RELEASING.md).
+
+## User documentation and release notes
+
+<!-- List affected pages in the separate GitHub wiki, the user-visible changes,
+and any setup or limitations the release notes need to explain. Use "Not applicable"
+for changes that do not affect users. Developer docs belong in this PR. -->
 
 ## Deployment notes
 

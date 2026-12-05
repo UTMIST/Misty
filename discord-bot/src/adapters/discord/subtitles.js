@@ -1,4 +1,5 @@
-import { meetingTimestamp } from './meetingPosts.js';
+import { ChannelType } from 'discord.js';
+import { meetingTimestamp } from '../../meeting/meetingFilename.js';
 
 // Discord objects stay at the adapter boundary. The lifecycle holds the exact
 // created thread, so cleanup cannot pick another meeting's thread by server ID.
@@ -6,6 +7,9 @@ export function makeSubtitleAdapter() {
   const starters = new WeakMap();
   return {
     async createThread({ channel, name, startedAt }) {
+      if (channel.isThread?.() && channel.type === ChannelType.PrivateThread) {
+        throw new Error('cannot publish private-thread subtitles in its parent');
+      }
       const parent = channel.isThread?.()
         ? (channel.parent ?? (await channel.guild.channels.fetch(channel.parentId)))
         : channel;

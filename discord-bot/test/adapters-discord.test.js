@@ -76,6 +76,8 @@ test('interactionToIntent extracts flat options', () => {
   const interaction = {
     commandName: 'link',
     guildId: 'guild-1',
+    channelId: 'channel-9',
+    channel: { id: 'channel-9', isThread: () => false },
     user: { id: '1', username: 'alex' },
     options: {
       getString: (n) => (n === 'email' ? 'a@x' : null),
@@ -86,6 +88,8 @@ test('interactionToIntent extracts flat options', () => {
   assert.equal(intent.commandName, 'link');
   assert.equal(intent.surface, 'discord');
   assert.equal(intent.discordGuildId, 'guild-1');
+  assert.equal(intent.discordChannelId, 'channel-9');
+  assert.equal(intent.channelUsedParent, false);
   assert.equal(intent.options.email, 'a@x');
   assert.equal(intent.discordUserId, '1');
   assert.equal(intent.discordHandle, 'alex');
@@ -349,6 +353,8 @@ function fakeRecordInteraction({ subcommand, voiceChannel = null, calls, guildId
     options: { getSubcommand: () => subcommand },
     async deferReply(opts) {
       calls.push({ method: 'deferReply', opts });
+      this.deferred = true;
+      this.ephemeral = Boolean(opts.flags & MessageFlags.Ephemeral);
     },
     async editReply(payload) {
       calls.push({ method: 'editReply', payload });
@@ -395,6 +401,57 @@ for (const channelType of [ChannelType.GuildVoice, ChannelType.GuildStageVoice])
   }
 }
 
+for (const save of [null, false, true]) {
+  test(`/record start preserves the save option (${save})`, async () => {
+    let started;
+    const client = fakeClient();
+    wireDiscordClient(client, {
+      commands: recordCommands,
+      appContext: {
+        directory: { getPersonByDiscordId: async () => ({ id: 'p1' }) },
+        meetingSurface: {
+          start: async (args) => {
+            started = args;
+            return { status: 'recording' };
+          },
+        },
+      },
+    });
+    const interaction = fakeRecordInteraction({
+      subcommand: 'start',
+      voiceChannel: { id: 'vc1' },
+      calls: [],
+    });
+    interaction.options.getBoolean = (name) => (name === 'save' ? save : null);
+    await client.emit(interaction);
+    assert.equal(started.save, save ?? true);
+    assert.equal(started.requesterId, 'u1');
+  });
+}
+
+for (const subcommand of ['start', 'stop']) {
+  test(`/record ${subcommand} retains its private error reply when the meeting adapter throws`, async (t) => {
+    t.mock.method(console, 'error', () => {});
+    const calls = [];
+    const client = fakeClient();
+    wireDiscordClient(client, {
+      commands: recordCommands,
+      appContext: {
+        directory: { getPersonByDiscordId: async () => ({ id: 'p1' }) },
+        meetingSurface: {
+          [subcommand]: async () => {
+            throw new Error('Sensitive backend detail');
+          },
+        },
+      },
+    });
+    await client.emit(fakeRecordInteraction({ subcommand, voiceChannel: { id: 'voice' }, calls }));
+    const reply = calls.find((c) => c.method === 'editReply').payload;
+    assert.match(reply.content, new RegExp(`Couldn't ${subcommand} recording`));
+    assert.doesNotMatch(reply.content, /Sensitive backend detail/);
+  });
+}
+
 test('/record start is denied for an UNLINKED caller and never starts recording', async () => {
   const calls = [];
   let startCalled = false;
@@ -417,6 +474,33 @@ test('/record start is denied for an UNLINKED caller and never starts recording'
   const edit = calls.find((c) => c.method === 'editReply');
   assert.match(edit.payload.content, /link your account/i);
   assert.equal(startCalled, false, 'an unlinked caller must not reach meetingSurface.start');
+});
+
+test('/record start is denied for an inactive caller before starting recording', async () => {
+  const calls = [];
+  let startCalled = false;
+  const client = fakeClient();
+  wireDiscordClient(client, {
+    commands: recordCommands,
+    appContext: {
+      directory: {
+        getPersonByDiscordId: async () => ({ id: 'retired', active: false }),
+      },
+      meetingSurface: {
+        start: () => {
+          startCalled = true;
+          return { status: 'recording' };
+        },
+      },
+    },
+  });
+
+  await client.emit(
+    fakeRecordInteraction({ subcommand: 'start', voiceChannel: { id: 'vc1' }, calls }),
+  );
+
+  assert.equal(startCalled, false);
+  assert.match(calls.find((c) => c.method === 'editReply').payload.content, /link your account/i);
 });
 
 test('/record start proceeds for a LINKED caller in a voice channel', async () => {
@@ -444,6 +528,37 @@ test('/record start proceeds for a LINKED caller in a voice channel', async () =
   assert.match(edit.payload.content, /recording/i);
 });
 
+test('/record start in a private thread skips subtitle publication and tells the requester', async () => {
+  let started;
+  const calls = [];
+  const client = fakeClient();
+  wireDiscordClient(client, {
+    commands: recordCommands,
+    appContext: {
+      directory: { getPersonByDiscordId: async () => ({ id: 'p1' }) },
+      meetingSurface: {
+        start: async (args) => {
+          started = args;
+          return { status: 'recording' };
+        },
+      },
+    },
+  });
+  const interaction = fakeRecordInteraction({
+    subcommand: 'start',
+    voiceChannel: { id: 'v1' },
+    calls,
+  });
+  interaction.channel.type = ChannelType.PrivateThread;
+  await client.emit(interaction);
+  assert.equal(started.subtitles, false);
+  assert.equal(started.save, true);
+  assert.match(
+    calls.find((call) => call.method === 'editReply').payload.content,
+    /subtitles are off for this private thread/i,
+  );
+});
+
 test('/record start passes an explicit subtitles:false through to the meeting', async () => {
   let startArgs;
   const appContext = {
@@ -462,10 +577,7 @@ test('/record start passes an explicit subtitles:false through to the meeting', 
     voiceChannel: { id: 'vc1' },
     calls: [],
   });
-  interaction.options.getBoolean = (name) => {
-    assert.equal(name, 'subtitles');
-    return false;
-  };
+  interaction.options.getBoolean = (name) => (name === 'subtitles' ? false : null);
   await client.emit(interaction);
   assert.equal(startArgs.subtitles, false);
 });
@@ -580,8 +692,8 @@ test('/record status is PUBLIC: works for an unlinked caller without a directory
   assert.match(edit.payload.content, /no recording in progress/i);
 });
 
-for (const hasLocation of [true, false]) {
-  test(`/record status links active subtitles (voice location:${hasLocation})`, async () => {
+for (const sameOrigin of [true, false]) {
+  test(`/record status scopes the subtitle link to its origin (same origin: ${sameOrigin})`, async () => {
     const calls = [];
     const client = fakeClient();
     wireDiscordClient(client, {
@@ -589,16 +701,18 @@ for (const hasLocation of [true, false]) {
       appContext: {
         meetingSurface: {
           status: () => ({ status: 'recording', elapsedMs: 12_000, subtitleThreadId: 'sub1' }),
-          activeSession: () =>
-            hasLocation ? { sessionId: 's1', voiceChannel: { id: 'vc1' } } : null,
+          activeSession: () => ({
+            sessionId: 's1',
+            voiceChannel: { id: 'vc1' },
+            textChannelId: sameOrigin ? 'tc1' : 'tc2',
+          }),
         },
       },
     });
     const interaction = fakeRecordInteraction({ subcommand: 'status', calls });
-    interaction.channel.type = ChannelType.GuildVoice;
     await client.emit(interaction);
     const content = calls.find((c) => c.method === 'editReply').payload.content;
-    assert.match(content, /Live subtitles: <#sub1>/);
+    assert.equal(content.includes('Live subtitles: <#sub1>'), sameOrigin);
     assert.match(content, /12s elapsed/);
   });
 }
@@ -892,6 +1006,29 @@ test('/record stop identifies the recorded channel when stopped from that channe
   assert.match(edit.payload.content, /minutes will post/i);
 });
 
+for (const [pdfDelivery, expected] of [
+  ['failed', /PDF could not be posted/],
+  ['uncertain', /PDF is unconfirmed/],
+  ['unavailable', /PDF could not be generated/],
+]) {
+  test(`/record stop reports an ${pdfDelivery} PDF to the requester`, async () => {
+    const calls = [];
+    const voiceChannel = { id: 'vc1' };
+    const appContext = {
+      meetingSurface: {
+        activeSession: () => ({ sessionId: 's1', voiceChannel }),
+        stop: async () => ({ status: 'stopped', pdfDelivery }),
+      },
+    };
+    const client = fakeClient();
+    wireDiscordClient(client, { commands: recordCommands, appContext });
+    await client.emit(fakeRecordInteraction({ subcommand: 'stop', voiceChannel, calls }));
+    const reply = calls.find((call) => call.method === 'editReply');
+    assert.match(reply.payload.content, expected);
+    assert.doesNotMatch(reply.payload.content, /will post|try again/i);
+  });
+}
+
 // --- voice-state behavior ---
 
 // The head-count reads guild.voiceStates.cache (populated by GuildVoiceStates),
@@ -954,25 +1091,29 @@ const makeAutoStop = (timer, meetingSurface) =>
     clearTimer: timer.clearTimer,
   });
 
-// Use the real session lifecycle so a bot move must update stored state before
-// either the command guard or auto-stop can see the destination channel.
-async function recordingWithTwoChannels() {
+// Use the real lifecycle to verify moves through the Discord adapter. PDF-only
+// sessions follow moves; saved sessions finalize for their original audience.
+async function recordingWithTwoChannels({ save = false } = {}) {
   const original = fakeVoiceChannel('vc1', [botOcc, humanOcc('h1')]);
   const destination = { id: 'vc2', guild: original.guild };
   const cache = original.guild.voiceStates.cache;
   cache.set('h2', { id: 'h2', channelId: 'vc2', member: { user: { bot: false } } });
+  const stops = [];
   const meetingSurface = createMeetingSurface({
     meetingClient: {
       openStream: () => ({ close() {}, endAudio() {} }),
-      stop: async () => ({}),
+      stop: async (id, body) => {
+        stops.push(body);
+        return {};
+      },
     },
     makeRecorder: () => ({ start: async () => {}, stop: async () => {} }),
-    poster: async () => {},
+    poster: async () => ({ status: 'posted' }),
   });
   const client = fakeClient();
   client.user = { id: BOT_ID };
   wireDiscordClient(client, { commands: recordCommands, appContext: { meetingSurface } });
-  await meetingSurface.start({ guildId: 'g1', voiceChannel: original, textChannel: {} });
+  await meetingSurface.start({ guildId: 'g1', voiceChannel: original, textChannel: {}, save });
 
   function move(userId, from, to) {
     cache.get(userId).channelId = to?.id ?? null;
@@ -982,10 +1123,23 @@ async function recordingWithTwoChannels() {
     );
   }
 
-  return { client, meetingSurface, original, destination, move };
+  return { client, meetingSurface, original, destination, move, stops };
 }
 
-test('/record follows a moved bot for status and stop permissions', async () => {
+test('a bot move with only a channel ID stops capture for the original audience', async () => {
+  const { client, meetingSurface, original, stops } = await recordingWithTwoChannels({
+    save: true,
+  });
+  client.emitVoiceStateUpdate(
+    { id: BOT_ID, channelId: original.id, guild: original.guild },
+    { id: BOT_ID, channelId: 'uncached', channel: null, guild: original.guild },
+  );
+  assert.equal(meetingSurface.activeSession('g1'), null);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(stops[0].record.voice_channel_id, original.id);
+});
+
+test('PDF-only /record follows a moved bot for status and stop permissions', async () => {
   const { client, meetingSurface, original, destination, move } = await recordingWithTwoChannels();
   const calls = [];
   move(BOT_ID, original, destination);
@@ -1005,6 +1159,17 @@ test('/record follows a moved bot for status and stop permissions', async () => 
   );
   assert.match(calls.at(-1).payload.content, /stopped recording in <#vc2>/i);
   assert.equal(meetingSurface.activeSession('g1'), null);
+});
+
+test('a Discord bot move finalizes a saved recording for its original audience', async () => {
+  const { meetingSurface, original, destination, move, stops } = await recordingWithTwoChannels({
+    save: true,
+  });
+  move(BOT_ID, original, destination);
+  assert.equal(meetingSurface.activeSession('g1'), null);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(stops.length, 1);
+  assert.equal(stops[0].record.voice_channel_id, 'vc1');
 });
 
 test('auto-stop follows a bot move and ignores humans remaining in the old channel', async (t) => {

@@ -55,22 +55,19 @@ Only once you're past local development.
 
 | To do this | You need | Ask |
 |---|---|---|
-| Push a branch, open a PR | GitHub write on `qiuethan/Misty` | <!-- FILL IN: who administers the repo --> |
+| Push a branch, open a PR | GitHub write on `UTMIST/Misty` | @qiuethan (step 1 of [`ONBOARDING.md`](ONBOARDING.md)) |
 | Run a **real** Discord bot (not the playground) | Your own bot token + client id | Nobody — [make your own app](https://discord.com/developers/applications). See below |
-| Test slash commands in a shared server | Invite to the testing guild + its `DISCORD_GUILD_ID` | <!-- FILL IN --> |
-| Exercise `/chat` or live transcription | AWS creds with **Bedrock** and **Transcribe** enabled | <!-- FILL IN: is there a shared UTMIST AWS account, or does each dev use their own? --> |
-| Send real verification email | A Resend API key, or Gmail service-account JSON | <!-- FILL IN --> — rarely needed; `EMAIL_BACKEND=fake` covers local work |
-| View logs, restart, or set variables on a deploy | Railway project member | <!-- FILL IN --> |
-| Inspect or branch a database | Neon project member | <!-- FILL IN --> |
-| Merge to `main` (production release) | Approval per [`RAILWAY-DEPLOYMENT.md`](RAILWAY-DEPLOYMENT.md) | <!-- FILL IN: who signs off on a prod promotion --> |
+| Test slash commands in a shared server | Invite to the testing guild + its `DISCORD_GUILD_ID` | @qiuethan — he'll invite you and give you the guild id |
+| Exercise `/chat` with the default OpenAI backend, or `/embed` | `OPENAI_API_KEY` on `llm` | @qiuethan — say which service and environment you need access for; see [`llm` configuration](../services/llm/docs/DEPLOYMENT.md#variables) |
+| Exercise live transcription | AWS credentials with **Transcribe** access, plus a reachable `llm` service | @qiuethan — he issues scoped IAM credentials per dev from the shared UTMIST AWS account; include your AWS region and environment |
+| Exercise `/chat` with an explicitly selected Bedrock backend | AWS credentials with **Bedrock** access | @qiuethan — request scoped IAM credentials for the AWS region and environment you're testing; select the Bedrock provider/model pair per [`llm` configuration](../services/llm/docs/DEPLOYMENT.md) |
+| Send real verification email | A Resend API key, or Gmail service-account JSON | @qiuethan — rarely needed; `EMAIL_BACKEND=fake` covers local work |
+| View logs, restart, or set variables on a deploy | Railway project member | @qiuethan — added on request; say what you're debugging |
+| Inspect or branch a database | Neon project member | @qiuethan — added on request; say what you're debugging |
+| Merge to `main` (production release) | Approval per [`RAILWAY-DEPLOYMENT.md`](RAILWAY-DEPLOYMENT.md) | @qiuethan signs off on every `staging → main` promotion |
 
-> [!NOTE]
-> The `FILL IN` markers above are honest gaps, not placeholders left by
-> accident. This file was added during an onboarding sweep by someone who could
-> verify the *technical* answers by running the code, but not the
-> *organizational* ones. If you know who grants one of these, please fill it in
-> — a name or a Discord channel is enough, and it's the highest-value edit
-> anyone can make to this page.
+Yes, every row says @qiuethan. That's the current reality of a small org, not
+a policy — as zones get owners, expect some of these to delegate.
 
 ### Making your own Discord app
 
@@ -96,18 +93,10 @@ anything the club depends on.
 `DIRECTORY_API_KEY` is not something anyone gives you — you issue it yourself
 against your own local `team-tracking`:
 
-```bash
-uv --project services/team-tracking run team-tracking-keys issue \
-  --name discord-bot \
-  --scopes people:read people:write people:elevate \
-           identifiers:read identifiers:write \
-           teams:read teams:write memberships:read memberships:write \
-           role_kinds:read
-```
-
-Always pass `--project`, and check the token starts with `tt_` — see the
-`src`-collision gotcha in
-[DEVELOPMENT.md → Troubleshooting](DEVELOPMENT.md#troubleshooting).
+Follow the bot's [directory-key procedure](../discord-bot/README.md#directory-key-for-discord-mode)
+for the full scopes and directory-pinned command. It writes directly to the
+migrated local database and prints a `tt_` key once. No running HTTP server or
+organization credentials are needed.
 
 ---
 
@@ -118,11 +107,15 @@ offboarding is part of the design rather than an afterthought.
 
 When a contributor steps away, whoever holds admin should:
 
-- **Revoke their directory keys.** `team-tracking-keys revoke` — keys are
-  per-consumer and independently revocable by design.
+- **Revoke every issued service key they held.** Directory, catalog and gateway
+  have independent registries; retiring a directory person or removing account
+  access does not revoke `tt_`, `doc_` or `gw_` credentials. Follow each service’s
+  key-revocation guide: [directory](../services/team-tracking/docs/DEPLOYMENT.md),
+  [catalog](../services/documentation-system/docs/DEPLOYMENT.md), and
+  [gateway](../services/gateway/docs/DEPLOYMENT.md).
 - **Rotate any `CONSUMER_KEYS` entry they held** for `llm`, `meeting`, or
   `connectors`. These have no revoke command: drop the entry from the JSON array
-  and redeploy. See [`DEPLOYMENT-HISTORY.md`](DEPLOYMENT-HISTORY.md).
+  and redeploy. See [the key-storage model](ARCHITECTURE.md#shared-architectural-conventions).
 - **Remove them from Railway, Neon, AWS, and the GitHub repo.**
 - **Retire their directory record** — `active=false`, memberships closed with
   `ended_at`. Never hard-delete; the audit history has to stay readable.
@@ -135,6 +128,7 @@ routine offboarding step.
 
 ## See also
 
+- [`ONBOARDING.md`](ONBOARDING.md) — joining the team: zones, getting work, PR norms
 - [`DEVELOPMENT.md`](DEVELOPMENT.md) — what each variable does, and local setup
 - [`RAILWAY-DEPLOYMENT.md`](RAILWAY-DEPLOYMENT.md) — the deploy/operate runbook
-- [`DEPLOYMENT-HISTORY.md`](DEPLOYMENT-HISTORY.md) — why key storage differs per service
+- [Shared conventions](ARCHITECTURE.md#shared-architectural-conventions) — why key storage differs per service

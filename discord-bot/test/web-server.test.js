@@ -122,7 +122,7 @@ describe('web server', () => {
   });
 });
 
-test('helper reply playground replays its full in-memory thread context', async () => {
+test('helper reply playground replays user questions without unverified bot answers', async () => {
   const seen = [];
   const directory = {
     getPersonByDiscordId: async (id) => ({ id: `p-${id}`, display_name: `Person ${id}` }),
@@ -160,7 +160,6 @@ test('helper reply playground replays its full in-memory thread context', async 
         authorId: '1',
         authorName: 'Person 1',
       },
-      { role: 'assistant', text: 'answer 1' },
       { role: 'user', text: 'follow up', authorId: '2', authorName: 'Person 2' },
     ]);
 
@@ -343,6 +342,145 @@ test('POST /api/reset without onReset returns 501', async () => {
     assert.equal(resp.statusCode, 501);
     assert.equal(resp.json().error, 'reset not available');
   } finally {
+    await server.close();
+  }
+});
+
+test('POST /api/helper/dm keeps history isolated by acting Discord ID', async () => {
+  const seen = [];
+  const server = await buildServer({
+    commands: new Map(),
+    appContext: {
+      directory: {
+        getPersonByDiscordId: async (id) => ({ id: `person-${id}`, display_name: id }),
+      },
+      helperService: {
+        answer: async ({ turns }) => {
+          seen.push(turns.map((turn) => turn.text));
+          return { content: `answer ${seen.length}` };
+        },
+      },
+    },
+  });
+
+  await server.ready();
+  try {
+    const first = await server.inject({
+      method: 'POST',
+      url: '/api/helper/dm',
+      payload: { actingAs: 'alice', content: 'hello' },
+    });
+    const second = await server.inject({
+      method: 'POST',
+      url: '/api/helper/dm',
+      payload: { actingAs: 'bob', content: 'hello' },
+    });
+    const followUp = await server.inject({
+      method: 'POST',
+      url: '/api/helper/dm',
+      payload: { actingAs: 'alice', content: 'follow up' },
+    });
+    assert.equal(first.statusCode, 200);
+    assert.equal(second.statusCode, 200);
+    assert.equal(followUp.statusCode, 200);
+    assert.deepEqual(seen, [['hello'], ['hello'], ['hello', 'follow up']]);
+  } finally {
+    await server.close();
+  }
+});
+
+test('POST /api/helper/dm serializes overlapping requests for one Discord ID', async () => {
+  const seen = [];
+  let releaseFirst;
+  const firstAnswerStarted = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+
+  test('POST /api/reset invalidates an in-flight DM history write', async () => {
+    const seen = [];
+    let release;
+    const blocked = new Promise((resolve) => {
+      release = resolve;
+    });
+    let calls = 0;
+    const server = await buildServer({
+      commands: new Map(),
+      appContext: {
+        directory: {
+          getPersonByDiscordId: async (id) => ({ id: `person-${id}`, display_name: id }),
+        },
+        helperService: {
+          answer: async ({ turns }) => {
+            seen.push(turns.map((turn) => turn.text));
+            calls += 1;
+            if (calls === 1) await blocked;
+            return { content: `answer ${calls}` };
+          },
+        },
+      },
+      onReset: async () => {},
+    });
+    await server.ready();
+    try {
+      const pending = server.inject({
+        method: 'POST',
+        url: '/api/helper/dm',
+        payload: { actingAs: 'alice', content: 'before reset' },
+      });
+      while (calls !== 1) await new Promise((resolve) => setImmediate(resolve));
+      const reset = await server.inject({ method: 'POST', url: '/api/reset' });
+      assert.equal(reset.statusCode, 200);
+      release();
+      await pending;
+      const fresh = await server.inject({
+        method: 'POST',
+        url: '/api/helper/dm',
+        payload: { actingAs: 'alice', content: 'after reset' },
+      });
+      assert.equal(fresh.statusCode, 200);
+      assert.deepEqual(seen, [['before reset'], ['after reset']]);
+    } finally {
+      release();
+      await server.close();
+    }
+  });
+  let answerCount = 0;
+  const server = await buildServer({
+    commands: new Map(),
+    appContext: {
+      directory: {
+        getPersonByDiscordId: async (id) => ({ id: `person-${id}`, display_name: id }),
+      },
+      helperService: {
+        answer: async ({ turns }) => {
+          seen.push(turns.map((turn) => turn.text));
+          answerCount += 1;
+          if (answerCount === 1) await firstAnswerStarted;
+          return { content: `answer ${answerCount}` };
+        },
+      },
+    },
+  });
+  await server.ready();
+  try {
+    const first = server.inject({
+      method: 'POST',
+      url: '/api/helper/dm',
+      payload: { actingAs: 'alice', content: 'first' },
+    });
+    while (answerCount !== 1) await new Promise((resolve) => setImmediate(resolve));
+    const second = server.inject({
+      method: 'POST',
+      url: '/api/helper/dm',
+      payload: { actingAs: 'alice', content: 'second' },
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(seen, [['first']]);
+    releaseFirst();
+    await Promise.all([first, second]);
+    assert.deepEqual(seen, [['first'], ['first', 'second']]);
+  } finally {
+    releaseFirst();
     await server.close();
   }
 });

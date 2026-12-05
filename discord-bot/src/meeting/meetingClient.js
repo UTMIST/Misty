@@ -1,10 +1,42 @@
 import WsWebSocket from 'ws';
+import { createHttpClient } from '../clients/httpClient.js';
 
 export class MeetingUnavailable extends Error {
   constructor(message) {
     super(message);
     this.name = 'MeetingUnavailable';
   }
+}
+
+export class MeetingQnaError extends MeetingUnavailable {
+  constructor(status) {
+    super(`Meeting Q&A failed (${status})`);
+    this.name = 'MeetingQnaError';
+    this.status = status;
+  }
+}
+
+function validQnaResponse(data) {
+  return (
+    data &&
+    typeof data.answer === 'string' &&
+    data.answer.trim().length > 0 &&
+    Number.isSafeInteger(data.window_start_ms) &&
+    data.window_start_ms >= 0 &&
+    Number.isSafeInteger(data.window_end_ms) &&
+    data.window_end_ms >= data.window_start_ms &&
+    typeof data.shortened === 'boolean' &&
+    Array.isArray(data.references) &&
+    data.references.length <= 3 &&
+    data.references.every(
+      (ref) =>
+        ref &&
+        typeof ref.speaker === 'string' &&
+        Number.isSafeInteger(ref.start_ms) &&
+        ref.start_ms >= data.window_start_ms &&
+        ref.start_ms <= data.window_end_ms,
+    )
+  );
 }
 
 // Transport client for the internal meeting service: a WebSocket audio/control
@@ -18,7 +50,11 @@ export function createMeetingClient({
   apiKey,
   WebSocketImpl = WsWebSocket,
   fetchImpl = fetch,
+  beginTrace,
+  qnaTimeoutMs = 75_000,
 }) {
+  const http = createHttpClient({ baseUrl, headers: { 'X-API-Key': apiKey }, fetchImpl });
+
   function encodeFrame(speakerId, tsMs, opusBuffer) {
     const id = Buffer.from(speakerId, 'utf8');
     const head = Buffer.allocUnsafe(2);
@@ -40,17 +76,16 @@ export function createMeetingClient({
 
     let open = false;
     let dead = false;
+    let closing = false;
     const queue = [];
+    let finishRegistration;
+    const registration = new Promise((resolve) => (finishRegistration = resolve));
 
-    const onOpen = () => {
-      open = true;
-      // Auth frame MUST be sent first, before any queued control/audio frames.
-      ws.send(JSON.stringify({ key: apiKey, ...(subtitles ? { subtitle_events: true } : {}) }));
-      for (const data of queue.splice(0)) ws.send(data);
-    };
     const onErrorEvent = (e) => {
       if (dead) return;
       dead = true;
+      finishRegistration(false);
+      queue.length = 0;
       console.error('meeting stream error:', e?.message ?? e);
       try {
         onError?.(e);
@@ -75,6 +110,8 @@ export function createMeetingClient({
       // can stop the recorder rather than keep capturing into a dead socket.
       if (dead) return;
       dead = true;
+      finishRegistration(false);
+      queue.length = 0;
       // ALWAYS log the close code. It is the only thing that says why a live
       // recording dropped, and discarding it here is what made two production
       // meetings fail with no diagnosable cause on either side of the wire.
@@ -90,11 +127,16 @@ export function createMeetingClient({
     };
 
     const onMessage = (message, isBinary) => {
-      if (!subtitles || dead || isBinary === true) return;
+      if (dead || isBinary === true) return;
       const data =
         message && typeof message === 'object' && 'data' in message ? message.data : message;
       if (typeof data !== 'string' && !Buffer.isBuffer(data)) return;
       if (Buffer.byteLength(data) > 256 * 1024) return;
+      if (data.toString() === 'session_ready') {
+        finishRegistration(true);
+        return;
+      }
+      if (!subtitles) return;
       let event;
       try {
         event = JSON.parse(data.toString());
@@ -127,22 +169,51 @@ export function createMeetingClient({
       }
     };
 
+    const send = (data) => {
+      try {
+        ws.send(data);
+        return true;
+      } catch (error) {
+        onErrorEvent(error);
+        return false;
+      }
+    };
+    const onOpen = () => {
+      if (dead || closing) return;
+      open = true;
+      // Authenticate before releasing any queued control or audio frames.
+      if (
+        !send(
+          JSON.stringify({
+            key: apiKey,
+            request_ready: true,
+            ...(subtitles && { subtitle_events: true }),
+          }),
+        )
+      )
+        return;
+      for (const data of queue.splice(0)) {
+        if (!send(data)) break;
+      }
+    };
+
     if (typeof ws.addEventListener === 'function') {
+      ws.addEventListener('message', onMessage);
       ws.addEventListener('open', onOpen);
       ws.addEventListener('error', onErrorEvent);
       ws.addEventListener('close', onCloseEvent);
-      ws.addEventListener('message', onMessage);
     } else if (typeof ws.on === 'function') {
+      ws.on('message', onMessage);
       ws.on('open', onOpen);
       ws.on('error', onErrorEvent);
       ws.on('close', onCloseEvent);
-      ws.on('message', onMessage);
     }
 
     const dispatch = (data) => {
-      if (dead) return;
-      if (open) ws.send(data);
-      else queue.push(data);
+      if (dead || closing || ws.readyState >= WebSocketImpl.CLOSING) return false;
+      if (open) return send(data);
+      queue.push(data);
+      return true;
     };
 
     return {
@@ -157,9 +228,26 @@ export function createMeetingClient({
       // which is what lets the service use it as a barrier and stop finalizing
       // the meeting while the tail is still in flight.
       endAudio() {
-        dispatch(JSON.stringify({ end_of_audio: true }));
+        if (!dispatch(JSON.stringify({ end_of_audio: true }))) {
+          throw new MeetingUnavailable('end-of-audio signal could not be sent');
+        }
+        // The HTTP stop and WS handshake use different connections. An older
+        // service accepts audio but never sends a registration receipt.
+        let timer;
+        const fallback = new Promise((resolve) => {
+          timer = setTimeout(() => resolve(open && !dead && !closing), 5000);
+          timer.unref?.();
+        });
+        return Promise.race([registration, fallback])
+          .then((ready) => {
+            if (!ready) throw new MeetingUnavailable('meeting stream registration interrupted');
+          })
+          .finally(() => clearTimeout(timer));
       },
       close() {
+        closing = true;
+        finishRegistration(false);
+        queue.length = 0;
         ws.close();
       },
     };
@@ -168,9 +256,7 @@ export function createMeetingClient({
   async function getTranscript(sessionId) {
     let resp;
     try {
-      resp = await fetchImpl(`${baseUrl}/meetings/${sessionId}/transcript`, {
-        headers: { 'X-API-Key': apiKey },
-      });
+      resp = await http.send(`/meetings/${sessionId}/transcript`);
     } catch {
       throw new MeetingUnavailable('network error reaching meeting service');
     }
@@ -182,24 +268,76 @@ export function createMeetingClient({
     }
   }
 
-  async function stop(sessionId, { title } = {}) {
+  async function stop(sessionId, { title, record } = {}, parent) {
+    const span = parent?.child() ?? beginTrace?.(sessionId);
+    span?.mark('stop.request');
     let resp;
     try {
       resp = await fetchImpl(`${baseUrl}/meetings/${sessionId}/stop`, {
         method: 'POST',
-        headers: { 'X-API-Key': apiKey, 'Content-Type': 'application/json' },
-        body: JSON.stringify(title ? { title } : {}),
+        headers: {
+          'X-API-Key': apiKey,
+          'Content-Type': 'application/json',
+          ...(span && { traceparent: span.traceparent }),
+          ...(span?.traffic && { 'x-misty-traffic': span.traffic }),
+        },
+        redirect: 'error',
+        body: JSON.stringify({ ...(title ? { title } : {}), ...(record ? { record } : {}) }),
       });
     } catch {
+      span?.mark('stop.error');
       throw new MeetingUnavailable('network error reaching meeting service');
     }
-    if (!resp.ok) throw new MeetingUnavailable(`meeting service returned ${resp.status}`);
+    if (!resp.ok) {
+      span?.mark('stop.error');
+      throw new MeetingUnavailable(`meeting service returned ${resp.status}`);
+    }
     try {
-      return await resp.json();
+      const report = await resp.json();
+      if (!report || typeof report !== 'object' || Array.isArray(report)) {
+        throw new Error('missing meeting report');
+      }
+      if (span) {
+        const drain = report?.audio_drain;
+        const observed = ['confirmed', 'timed_out', 'disconnected'].includes(drain)
+          ? drain
+          : 'unknown';
+        span.mark(`stop.drain_${observed}`);
+        span.mark('stop.response');
+      }
+      return report;
     } catch {
+      span?.mark('stop.error');
       throw new MeetingUnavailable('malformed meeting service response');
     }
   }
 
-  return { encodeFrame, openStream, getTranscript, stop };
+  async function qna(sessionId, question) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), qnaTimeoutMs);
+    try {
+      const resp = await http.send(`/meetings/${sessionId}/qna`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question }),
+        signal: controller.signal,
+      });
+      if (!resp.ok) throw new MeetingQnaError(resp.status);
+      let data;
+      try {
+        data = await resp.json();
+      } catch {
+        throw new MeetingQnaError(controller.signal.aborted ? 504 : 502);
+      }
+      if (!validQnaResponse(data)) throw new MeetingQnaError(502);
+      return data;
+    } catch (error) {
+      if (error instanceof MeetingQnaError) throw error;
+      throw new MeetingQnaError(controller.signal.aborted ? 504 : 503);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return { encodeFrame, openStream, getTranscript, stop, qna };
 }

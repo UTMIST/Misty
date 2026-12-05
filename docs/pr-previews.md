@@ -30,8 +30,10 @@ compatibility, not the correctness of arbitrary changes inside that file.
    it yet. Remove the copied `DISCORD_TOKEN`, `DISCORD_CLIENT_ID`, and
    `DISCORD_GUILD_ID` from this environment's bot service before deployment.
    Do not make `dev` the base for automatic PR environments.
-3. Give the three database services their own Neon development branches and
-   replace their `DATABASE_URL` values **before running any migrations**.
+3. Give all four database services — `team-tracking`, `documentation-system`,
+   `verification`, and `gateway` — their own Neon development branches. Replace
+   every `DATABASE_URL` **before deploying or running any migrations**; the
+   selector deploys gateway too, and its pre-deploy step runs migrations.
    Follow [the deployment runbook](RAILWAY-DEPLOYMENT.md) for service settings
    and key provisioning. Keep backend URLs as same-environment Railway
    references. Use development email/provider settings appropriate to your
@@ -51,7 +53,7 @@ compatibility, not the correctness of arbitrary changes inside that file.
 
    The startup volume requirement applies only to `dev` so this feature does
    not break existing staging/production deployments that have no volume.
-   Gateway overlap is also a risk there; this PR does not establish a singleton
+   Gateway overlap is also a risk there; the dev guard does not establish a singleton
    guarantee for those environments. Extending it requires a coordinated
    infrastructure rollout with volumes provisioned before enforcing the guard.
 6. Set the following on the bot in the `dev` environment's variable editor:
@@ -113,7 +115,7 @@ other than persistent `dev` fails before any deployment changes.
 
 GitHub only exposes manual workflows after they exist on the default branch;
 see [GitHub's workflow-dispatch documentation](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow).
-The terminal command can bootstrap this PR before that merge.
+Use the terminal selector if the workflow is not yet available on the default branch.
 
 ### From the terminal
 
@@ -139,9 +141,11 @@ Each new deployment has a 45-minute wait budget. For a slower cold build, use
 shutdown has one shared 15-minute deadline for all prior bot deployments.
 Build/queue polls back off from 3 to 30 seconds; shutdown and startup-transition
 polls stay at 3 seconds. Actions allows six hours: the
-current seven-service maximum needs up to 330 minutes of waits plus setup and
-API overhead. Review that budget when adding services or changing timeouts;
-use the terminal for sequences that could exceed the Actions limit.
+current inventory has eight deployment targets including the bot (connectors
+is optional). All eight can consume 375 minutes of waits before setup/API
+overhead, exceeding the 360-minute Actions job limit. Use the terminal for
+sequences that could exceed that limit; the per-deployment budgets do not
+guarantee a full cold-stack switch fits Actions.
 
 The command prints the PR's exact commit and target services. Before confirming,
 stop any recording and wait for its minutes to arrive. Switching will disconnect
@@ -186,7 +190,14 @@ active. The command checks for unfinished or competing
 deployments, and the bot volume prevents overlapping gateway owners. It does
 not provide an atomic transaction across all backend deployments. Each service
 must retain its pre-switch deployment ID until selected; afterward, its ID must
-match the deployment started by this switch. A competing deployment of a backend
+match the deployment started by this switch. The stopped bot is the exception:
+after the selector confirms that exact deployment is `REMOVED` with
+`deploymentStopped: true`, Railway may clear its `latestDeployment` pointer,
+immediately or during a later backend build. The selector accepts that missing
+pointer while still refusing any active bot or a different deployment ID.
+A missing pointer alone never confirms shutdown. Final verification requires
+the newly deployed bot's exact ID and a single successful gateway owner.
+A competing deployment of a backend
 still waiting its turn aborts the sequence before it can be overwritten.
 After each backend is deployed, its status must remain `SUCCESS` or `SLEEPING`
 at every subsequent deployment step and at final verification. Existing failed
@@ -214,7 +225,9 @@ deployment status; the bot's readiness endpoint checks its gateway connection.
 - CLI failures include their installation, login, access, or GraphQL error
   details. A missing API resource identifies its field and requested ID;
   disappearance is not treated as confirmed shutdown. Address the reported
-  cause before rerunning the command.
+  cause before rerunning the command. Deployment conflicts name the service
+  and its expected and observed deployment IDs so an actual replacement can
+  be distinguished from a missing pointer.
 - Database contents persist across PR selections. The command does not reset
   databases or reverse migrations. Before switching between incompatible
   schemas, provision fresh development branches and update the preview URLs

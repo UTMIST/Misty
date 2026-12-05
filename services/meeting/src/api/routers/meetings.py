@@ -30,9 +30,11 @@ Connect
   ``subtitles.complete`` follows the tail with last_sequence and status
   (complete/incomplete), independently of PDF generation. ``subtitles.error``
   carries a fixed code and disables captions without stopping audio.
-  No opt-in means no outgoing events. There is no reconnect/replay guarantee.
+  Without subtitle opt-in, no subtitle events are sent. There is no reconnect/replay guarantee.
   Opt-in does not authenticate a client: no ready or subtitle event is sent
   until the key has passed the same authentication and scope checks below.
+- The first auth frame can include ``"request_ready": true`` to receive a
+  ``session_ready`` text frame after registration, before queued audio is consumed.
 - ``guild_id`` (query param, optional): passed straight through to
   ``SessionRegistry.create``. If omitted, ``session_id`` is used as the
   guild_id (explicit fallback -- this task does not implement sourcing
@@ -105,8 +107,18 @@ import json
 import logging
 import re
 import secrets
+from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import (
+    APIRouter,
+    Depends,
+    HTTPException,
+    Query,
+    Request,
+    WebSocket,
+    WebSocketDisconnect,
+)
+from platform_auth.telemetry import active_span
 from platform_auth import ADMIN_SCOPE, parse_prefix, verify_key
 
 from src.api.auth import require_scope
@@ -114,9 +126,12 @@ from src.api.deps import get_key_store
 from src.api.subtitles import SubtitleSender
 from src.api.wiring import get_session_registry
 from src.config import get_settings
-from src.contracts import StopRequest, StopResponse, TranscriptView
+from src.contracts import QnaRequest, QnaResponse, StopRequest, StopResponse, TranscriptView
 from src.key_store import InMemoryKeyStore
-from src.sessions import SessionAlreadyExistsError, SessionRegistry
+from src.pipeline.llm_client import LlmTimeout, LlmUnavailable
+from src.pipeline.qna import QnaInvalidResponse, QnaWindowTooLarge
+from src.pipeline.qna_runner import QnaBusy, QnaRunnerClosed
+from src.sessions import MeetingNotActiveError, SessionAlreadyExistsError, SessionRegistry
 
 router = APIRouter()
 
@@ -144,11 +159,10 @@ def _valid_session_id(session_id: str) -> bool:
 def _discard(session, session_id: str, why: str) -> None:
     """Lightweight teardown, never allowed to raise out of a teardown path."""
     try:
-        session.discard()
+        if session.discard():
+            _logger.warning("session %s discarded (%s)", session_id, why)
     except Exception as e:  # noqa: BLE001 - log, don't crash teardown
         _logger.warning("ws disconnect teardown failed for %s: %s", session_id, e)
-    else:
-        _logger.info("session %s discarded (%s)", session_id, why)
 
 
 async def _discard_after_grace(registry, session, session_id: str, grace_s: float) -> None:
@@ -161,14 +175,8 @@ async def _discard_after_grace(registry, session, session_id: str, grace_s: floa
     session and this wakes up to find nothing to do.
     """
     await asyncio.sleep(grace_s)
-    if registry.get(session_id) is None:
-        return  # POST /stop claimed it inside the window -- nothing to discard
-    _logger.warning(
-        "session %s: no POST /stop within the %ss disconnect grace period; "
-        "discarding the transcript",
-        session_id,
-        grace_s,
-    )
+    if registry.get(session_id) is not session:
+        return
     _discard(session, session_id, "grace period expired")
 
 
@@ -244,19 +252,80 @@ async def get_transcript(
     return TranscriptView(segments=segments)
 
 
-@router.post("/meetings/{session_id}/stop", response_model=StopResponse)
-async def stop_meeting(
+@router.post("/meetings/{session_id}/qna", response_model=QnaResponse)
+async def ask_meeting(
     session_id: str,
-    request: StopRequest | None = None,
+    request: QnaRequest,
     _key=Depends(require_scope(MEETINGS_SCOPE)),
     registry: SessionRegistry = Depends(get_session_registry),
-) -> StopResponse:
+) -> QnaResponse:
     if not _valid_session_id(session_id):
         raise HTTPException(status_code=400, detail="invalid session_id")
     session = registry.get(session_id)
     if session is None:
         raise HTTPException(status_code=404, detail="unknown session")
-    return await session.stop(request.title if request else None)
+    try:
+        return await session.qna(request.question)
+    except MeetingNotActiveError:
+        raise HTTPException(status_code=409, detail="meeting is stopping") from None
+    except QnaBusy:
+        raise HTTPException(status_code=429, detail="Q&A busy") from None
+    except QnaWindowTooLarge:
+        raise HTTPException(
+            status_code=413, detail="latest transcript segment is too large"
+        ) from None
+    except QnaInvalidResponse:
+        raise HTTPException(status_code=502, detail="invalid Q&A response") from None
+    except LlmTimeout:
+        raise HTTPException(status_code=504, detail="Q&A timed out") from None
+    except (LlmUnavailable, QnaRunnerClosed):
+        raise HTTPException(status_code=503, detail="Q&A temporarily unavailable") from None
+
+
+@router.post("/meetings/{session_id}/stop", response_model=StopResponse)
+async def stop_meeting(
+    session_id: str,
+    http_request: Request,
+    request: StopRequest | None = None,
+    _key=Depends(require_scope(MEETINGS_SCOPE)),
+    registry: SessionRegistry = Depends(get_session_registry),
+) -> StopResponse:
+    # Auth and scope checks have succeeded. Only accept the pilot's W3C v00
+    # context. Never copy the header itself into logs or downstream requests.
+    parents = http_request.headers.getlist("traceparent")
+    if len(parents) == 1:
+        parent = re.fullmatch(r"00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}", parents[0])
+        if parent and int(parent[1], 16) and int(parent[2], 16):
+            observed = active_span()
+            http_request.state.audit_extra = {
+                "trace_id": parent[1],
+                "parent_span_id": parent[2],
+                "span_id": observed.ids["span_id"]
+                if observed and observed.traceparent
+                else secrets.token_hex(8),
+                "operation": "meeting.stop",
+            }
+    if not _valid_session_id(session_id):
+        raise HTTPException(status_code=400, detail="invalid session_id")
+    session = registry.get(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="unknown session")
+    if request and request.record:
+        try:
+            UUID(session_id)
+        except ValueError:
+            raise HTTPException(422, "recording requires a UUID meeting ID") from None
+        if request.record.guild_id != session.guild_id:
+            raise HTTPException(422, "record guild does not match session")
+        try:
+            report = await session.stop(request.title, request.record)
+        except ValueError:
+            raise HTTPException(422, "invalid record context") from None
+    else:
+        report = await session.stop(request.title if request else None)
+    if getattr(http_request.state, "audit_extra", None):
+        http_request.state.audit_extra["audio_drain"] = report.audio_drain
+    return report
 
 
 @router.websocket("/meetings/{session_id}/stream")
@@ -273,6 +342,7 @@ async def stream_meeting(
         return
 
     subtitle_events = False
+    request_ready = False
     if key is not None:
         # Auth-at-handshake path: reject before accept() so a bad key never
         # gets a full WS connection.
@@ -290,6 +360,7 @@ async def stream_meeting(
             if isinstance(payload, dict):
                 resolved_key = payload.get("key")
                 subtitle_events = payload.get("subtitle_events") is True
+                request_ready = payload.get("request_ready") is True
         except WebSocketDisconnect:
             return
         except Exception:  # noqa: BLE001 - any failure to get a valid text key
@@ -312,15 +383,16 @@ async def stream_meeting(
         return
     display_names: dict[str, str] = {}
     sender = None
-    if subtitle_events:
-        sender = SubtitleSender(websocket, session_id)
-        session.set_subtitle_sink(sender.enqueue)
-        sender.enqueue({"type": "session.ready", "subtitle_events": True})
-        sender.start()
-
     close_code: int | None = None
 
     try:
+        if request_ready:
+            await websocket.send_text("session_ready")
+        if subtitle_events:
+            sender = SubtitleSender(websocket, session_id)
+            session.set_subtitle_sink(sender.enqueue)
+            sender.enqueue({"type": "session.ready", "subtitle_events": True})
+            sender.start()
         while True:
             message = await websocket.receive()
             if message["type"] == "websocket.disconnect":
@@ -336,7 +408,7 @@ async def stream_meeting(
                     control = json.loads(text)
                 except (ValueError, TypeError):
                     continue
-                if isinstance(control, dict) and control.get("end_of_audio"):
+                if isinstance(control, dict) and control.get("end_of_audio") is True:
                     # The bot has stopped recording and sent everything it has.
                     # The socket delivers in order, so reaching this frame means
                     # every audio frame before it has already been fed -- which
@@ -396,7 +468,7 @@ async def stream_meeting(
             # turns stop()'s end-of-audio barrier into an immediate pass
             # instead of a 5s wait plus a "no end-of-audio signal" warning.
             try:
-                session.mark_audio_complete()
+                session.mark_audio_complete(disconnected=True)
             except Exception as e:  # noqa: BLE001 - log, don't crash teardown
                 _logger.warning("mark_audio_complete failed for %s: %s", session_id, e)
             _schedule_disconnect_teardown(registry, session, session_id)

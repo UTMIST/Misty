@@ -14,11 +14,13 @@ import contextlib
 import logging
 from time import monotonic
 
+from amazon_transcribe.exceptions import BadRequestException
+
 LANGUAGE_CODE = "en-US"
 MEDIA_ENCODING = "pcm"
 PRONUNCIATION_ITEM_TYPE = "pronunciation"
 
-# How long aclose() waits for AWS to flush its final results after end_stream().
+# Deadline for draining queued audio and collecting final results during close.
 FINAL_FLUSH_TIMEOUT_S = 15
 
 # Opening a Transcribe session has no timeout of its own. Without this a hung
@@ -64,7 +66,7 @@ class _StreamingTranscription:
     from the wrong thread.
 
     Public contract: ``start`` / ``send`` / ``words`` / ``aclose`` / ``abort``,
-    plus optional ``set_final_callback`` and the ``incomplete`` flush indicator.
+    plus optional ``set_final_callback`` and the ``flush_outcome`` indicator.
 
     Restarts: AWS ends a streaming session on its own (idle timeout, or the 4h
     per-stream cap). Each session reports word times relative to ITS OWN start,
@@ -84,8 +86,9 @@ class _StreamingTranscription:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._task: asyncio.Task | None = None
         self._words: list[dict] = []
+        self.flush_outcome = "success"
+        self._close_deadline = None
         self._on_final = None
-        self.incomplete = False
         self._closing = False
         # Distinct from ``_closing``: abort() is a hard teardown, and it can
         # land BEFORE the scheduled _spawn() has run. ``_spawn`` checks this so
@@ -97,6 +100,7 @@ class _StreamingTranscription:
         # what send() accepted; ``_delivered_bytes`` what actually reached AWS).
         self._sent_bytes = 0
         self._delivered_bytes = 0
+        self._attempted_bytes = 0
         # TEMP_SUBTITLE_LATENCY: temporary measurement state; remove after branch testing.
         self._latency_started_at: float | None = None
         self._latency_events: set[str] = set()
@@ -104,7 +108,7 @@ class _StreamingTranscription:
     def _measure_latency(self, event: str) -> None:
         # TEMP_SUBTITLE_LATENCY: removable stub; IDs/timings only, never audio or text.
         # Remove this helper, its state/import, and its call sites after branch testing.
-        if event in self._latency_events:
+        if self._on_final is None or event in self._latency_events:
             return
         now = monotonic()
         if self._latency_started_at is None:
@@ -127,9 +131,9 @@ class _StreamingTranscription:
 
     def _resolve_client(self):
         if self._client is None:
-            from amazon_transcribe.client import TranscribeStreamingClient
+            from src.stt.client import create_transcribe_client
 
-            self._client = TranscribeStreamingClient(region=self._region)
+            self._client = create_transcribe_client(self._region)
         return self._client
 
     def start(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
@@ -228,6 +232,7 @@ class _StreamingTranscription:
         words. Closing is what turns AWS's trailing partial results into finals,
         so this can yield more than the last ``words()`` did."""
         self._closing = True
+        self._close_deadline = asyncio.get_running_loop().time() + FINAL_FLUSH_TIMEOUT_S
         await self._await_task()
         if self._queue is not None and self._loop is not None:
             if not await self._signal_end_of_audio():
@@ -238,7 +243,10 @@ class _StreamingTranscription:
 
         if self._task is not None:
             try:
-                await self._task
+                async with asyncio.timeout_at(self._close_deadline):
+                    await self._task
+            except TimeoutError:
+                self.flush_outcome = "timed_out"
             except asyncio.CancelledError:
                 # Only swallow when it is the PUMP that was cancelled (abort()
                 # raced this close). If aclose() itself is being cancelled --
@@ -247,16 +255,20 @@ class _StreamingTranscription:
                 if not (self._aborted and self._task.cancelled()):
                     raise
             except Exception as exc:  # noqa: BLE001 -- finalize must not raise
-                self.incomplete = True
+                self.flush_outcome = "failed"
                 _logger.warning("transcription stream ended with an error: %s", exc)
+        # A failed provider attempt can discard queued PCM before the close
+        # sentinel arrives, even if a subsequent session flushes successfully.
+        if self.flush_outcome == "success" and self._delivered_bytes < self._sent_bytes:
+            self.flush_outcome = "failed"
         return list(self._words)
 
     def abort(self) -> None:
         """Synchronous teardown for an abrupt disconnect (``discard()``). Cancels
         the pump so the AWS stream is released instead of lingering until its
         idle timeout. Fire-and-forget: no results are collected."""
+        self.flush_outcome = "failed"
         self._aborted = True
-        self.incomplete = True
         self._closing = True
         if self._task is not None and not self._task.done():
             self._task.cancel()
@@ -285,18 +297,10 @@ class _StreamingTranscription:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 -- a dead stream must not kill the meeting
-                pending.clear()
-
-                # A session that ACCEPTED audio and then raised is not a
-                # failure: that is how AWS ends an idle session. Transcribe
-                # surfaces "no new audio was received for 15 seconds" by raising
-                # out of the output stream rather than closing it, and because
-                # this design only ever sends speech (silence is never
-                # buffered), every pause longer than that ends a session exactly
-                # this way. Counting them meant a participant who paused three
-                # times was dropped for the REST of the meeting -- their opening
-                # remarks transcribed and nothing after.
+                # Keep capturing after rollover. An input acknowledgment proves
+                # AWS received these bytes, even if its result stream later failed.
                 if self._delivered_bytes > delivered_before:
+                    self.flush_outcome = "failed"
                     _logger.debug("Transcribe session ended after delivering audio: %s", exc)
                     failures = 0
                     continue
@@ -305,14 +309,15 @@ class _StreamingTranscription:
                 # refused, throttled, credentials). Those do count.
                 failures += 1
                 if failures >= _MAX_SESSION_FAILURES:
-                    self.incomplete = True
                     _logger.warning(
                         "transcription failed %s times in a row (%s); giving up on this "
                         "speaker -- words already finalized are kept",
                         failures,
                         exc,
                     )
+                    pending.clear()
                     # Keep draining so send() never backs up.
+                    self.flush_outcome = "failed"
                     await self._drain_remaining()
                     return
                 _logger.warning("transcription session failed, retrying: %s", exc)
@@ -324,13 +329,13 @@ class _StreamingTranscription:
             if self._delivered_bytes == delivered_before:
                 barren_sessions += 1
                 if barren_sessions >= _MAX_BARREN_SESSIONS:
-                    self.incomplete = True
                     _logger.warning(
                         "%s consecutive Transcribe sessions ended without accepting audio; "
                         "giving up on this speaker",
                         barren_sessions,
                     )
                     pending.clear()
+                    self.flush_outcome = "failed"
                     await self._drain_remaining()
                     return
             else:
@@ -343,6 +348,25 @@ class _StreamingTranscription:
             if chunk is None:
                 return
 
+    async def _flush(self, stream, consume_task):
+        # The close sentinel is spent. Finish within one deadline, keeping
+        # already finalized words even if the provider stalls or fails.
+        try:
+            async with asyncio.timeout(FINAL_FLUSH_TIMEOUT_S):
+                await stream.input_stream.end_stream()
+                await consume_task
+        except TimeoutError:
+            self.flush_outcome = "timed_out"
+            _logger.warning("timed out waiting for final Transcribe results")
+        except Exception:
+            self.flush_outcome = "failed"
+            _logger.warning("failed to flush final Transcribe results")
+
+    async def _send_chunk(self, stream, chunk):
+        self._attempted_bytes += len(chunk)
+        await stream.input_stream.send_audio_event(audio_chunk=chunk)
+        self._delivered_bytes += len(chunk)
+
     async def _run_session(self, pending: list[bytes]) -> bool:
         """Run ONE AWS streaming session until it ends, feeding it queued audio.
 
@@ -351,10 +375,9 @@ class _StreamingTranscription:
         caller reopens when the speaker next talks.
         """
         client = self._resolve_client()
-        # Offset = audio already DELIVERED to earlier AWS sessions. Not
-        # ``_sent_bytes``, which also counts audio still sitting in the queue
-        # and about to go through THIS session at its own relative time zero.
-        sent_bytes_at_stream_start = self._delivered_bytes
+        # A failed send consumes its slot in the source audio timeline. Queued
+        # or carried chunks still belong to this or a later provider session.
+        offset_ms = self._attempted_bytes // self._bytes_per_ms
         self._measure_latency("aws_connect_started")  # TEMP_SUBTITLE_LATENCY
         stream = await asyncio.wait_for(
             client.start_stream_transcription(
@@ -365,39 +388,52 @@ class _StreamingTranscription:
             SESSION_CONNECT_TIMEOUT_S,
         )
         self._measure_latency("aws_connected")  # TEMP_SUBTITLE_LATENCY
-        offset_ms = sent_bytes_at_stream_start // self._bytes_per_ms
 
         async def consume() -> None:
-            async for event in stream.output_stream:
-                transcript = getattr(event, "transcript", None)
-                if transcript is None:
-                    continue
-                for result in transcript.results or []:
-                    # Partials get revised; only finals may reach the transcript.
-                    if result.is_partial:
-                        self._measure_latency("first_partial")  # TEMP_SUBTITLE_LATENCY
+            try:
+                async for event in stream.output_stream:
+                    transcript = getattr(event, "transcript", None)
+                    if transcript is None:
                         continue
-                    words = _words_from_result(result, offset_ms)
-                    self._words.extend(words)
-                    if words:
-                        self._measure_latency("first_final")  # TEMP_SUBTITLE_LATENCY
-                    if words and self._on_final is not None:
-                        try:
-                            self._on_final(words)
-                        except Exception:  # noqa: BLE001 -- subtitles are optional
-                            _logger.warning("subtitle final-result observer failed")
+                    for result in transcript.results or []:
+                        # Partials get revised; only finals may reach the transcript.
+                        if result.is_partial:
+                            self._measure_latency("first_partial")
+                            continue
+                        words = _words_from_result(result, offset_ms)
+                        self._words.extend(words)
+                        if words:
+                            self._measure_latency("first_final")  # TEMP_SUBTITLE_LATENCY
+                        if words and self._on_final is not None:
+                            try:
+                                self._on_final(words)
+                            except Exception:  # noqa: BLE001 -- subtitles are optional
+                                _logger.warning("subtitle final-result observer failed")
+
+            except BadRequestException as exc:
+                # AWS ends an idle speech-only stream with this specific error.
+                # Treat it as EOF whether /stop or the next packet arrives first.
+                if "no new audio was received" not in str(exc.message).lower():
+                    raise
 
         consume_task = asyncio.ensure_future(consume())
         ended = False
         try:
-            for chunk in pending:
-                await stream.input_stream.send_audio_event(audio_chunk=chunk)
-                self._delivered_bytes += len(chunk)
-            pending.clear()
+            if pending:
+                # The single unsent chunk survives connection and rollover errors.
+                # Once a send starts, a lost reply makes replay ambiguous.
+                chunk = pending.pop()
+                await self._send_chunk(stream, chunk)
 
             while True:
                 get_next = asyncio.ensure_future(self._queue.get())
-                await asyncio.wait({get_next, consume_task}, return_when=asyncio.FIRST_COMPLETED)
+                try:
+                    await asyncio.wait(
+                        {get_next, consume_task}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                except asyncio.CancelledError:
+                    get_next.cancel()
+                    raise
 
                 # Check the AWS side FIRST. asyncio.wait can return with BOTH
                 # ready, and if the queue wins that tie we would send audio into
@@ -409,7 +445,8 @@ class _StreamingTranscription:
                     if get_next.done() and not get_next.cancelled():
                         chunk = get_next.result()
                         if chunk is None:
-                            await consume_task
+                            ended = True
+                            await self._flush(stream, consume_task)
                             return True  # sentinel: nothing more is coming
                         pending.append(chunk)
                     else:
@@ -421,24 +458,10 @@ class _StreamingTranscription:
 
                 chunk = get_next.result()
                 if chunk is None:  # sentinel from aclose()
-                    await stream.input_stream.end_stream()
                     ended = True
-                    # AWS flushes its last results and closes the output stream
-                    # in response to end_stream(). Bound the wait anyway: a
-                    # service that never closes would otherwise hang stop() --
-                    # and with it the whole meeting finalize -- indefinitely.
-                    # Words already finalized are kept.
-                    try:
-                        await asyncio.wait_for(consume_task, FINAL_FLUSH_TIMEOUT_S)
-                    except asyncio.TimeoutError:
-                        self.incomplete = True
-                        _logger.warning(
-                            "timed out waiting %ss for final Transcribe results",
-                            FINAL_FLUSH_TIMEOUT_S,
-                        )
+                    await self._flush(stream, consume_task)
                     return True
-                await stream.input_stream.send_audio_event(audio_chunk=chunk)
-                self._delivered_bytes += len(chunk)
+                await self._send_chunk(stream, chunk)
                 continue
         finally:
             if not consume_task.done():
@@ -446,8 +469,20 @@ class _StreamingTranscription:
                 with contextlib.suppress(asyncio.CancelledError):
                     await consume_task
             if not ended:
-                with contextlib.suppress(Exception):
-                    await stream.input_stream.end_stream()
+                # An idle provider can finish its output before /stop. While
+                # this input close is pending, the pump cannot read its sentinel.
+                try:
+                    deadline = self._close_deadline
+                    if deadline is None:
+                        deadline = asyncio.get_running_loop().time() + FINAL_FLUSH_TIMEOUT_S
+                    async with asyncio.timeout_at(deadline):
+                        await stream.input_stream.end_stream()
+                except TimeoutError:
+                    if self._closing:
+                        self.flush_outcome = "timed_out"
+                except Exception:
+                    if self._closing:
+                        self.flush_outcome = "failed"
 
 
 def create_transcription_stream(region: str, client=None, sample_rate: int = 16000):

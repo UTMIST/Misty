@@ -29,13 +29,13 @@ docker compose up -d postgres
 uv sync --extra dev
 
 # 3. Apply database migrations
-uv run alembic upgrade head
+uv run python -m alembic upgrade head
 
 # 4. Start the API server
 uv run uvicorn src.api.app:app --reload --port 8003
 ```
 
-> The repo is a single [uv workspace](https://docs.astral.sh/uv/concepts/workspaces/) (root `pyproject.toml` with `[tool.uv.workspace] members = ["services/*", "packages/*"]`, one root `uv.lock`). verification depends on the shared `platform-auth` package (`[tool.uv.sources] platform-auth = { workspace = true }`) but the commands above are unchanged — `uv sync`, `uv run pytest`, `uv run alembic` still work exactly as shown when run from this directory.
+> The repo is a single [uv workspace](https://docs.astral.sh/uv/concepts/workspaces/) (root `pyproject.toml` with `[tool.uv.workspace] members = ["services/*", "packages/*"]`, one root `uv.lock`). verification depends on the shared `platform-auth` package (`[tool.uv.sources] platform-auth = { workspace = true }`) but the commands above are unchanged — `uv sync`, `uv run pytest`, `uv run python -m alembic` still work exactly as shown when run from this directory.
 
 The API is now running at `http://localhost:8003`. Interactive Swagger UI is at `http://localhost:8003/docs`; the machine-readable schema is at `http://localhost:8003/openapi.json`.
 
@@ -47,11 +47,15 @@ curl -sS -X POST http://localhost:8003/verification/request-code \
   -H "X-API-Key: dev-api-key-change-me" -H "Content-Type: application/json" \
   -d '{"subject": "person:42", "email": "alex@example.com"}'
 
-# Confirm it
+# Confirm it (replace the illustrative code with the one received by email)
 curl -sS -X POST http://localhost:8003/verification/confirm-code \
   -H "X-API-Key: dev-api-key-change-me" -H "Content-Type: application/json" \
   -d '{"subject": "person:42", "code": "123456"}'
 ```
+
+The default fake backend has no manual inbox and never logs codes. To complete
+this flow by email, configure a real backend; automated tests use a retained,
+injected sender (see [local setup](docs/CONTRIBUTING.md#local-setup)).
 
 **Ports:** this service runs on **8003** (team-tracking uses 8000, documentation-system 8001) and its Postgres container is exposed on **5434**.
 
@@ -61,18 +65,31 @@ curl -sS -X POST http://localhost:8003/verification/confirm-code \
 
 ## Auth model
 
-Auth is provided by the shared `platform_auth` package (`build_auth` in `src/api/auth.py`), configured **env-key-only**:
+Auth uses shared `platform_auth` with two supported credential paths:
 
-- Every request needs `X-API-Key`. The only accepted key is the shared bootstrap env key (`API_KEY`), which carries the `admin` scope. There is **no key-issuing CLI and no DB-backed keys** here — `NullApiKeyStore` (`src/storage/null_keys.py`) short-circuits all key lookups, so the `vf_<prefix>_<secret>` envelope is reserved but unused. The env key must therefore be a plain opaque string, not shaped like that envelope.
-- `require_scope("verification:write")` gates both verification endpoints. The scopes recognized are **`verification:write`** and **`admin`** (a wildcard that satisfies any check); the env key's `admin` scope covers both.
-- `/health` is unauthenticated.
-- `AuditLogMiddleware` (from `platform_auth`, logger `verification.audit`) logs one line per request with the resolved actor. The bootstrap key honors an `X-Actor` header for the audit actor; `dev:spoof` is disabled.
+- Scoped `vf_` keys come from `CONSUMER_KEYS` (a SecretStr JSON array of
+  `{name,prefix,key_hash,scopes}`). Store argon2 hashes, never plaintext keys in
+  that array. The gateway gets its own key scoped `verification:write`.
+- The existing bootstrap `API_KEY` still carries `admin`, preserving the bot flow.
+  It must be a plain opaque string, not a `vf_` envelope.
+- Both POSTs require `verification:write`; `/health` and API docs are unauthenticated.
+- Audit records the authenticated key's name, never codes or request bodies.
+  `dev:spoof` is disabled and `X-Actor` does not alter endpoint attribution.
+
+| Additional setting | Default | Purpose |
+|---|---|---|
+| `CONSUMER_KEYS` | Empty | Scoped private consumers; malformed JSON fails at boot. |
+
+See [key provisioning and rotation](docs/DEPLOYMENT.md#scoped-consumer-keys).
+There is no key table or dedicated key CLI. The existing verification state
+machine, including correct-code replay for Discord, is unchanged; the gateway
+adds single-use login redemption and eligibility checks around private HTTP calls.
 
 ## API at a glance
 
 | Method | Path | Scope | Description |
 |--------|------|-------|-------------|
-| POST | `/verification/request-code` | `verification:write` | Generate + email a one-time code for `{subject, email}`. **202 Accepted** on success |
+| POST | `/verification/request-code` | `verification:write` | Generate + email a one-time code for `{subject, email}`. **202 Accepted** on success; pre-send cooldown returns **429** with `Retry-After`. |
 | POST | `/verification/confirm-code` | `verification:write` | Verify `{subject, code}`; **200** → `{verified, subject, email}` |
 | GET | `/health` | — (none) | Liveness probe → `{"status": "ok"}` |
 
@@ -110,13 +127,16 @@ Two adapters implement the `VerificationStore` Protocol (`contracts/storage.py`)
 
 ### Migrations
 
-Schema is managed by Alembic (`migrations/`). Migration `001` creates `verification_codes` plus the email index. Apply locally with `uv run alembic upgrade head`. In production this runs automatically as the Railway **`preDeployCommand`** (`railway.json`) before each release — it is **not** run by the container `CMD`.
+Schema is managed by Alembic (`migrations/`). Migration `001` creates `verification_codes` plus the email index. Apply locally with `uv run python -m alembic upgrade head`. In production this runs automatically as the Railway **`preDeployCommand`** (`railway.json`) before each release — it is **not** run by the container `CMD`.
 
 ## Email providers
 
-The sender is chosen by `EMAIL_BACKEND` and wired in `src/api/deps.py` behind the `EmailSender` Protocol (`src/email/base.py`); any provider failure is normalized to `EmailSendError` → a clean 502.
+The sender is chosen by `EMAIL_BACKEND` and wired in `src/api/deps.py` behind the
+`EmailSender` Protocol (`src/email/base.py`). Failures normalized to
+`EmailSendError` return 502; some setup and transport exceptions currently escape
+as 500s (see [request-code errors](docs/API.md#errors)).
 
-- **`fake`** (default; `src/email/fake.py`) — captures messages in memory instead of sending. Used in tests and the dev playground; refused in non-`local` `VF_ENV`.
+- **`fake`** (default; `src/email/fake.py`) — captures messages in memory instead of sending. Tests inject a retained sender; the running service exposes no code inbox. Refused in non-`local` `VF_ENV`.
 - **`resend`** (`src/email/resend.py`) — Resend HTTP API (HTTPS, works on any Railway plan). Requires `RESEND_API_KEY` and `EMAIL_FROM`.
 - **`gmail`** (`src/email/gmail.py`) — Gmail API via a service account with domain-wide delegation, impersonating `GMAIL_SENDER`. Requires `GMAIL_SENDER` and `GMAIL_CREDENTIALS_JSON` (base64-encoded service-account JSON).
 
@@ -131,7 +151,7 @@ verification/
 ├── src/
 │   ├── api/                  FastAPI application
 │   │   ├── app.py            create_app(): verify_production_secrets, audit middleware, /health, router
-│   │   ├── auth.py           build_auth() over platform_auth: require_scope, env-key-only (envelope "vf_")
+│   │   ├── auth.py           build_auth() over platform_auth: require_scope, scoped + bootstrap (envelope "vf_")
 │   │   ├── deps.py           get_storage / get_email_sender / get_key_store wiring
 │   │   └── routers/
 │   │       └── verification.py   request-code + confirm-code endpoints
@@ -139,8 +159,7 @@ verification/
 │   ├── storage/              VerificationStore implementations
 │   │   ├── schema.py         verification_codes table (SQLAlchemy Core)
 │   │   ├── in_memory.py      InMemoryVerificationStore — tests
-│   │   ├── postgres.py       PostgresVerificationStore — production (atomic upsert + increment)
-│   │   └── null_keys.py      NullApiKeyStore — env-key-only auth (no DB keys)
+│   │   └── postgres.py       PostgresVerificationStore — production (atomic upsert + increment)
 │   │
 │   ├── email/                EmailSender implementations + registry
 │   │   ├── base.py           EmailSender Protocol + EmailSendError
@@ -177,7 +196,7 @@ Runs against `InMemoryVerificationStore`, injected into FastAPI via `app.depende
 
 ```bash
 docker compose up -d postgres
-uv run alembic upgrade head
+uv run python -m alembic upgrade head
 uv run pytest
 ```
 
@@ -209,3 +228,6 @@ One table (`verification_codes`), two endpoints plus `/health`, two storage adap
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — contributor orientation: why the service is shaped this way, boundaries, trade-offs
 - [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) — task walkthroughs and the pre-push checklist
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — deploy shape, variables, key provisioning, troubleshooting
+
+The shared telemetry pilot is opt-in through process environment variables.
+[Producer settings and collection runbook](../../docs/OBSERVABILITY-COLLECTION.md)

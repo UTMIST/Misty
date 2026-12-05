@@ -1,10 +1,11 @@
-import { Client, GatewayIntentBits } from 'discord.js';
+import { Client, GatewayIntentBits, Partials } from 'discord.js';
 import { loadConfig } from './config.js';
 import { createAppContext } from './context.js';
 import { commands } from './commands/index.js';
 import { startHealthServer } from './healthServer.js';
 import { wireDiscordClient } from './adapters/discord/index.js';
-import { makeAttachmentPoster, makeChannelNotifier } from './adapters/discord/meetingPosts.js';
+import { makeMeetingPosters, meetingRequestTransport } from './adapters/discord/meetingPosts.js';
+import { startMeetingDelivery } from './meeting/meetingDelivery.js';
 import { makeSubtitleAdapter } from './adapters/discord/subtitles.js';
 import { runtimeMode } from './runtimeMode.js';
 
@@ -31,30 +32,32 @@ async function main() {
     }
   }
   const config = loadConfig();
-  // Inject the Discord attachment poster here (not inside context.js) so
-  // context.js stays surface-agnostic — index.js is one of the few modules
-  // allowed to import from adapters/discord/.
-  const appContext = createAppContext(config, {
-    poster: makeAttachmentPoster(),
-    notify: makeChannelNotifier(),
-    subtitleAdapter: makeSubtitleAdapter(),
-  });
-
+  let client;
   if (enableDiscord) {
     // MessageContent is required to pass full helper-thread history to the LLM.
     // Discord always exposes content for direct mentions, but otherwise sends
     // an empty string unless this privileged intent is enabled both here and in
     // the application's Developer Portal settings.
-    const client = new Client({
+    client = new Client({
+      rest: { makeRequest: meetingRequestTransport() },
       intents: [
         GatewayIntentBits.Guilds,
         GatewayIntentBits.GuildMessages,
         GatewayIntentBits.MessageContent,
+        GatewayIntentBits.DirectMessages,
         GatewayIntentBits.GuildVoiceStates,
       ],
+      partials: [Partials.Channel],
     });
+  }
+  const appContext = createAppContext(config, {
+    ...makeMeetingPosters(client),
+    subtitleAdapter: client ? makeSubtitleAdapter() : undefined,
+  });
+  if (client) {
     wireDiscordClient(client, { commands, appContext });
     client.once('clientReady', (c) => console.log(`Bot ready as ${c.user.tag}`));
+    client.once('clientReady', () => startMeetingDelivery(appContext.meetingDelivery));
     await startHealthServer(client, process.env.PORT || 3002);
     await client.login(config.discordToken).catch((err) => {
       console.error('Discord login failed:', err.message);

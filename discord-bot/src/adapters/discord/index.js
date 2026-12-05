@@ -7,15 +7,41 @@ import {
   resolveEphemeral,
   safeReply,
 } from './interactions.js';
-import { startsWithBotMention, isReplyToBotInOwnedThread, handleMention } from './mentions.js';
+import {
+  startsWithBotMention,
+  isReplyToBotInOwnedThread,
+  isDirectMessage,
+  handleMention,
+  handleDirectMessage,
+} from './mentions.js';
 import { handleRecordInteraction } from './recording.js';
+import { handleQnaInteraction } from './qna.js';
+import { handleHelperActionInteraction } from './helperActions.js';
 import { createAutoStop, createMeetingPrompt } from './voice.js';
 
 // Discord event wiring. Conversion, mentions, recording, and voice events live
 // in sibling modules; the application router and commands stay surface-neutral.
 
 export function wireDiscordClient(client, { commands, appContext }) {
+  const dmRequestTails = new Map();
+  function enqueueDm(userId, request) {
+    const previous = dmRequestTails.get(userId) ?? Promise.resolve();
+    const current = previous.then(request, request);
+    dmRequestTails.set(userId, current);
+    return current.finally(() => {
+      if (dmRequestTails.get(userId) === current) dmRequestTails.delete(userId);
+    });
+  }
+
   client.on('interactionCreate', async (interaction) => {
+    if (interaction.isButton?.() && interaction.customId?.startsWith('helper:')) {
+      try {
+        await handleHelperActionInteraction(interaction, appContext);
+      } catch {
+        console.error('Could not deliver private helper action');
+      }
+      return;
+    }
     // Autocomplete interactions are a separate path: they CANNOT be deferred and
     // must respond within 3s. Best-effort — dispatchAutocomplete never throws.
     if (interaction.isAutocomplete()) {
@@ -33,6 +59,15 @@ export function wireDiscordClient(client, { commands, appContext }) {
     }
 
     if (!interaction.isChatInputCommand()) return;
+
+    if (interaction.commandName === 'qna' && commands.has('qna')) {
+      try {
+        await handleQnaInteraction(interaction, appContext);
+      } catch {
+        console.error('Could not deliver private /qna reply');
+      }
+      return;
+    }
 
     // `/record` is a dedicated adapter path (live voice I/O has no neutral
     // equivalent) — intercept it BEFORE the neutral dispatch below so the
@@ -79,6 +114,12 @@ export function wireDiscordClient(client, { commands, appContext }) {
       if (message.author?.bot) return;
       const botId = client.user?.id;
       if (!botId) return;
+      if (isDirectMessage(message)) {
+        await enqueueDm(message.author.id, () =>
+          handleDirectMessage(message, { appContext, botId }),
+        );
+        return;
+      }
       const isMention = startsWithBotMention(message.content, botId);
       if (!isMention && !(await isReplyToBotInOwnedThread(message, botId))) return;
       await handleMention(message, { appContext, botId });
@@ -99,8 +140,8 @@ export function wireDiscordClient(client, { commands, appContext }) {
   });
   client.on('voiceStateUpdate', (oldState, newState) => {
     try {
-      // Track bot moves before auto-stop counts occupants. The voice connection
-      // follows Discord's move, so the session must follow it too.
+      // Handle moves before auto-stop counts occupants. Saved recordings end
+      // for their original audience; PDF-only recordings follow the move.
       const botId = client.user?.id;
       if (
         botId &&
@@ -108,11 +149,14 @@ export function wireDiscordClient(client, { commands, appContext }) {
         newState.channelId &&
         newState.channelId !== oldState?.channelId
       ) {
-        const channel =
-          newState.channel ?? newState.guild?.channels?.cache?.get(newState.channelId);
-        if (channel) {
-          appContext.meetingSurface?.updateVoiceChannel?.(newState.guild.id, channel);
-        }
+        const channel = newState.channel ??
+          newState.guild.channels?.cache?.get(newState.channelId) ?? {
+            id: newState.channelId,
+            guild: newState.guild,
+          };
+        Promise.resolve(
+          appContext.meetingSurface?.updateVoiceChannel?.(newState.guild.id, channel),
+        ).catch(() => console.error('Could not finish recording after voice channel move'));
       }
       onVoiceStateUpdate(oldState, newState);
       onMeetingPrompt(oldState, newState);

@@ -1,9 +1,11 @@
+import { createGithubLinkPreview } from './githubLinkPreview.js';
 import Fastify from 'fastify';
 import fastifyStatic from '@fastify/static';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { dispatch } from '../router.js';
 import { answerHelperTurns, resolveHelperCaller } from '../helperFlow.js';
+import { meetingDeliveryScenarios, previewMeetingDelivery } from './meetingDeliveryPreview.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -15,12 +17,41 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
  */
 export async function buildServer({ commands, appContext, onReset }) {
   const server = Fastify({ logger: false });
+  const webContext = { ...appContext, githubLinks: createGithubLinkPreview() };
   let helperTurns = [];
+  const dmHistory = new Map();
+  const dmRequestTails = new Map();
+  let dmGeneration = 0;
+
+  function enqueueDmRequest(discordId, request) {
+    const previous = dmRequestTails.get(discordId) ?? Promise.resolve();
+    const current = previous.then(request, request);
+    dmRequestTails.set(discordId, current);
+    return current.finally(() => {
+      if (dmRequestTails.get(discordId) === current) dmRequestTails.delete(discordId);
+    });
+  }
 
   await server.register(fastifyStatic, {
     root: path.join(__dirname, 'public'),
     prefix: '/',
   });
+
+  // Synthetic scenarios only: never send to Discord or call a backend service.
+  server.post(
+    '/api/meeting-delivery/preview',
+    {
+      schema: {
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['scenario'],
+          properties: { scenario: { type: 'string', enum: meetingDeliveryScenarios } },
+        },
+      },
+    },
+    async (req) => previewMeetingDelivery(req.body.scenario),
+  );
 
   server.get('/api/commands', async () => {
     return Array.from(commands.values()).map((c) => ({
@@ -63,8 +94,11 @@ export async function buildServer({ commands, appContext, onReset }) {
       reply.code(501);
       return { error: 'reset not available' };
     }
-    await onReset();
     helperTurns = [];
+    dmHistory.clear();
+    dmGeneration += 1;
+    await onReset();
+    Object.assign(webContext, appContext, { githubLinks: createGithubLinkPreview() });
     return { ok: true };
   });
 
@@ -114,6 +148,37 @@ export async function buildServer({ commands, appContext, onReset }) {
     return { ok: true };
   });
 
+  server.post('/api/helper/dm', async (req, reply) => {
+    const { actingAs, content } = req.body ?? {};
+    if (typeof actingAs !== 'string' || !actingAs.trim()) {
+      reply.code(400);
+      return { error: 'actingAs is required' };
+    }
+    if (typeof content !== 'string' || !content.trim()) {
+      reply.code(400);
+      return { error: 'content is required' };
+    }
+    return enqueueDmRequest(actingAs, async () => {
+      const caller = await resolveHelperCaller(appContext, actingAs);
+      if (!caller.ok) return { content: caller.content, ephemeral: true };
+      const generation = dmGeneration;
+      const turns = [
+        ...(dmHistory.get(actingAs) ?? []),
+        {
+          role: 'user',
+          text: content.trim(),
+          authorId: actingAs,
+          authorName: caller.principal.person.display_name,
+        },
+      ];
+      const answer = await answerHelperTurns(appContext, turns, caller.principal);
+      if (generation === dmGeneration) {
+        dmHistory.set(actingAs, [...turns, { role: 'assistant', text: answer }]);
+      }
+      return { content: answer, ephemeral: false };
+    });
+  });
+
   server.post('/api/commands/:name/run', async (req, reply) => {
     const command = commands.get(req.params.name);
     if (!command) {
@@ -141,6 +206,9 @@ export async function buildServer({ commands, appContext, onReset }) {
       }
     }
 
+    // Playground has no Discord channel; use fixed snowflakes (overridable) so
+    // /channel-access can exercise the #238 API against the scratch directory.
+    const { guildId, channelId } = req.body ?? {};
     const intent = {
       surface: 'web',
       commandName: command.name,
@@ -148,8 +216,13 @@ export async function buildServer({ commands, appContext, onReset }) {
       subcommand,
       discordUserId: String(actingAs),
       discordHandle: `spoof-${actingAs}`,
+      discordGuildId:
+        typeof guildId === 'string' && guildId.trim() ? guildId.trim() : '111111111111111111',
+      discordChannelId:
+        typeof channelId === 'string' && channelId.trim() ? channelId.trim() : '222222222222222222',
+      channelUsedParent: false,
     };
-    const payload = await dispatch(intent, { commands, appContext });
+    const payload = await dispatch(intent, { commands, appContext: webContext });
     return payload ?? {};
   });
 

@@ -5,7 +5,7 @@ team with mixed FastAPI/Postgres experience: if a step feels obvious, skip it; i
 doesn't, it's spelled out.
 
 Read [`ARCHITECTURE.md`](ARCHITECTURE.md) first — the walkthroughs below assume you know
-the three Protocol boundaries.
+the Protocol boundaries.
 
 ## Conventions (read once)
 
@@ -28,7 +28,7 @@ the three Protocol boundaries.
 cd services/documentation-system
 
 uv sync --extra dev
-docker compose up -d postgres      # only needed for the Postgres test suite / running the server
+docker compose up -d postgres      # retained database for running the local server
 ```
 
 > Note: the repo is a uv workspace (one root `pyproject.toml`, one root `uv.lock` shared with `packages/auth` and team-tracking). documentation-system depends on the shared `platform-auth` package via `[tool.uv.sources] platform-auth = { workspace = true }`, but `uv sync`/`uv run` from this directory work exactly as shown above.
@@ -61,32 +61,39 @@ Endpoints live in `src/api/routers/` (`docs.py`, `sources.py`), grouped by resou
 
 ## Add a new Fetcher
 
-Goal: give an auth-gated source (e.g. Notion) a real content snapshot.
+Goal: give a source without a fetcher (e.g. YouTube) full text for retrieval and a preview.
 
 1. **Implement the `Fetcher` Protocol** — a class with
    `def fetch(self, url: str) -> FetchResult`. Put it in `src/fetch/<source>.py`. Return a
-   `FetchResult(title=…, content_snapshot=…)`; raise `FetchError` on any retrieval/parse
-   failure (never return a half-broken result). Use a timeout on network calls — see
-   `WebFetcher` for the httpx pattern.
+   `FetchResult(title=title, content=text, content_snapshot=text[:2000])` when text is
+   extracted. `content` is the full extracted text; the snapshot is only a bounded preview
+   and cannot supply searchable content by itself. Return `None` for both content fields
+   when nothing is extracted; follow the [Fetcher contract](../contracts/fetcher.py).
+   Raise `FetchError` on any retrieval/parse failure (never return a half-broken result).
+   Use a timeout on network calls — see `WebFetcher` for the httpx pattern.
 2. **Register it by `source_id`** in `default_registry()` (`src/fetch/registry.py`):
    ```python
-   return FetcherRegistry({
+   mapping: dict[str, Fetcher] = {
        "web": WebFetcher(),
-       "github": GithubFetcher(),
-       "notion": NotionFetcher(),   # new
-   })
+       "youtube": YouTubeFetcher(),   # new
+   }
    ```
+   Extend the existing mapping; keep its Google/GitHub connector entries.
    The key **must** equal the source's `id` — that's how `fetch_for` finds it.
 3. **Enable fetching for that source.** Flip `content_fetch_enabled` to `true` for the
    source. That's a data change in the `sources` table, so write a migration that updates
    the seeded row (see below). Ingest only attempts a fetch when the source's
    `content_fetch_enabled` is true *and* a fetcher is registered.
-4. **Handle auth.** If the source `requires_auth`, your fetcher needs credentials. There's
-   no fetcher-specific config wired in v1 — add a setting to `src/config.py` (and document
-   it in [`DEPLOYMENT.md`](DEPLOYMENT.md)) and thread it through `default_registry()`.
+4. **Handle auth at the owning boundary.** Google and GitHub fetchers already use
+   `CONNECTORS_BASE_URL` / `CONNECTORS_API_KEY`; provider credentials belong to
+   connectors. Follow that path for another connector-backed source. If a new
+   in-process fetcher needs a credential, add a `SecretStr` setting in `src/config.py`,
+   `.env.example`, the README and [`DEPLOYMENT.md`](DEPLOYMENT.md), then unwrap it
+   only when wiring the fetcher in `default_registry()`.
 5. **Test** in `tests/test_fetchers.py`: parse-a-known-page, and the `FetchError` path.
    Fetchers accept an injected httpx client, so tests pass a fake instead of hitting the
-   network.
+   network. Add an ingest test asserting the full extracted text reaches `doc_content`,
+   not just the response snapshot, so retrieval has text to index.
 
 ---
 
@@ -118,18 +125,21 @@ probably introduced a divergence.
 Schema and seed data changes go through Alembic (`migrations/versions/`). Migrations are
 numbered sequentially (`001`, `002`, …) and chained by `down_revision`.
 
-1. Create `migrations/versions/003_<short_name>.py`. Set `revision = "003"` and
-   `down_revision = "002"` (the current head). Copy the header/imports from an existing
-   migration.
-2. Write `upgrade()` and a real `downgrade()` — every migration must be reversible. Use
+1. Inspect `migrations/versions/` and run `uv run python -m alembic heads` to find the current
+   head. Choose the next unused sequential revision ID, create
+   `migrations/versions/<revision>_<short_name>.py`, and set `revision` to that ID
+   and `down_revision` to the head you inspected. Copy an existing migration's
+   header/imports, replacing its revision, parent, and date.
+2. Write `upgrade()` and a real `downgrade()` following the
+   [migration rollback rules and explicit retirement exceptions](../../../AGENTS.md#migrations). Use
    `op.create_table`, `op.add_column`, `op.bulk_insert`, `op.execute(sa.text(...))`, etc.
    Migration `002` is a good template for seed-data changes.
 3. **Keep `src/storage/schema.py` in sync.** The Core table definitions there must match
    the post-migration schema — the Postgres adapter and the migrations share that shape.
 4. Apply and verify:
    ```bash
-   uv run alembic upgrade head
-   uv run alembic downgrade -1 && uv run alembic upgrade head   # prove downgrade works
+   uv run python -m alembic upgrade head
+   uv run python -m alembic downgrade -1 && uv run python -m alembic upgrade head   # prove downgrade works
    ```
 
 ---
@@ -142,24 +152,18 @@ Two modes:
 
 ```bash
 uv run pytest --ignore=tests/test_postgres_adapter.py -q
-# 59 passed
 ```
 
 Uses `InMemoryStorageAdapter` injected via `dependency_overrides`, plus fakes for the
 `Fetcher` and `DirectoryClient`. Runs in well under a second. This is the suite you run on
 every change.
 
-**Full (adds Postgres integration):**
-
-```bash
-docker compose up -d postgres
-RUN_PG_TESTS=1 uv run pytest -q
-```
-
-`tests/test_postgres_adapter.py` runs the same behavioral assertions against a live
-database and is gated behind `RUN_PG_TESTS=1` — without the flag it's skipped (running the
-whole suite without the flag reports **59 passed, 7 skipped**). Run this before any change
-that touches `postgres.py`, `schema.py`, or a migration.
+**Full (adds Postgres integration):** follow the
+[disposable Postgres procedure](TESTING.md#disposable-postgres-suite).
+It creates an isolated cluster, applies migrations, enables both database-test
+flags and cleans up afterward. The suite truncates tables and reverses
+migrations; never point it at the retained Compose database. Run it before
+changes to `postgres.py`, `schema.py`, or migrations.
 
 ## Lint
 

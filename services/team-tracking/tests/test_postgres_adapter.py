@@ -1,12 +1,16 @@
+import contextlib
+import logging
 import threading
 from datetime import date
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 
+from person_search_contract import check_person_search_contract
 from contracts.types import (
+    PendingGroupChange,
     PersonCreate,
     PersonIdentifierCreate,
     PersonIdentifierUpdate,
@@ -29,6 +33,10 @@ def test_readiness_query(adapter):
     assert adapter.is_ready() is True
 
 
+def test_person_search_contract(adapter):
+    check_person_search_contract(adapter)
+
+
 def test_create_and_get_person(adapter):
     p = adapter.create_person(
         PersonCreate(display_name="Alex", primary_email="alex@utmist.ca"),
@@ -38,6 +46,53 @@ def test_create_and_get_person(adapter):
     assert fetched is not None
     assert fetched.display_name == "Alex"
     assert fetched.primary_email == "alex@utmist.ca"
+
+
+def test_email_lookup_http_privacy_on_postgres(adapter, clean_db, monkeypatch, caplog, capsys):
+    from fastapi.testclient import TestClient
+
+    from src.api.app import create_app
+    from src.api.deps import _default_engine
+    from src.config import get_settings
+
+    canary = f"lookup-{uuid4().hex}@example.invalid"
+    missing = f"absent-{uuid4().hex}@example.invalid"
+    adapter.create_person(PersonCreate(display_name="Fixture", primary_email=canary), actor="seed")
+    monkeypatch.setenv("API_KEY", "test-key")
+    monkeypatch.setenv("PGOPTIONS", "-c lock_timeout=250ms")
+    get_settings.cache_clear()
+    _default_engine.cache_clear()
+    caplog.clear()
+    capsys.readouterr()
+    try:
+        with (
+            caplog.at_level(logging.DEBUG, logger="sqlalchemy.engine"),
+            TestClient(create_app(), headers={"X-API-Key": "test-key"}) as client,
+        ):
+
+            def lookup(**body):
+                return client.post("/people/by-email", json=body)
+
+            found = lookup(email=canary)
+            assert found.status_code == 200 and found.json()["primary_email"] == canary
+            absent = lookup(email=missing)
+            invalid = lookup(email=canary, **{missing: canary})
+            # Another connection holds the table while the real lookup binds the address.
+            with clean_db.begin() as blocker:
+                blocker.execute(text("LOCK TABLE people IN ACCESS EXCLUSIVE MODE"))
+                failed = lookup(email=canary)
+            assert (absent.status_code, invalid.status_code, failed.status_code) == (404, 422, 503)
+            assert failed.json() == {"detail": "lookup unavailable"}
+            assert lookup(email=canary).status_code == 200
+        output = capsys.readouterr()
+        assert "SELECT people." in caplog.text
+        assert "team_tracking.audit" in caplog.text or '"/people/by-email"' in output.out
+        for address in (canary, missing):
+            assert address not in caplog.text + output.out + output.err
+            assert address not in absent.text + invalid.text + failed.text
+    finally:
+        _default_engine().dispose()
+        _default_engine.cache_clear()
 
 
 def test_email_uniqueness_case_insensitive(adapter):
@@ -398,7 +453,7 @@ def test_revoke_and_touch_pg(adapter):
 
 
 def test_pg_provider_seed_present(adapter):
-    assert {p.id for p in adapter.list_providers()} >= {"discord", "github", "notion", "uoft_email"}
+    assert {p.id for p in adapter.list_providers()} == {"discord", "github", "uoft_email", "email"}
     assert adapter.get_provider("discord").label == "Discord"
 
 
@@ -607,6 +662,36 @@ def test_pg_concurrent_overlapping_replaces_and_clears(adapter, attempt):
     assert final in ([], sorted(sets[0]), sorted(sets[1]))
 
 
+@pytest.mark.parametrize("attempt", range(5))
+def test_pg_concurrent_appends_accumulate(adapter, attempt):
+    """Serialized appends under the channel lock must keep every addition."""
+    a, b, c = (adapter.create_team(TeamCreate(slug=s, label="T"), actor="t") for s in "abc")
+    adapter.replace_channel_teams("1", "2", [a.id], actor="bot")
+    _race(
+        8,
+        lambda i: adapter.append_channel_teams("1", "2", [[b.id], [c.id]][i % 2], actor="bot"),
+    )
+    assert adapter.get_channel_teams("1", "2").team_ids == sorted([a.id, b.id, c.id])
+
+
+@pytest.mark.parametrize("attempt", range(5))
+def test_pg_concurrent_append_and_clear_never_restores_stale(adapter, attempt):
+    """Append must not resurrect teams that a concurrent clear removed."""
+    a, b = (adapter.create_team(TeamCreate(slug=s, label="T"), actor="t") for s in "ab")
+    adapter.replace_channel_teams("1", "2", [a.id], actor="bot")
+
+    def op(i):
+        if i % 2 == 0:
+            adapter.append_channel_teams("1", "2", [b.id], actor="bot")
+        else:
+            adapter.clear_channel_teams("1", "2")
+
+    _race(8, op)
+    final = adapter.get_channel_teams("1", "2").team_ids
+    # clear-last → []; append-after-clear → [b]; append-then-more-appends → [a,b]
+    assert final in ([], [b.id], sorted([a.id, b.id]))
+
+
 def test_pg_channel_teams_rejects_inactive_and_keeps_config(adapter):
     a = adapter.create_team(TeamCreate(slug="a", label="A"), actor="t")
     b = adapter.create_team(TeamCreate(slug="b", label="B"), actor="t")
@@ -616,3 +701,192 @@ def test_pg_channel_teams_rejects_inactive_and_keeps_config(adapter):
         with pytest.raises(ValueError, match="unknown_or_inactive_team"):
             adapter.replace_channel_teams("1", "2", [a.id, bad], actor="bot")
     assert adapter.get_channel_teams("1", "2").team_ids == [a.id]
+
+
+def test_pg_team_google_group_upsert(adapter):
+    team = adapter.create_team(TeamCreate(slug="a", label="A"), actor="t")
+    assert adapter.get_team_google_group(team.id) is None
+    first = adapter.put_team_google_group(
+        team.id,
+        group_email="a@x.ca",
+        group_name=None,
+        status="failed",
+        last_error="boom",
+        last_synced_at=None,
+        actor="first",
+        pending_changes=[
+            PendingGroupChange(action="add", email="ada@x.ca", operation_name="operations/add")
+        ],
+    )
+    assert adapter.get_team_google_group(team.id).pending_changes == first.pending_changes
+    assert adapter.list_team_google_groups()[0].pending_changes == first.pending_changes
+    second = adapter.put_team_google_group(
+        team.id,
+        group_email="a@x.ca",
+        group_name="groups/1",
+        status="synced",
+        last_error=None,
+        last_synced_at=first.updated_at,
+        actor="second",
+    )
+    assert (second.created_by, second.updated_by) == ("first", "second")
+    assert second.group_name == "groups/1" and second.last_error is None
+    assert second.pending_changes == []
+    assert adapter.list_team_google_groups() == [second]
+    with pytest.raises(ValueError, match="team_id not found"):
+        adapter.put_team_google_group(
+            uuid4(),
+            group_email="b@x.ca",
+            group_name=None,
+            status="failed",
+            last_error=None,
+            last_synced_at=None,
+            actor="t",
+        )
+
+
+def test_pg_pending_add_survives_a_new_adapter_and_provider(clean_db):
+    from test_google_groups import FakeResponse, _provider
+
+    from src.google_groups import sync_team, synced_groups_containing, synced_team_for_group
+
+    storage = PostgresStorageAdapter(clean_db)
+    team = storage.create_team(TeamCreate(slug="ml", label="ML"), actor="t")
+    person = storage.create_person(
+        PersonCreate(display_name="Ada", primary_email="ada@x"), actor="t"
+    )
+    membership = storage.create_membership(
+        TeamMembershipCreate(person_id=person.id, team_id=team.id), actor="t"
+    )
+    provider, _ = _provider(
+        FakeResponse(200, {"done": True, "response": {"name": "groups/abc"}}),
+        FakeResponse(200, {}),
+        FakeResponse(200, {"name": "operations/add-ada", "done": False}),
+    )
+    pending = sync_team(storage, provider, team.id, actor="cli")
+
+    # No Python object from the old sync carries the pending write forward.
+    engine = create_engine(clean_db.url, future=True)
+    try:
+        fresh = PostgresStorageAdapter(engine)
+        fresh.end_membership(membership.id, date.today(), actor="api")
+        provider, _ = _provider(FakeResponse(200, {}))
+        waiting = sync_team(fresh, provider, team.id, actor="api")
+        assert waiting.status == "failed" and waiting.pending_changes == pending.pending_changes
+        assert synced_team_for_group(fresh, waiting.group_email) is None
+        assert synced_groups_containing(fresh, provider, person) == []
+
+        member = {
+            "name": "groups/abc/memberships/ada",
+            "preferredMemberKey": {"id": "ada@x"},
+            "roles": [{"name": "MEMBER"}],
+        }
+        provider, session = _provider(
+            FakeResponse(200, {"memberships": [member]}),
+            FakeResponse(200, {"done": True}),
+        )
+        result = sync_team(fresh, provider, team.id, actor="api")
+        assert result.status == "synced" and result.pending_changes == []
+        assert session.calls[-1][0] == "DELETE"
+        assert storage.get_team_google_group(team.id) == result
+    finally:
+        engine.dispose()
+
+
+def test_pg_stale_sync_in_another_process_cannot_readd_a_revoked_member(clean_db, monkeypatch):
+    """A CLI run pauses before adding Ada; meanwhile the API ends her membership
+    and syncs. Two engines and no in-process lock stand in for two processes,
+    so only the Postgres advisory lock can keep the API sync waiting."""
+    from test_google_groups import FakeGroups
+
+    from src import google_groups
+
+    monkeypatch.setattr(google_groups, "_lock", contextlib.nullcontext())
+
+    class PausingGroups(FakeGroups):
+        def __init__(self):
+            super().__init__()
+            self.paused, self.resume = threading.Event(), threading.Event()
+
+        def add_member(self, group_name, email):
+            if not self.resume.is_set():
+                self.paused.set()
+                assert self.resume.wait(10)
+            super().add_member(group_name, email)
+
+    cli = PostgresStorageAdapter(clean_db)
+    api = PostgresStorageAdapter(create_engine(clean_db.url, future=True))
+    groups = PausingGroups()
+    team = api.create_team(TeamCreate(slug="ml", label="ML"), actor="t")
+    google_groups.sync_team(api, groups, team.id, actor="api")  # create the group
+    ada = api.create_person(PersonCreate(display_name="Ada", primary_email="ada@x.ca"), actor="t")
+    m = api.create_membership(TeamMembershipCreate(person_id=ada.id, team_id=team.id), actor="t")
+
+    stale = threading.Thread(
+        target=google_groups.sync_team, args=(cli, groups, team.id), kwargs={"actor": "cli"}
+    )
+    stale.start()
+    assert groups.paused.wait(10)
+    api.end_membership(m.id, date.today(), actor="t")
+    fresh = threading.Thread(
+        target=google_groups.sync_team, args=(api, groups, team.id), kwargs={"actor": "api"}
+    )
+    fresh.start()
+    fresh.join(0.5)
+    assert fresh.is_alive(), "API sync must wait for the in-flight CLI sync"
+
+    groups.resume.set()
+    stale.join(10)
+    fresh.join(10)
+    state = api.get_team_google_group(team.id)
+    assert groups.members[state.group_name] == {}
+    assert (state.status, state.updated_by) == ("synced", "api")
+
+
+def test_pg_rejected_additions_are_bound_to_the_writing_sync(clean_db):
+    from test_google_groups import FakeGroups, _member, _team
+    from contracts.groups import MembershipIdentityRejected
+    from src.google_groups import sync_team, synced_groups_containing
+
+    storage = PostgresStorageAdapter(clean_db)
+    team = _team(storage)
+    confirmed = _member(storage, team, "confirmed@example.test")
+    groups = FakeGroups()
+    sync_team(storage, groups, team.id, actor="initial")
+    missing = _member(storage, team, "missing@outlook.com")
+
+    def reject(name, email):
+        assert email == missing.primary_email
+        raise MembershipIdentityRejected("definite rejection")
+
+    groups.add_member = reject
+    state = sync_team(storage, groups, team.id, actor="test")
+    fresh = PostgresStorageAdapter(clean_db)
+    assert fresh.get_team_google_group(team.id) == state
+    assert [
+        g.team_id
+        for g in synced_groups_containing(fresh, groups, confirmed, include_individual=True)
+    ] == [team.id]
+
+    # An older API or cron writer only knows the pre-012 columns.
+    with clean_db.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE team_google_groups SET updated_at = updated_at + interval '1 second', last_error = 'list failed' WHERE team_id = :id"
+            ),
+            {"id": team.id},
+        )
+    assert not fresh.get_team_google_group(team.id).permits_individual_lookup
+    assert synced_groups_containing(fresh, groups, confirmed, include_individual=True) == []
+
+
+def test_github_mapping_contract(adapter):
+    from github_mapping_contract import check_github_mapping_contract
+
+    check_github_mapping_contract(adapter)
+
+
+def test_verified_github_identity_contract(adapter):
+    from github_identity_contract import check_github_identity_contract
+
+    check_github_identity_contract(adapter)

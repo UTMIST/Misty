@@ -263,7 +263,9 @@ export function createSubtitles({
       }
     },
     connectionLost() {
-      return close(true);
+      // A terminal event already started the Discord drain; a later transport
+      // failure cannot change which chunks the service delivered.
+      return closing ? done : close(true);
     },
     async finish() {
       // One total deadline, including completion wait and Discord cleanup.

@@ -6,7 +6,10 @@ import {
   renderRenameTeamResult,
   renderAddMemberResult,
   renderRemoveMemberResult,
+  renderUpdateMemberResult,
   renderRosterResult,
+  renderGoogleGroupStatusResult,
+  renderGoogleGroupSyncResult,
 } from '../messages/team.js';
 
 const ROLE_CHOICES = [
@@ -122,8 +125,11 @@ export default defineCommand({
       async handler({ options, principal, ctx }) {
         const caller = principal?.person;
         const args = {
-          discordSnowflake: options.user.id,
+          ...(options.user.personId
+            ? { personId: options.user.personId }
+            : { discordSnowflake: options.user.id }),
           teamSlug: options.team,
+          ...(options.teamId && { teamId: options.teamId }),
         };
         if (options.role !== null && options.role !== undefined) args.roleKindId = options.role;
         if (options.team_admin !== null && options.team_admin !== undefined) {
@@ -150,10 +156,63 @@ export default defineCommand({
       async handler({ options, principal, ctx }) {
         const caller = principal?.person;
         const result = await ctx.teamService.removeMember(
-          { discordSnowflake: options.user.id, teamSlug: options.team },
+          {
+            ...(options.user.personId
+              ? { personId: options.user.personId }
+              : { discordSnowflake: options.user.id }),
+            teamSlug: options.team,
+            ...(options.teamId && { teamId: options.teamId }),
+          },
           { caller },
         );
         return renderRemoveMemberResult(result);
+      },
+    },
+    {
+      name: 'update',
+      description: 'Update an existing team role or team-admin flag (admin)',
+      auth: 'admin',
+      options: [
+        { name: 'user', type: 'user', required: true, description: 'Discord user' },
+        {
+          name: 'team',
+          type: 'string',
+          required: true,
+          description: 'Team slug',
+          autocomplete: allTeamsAutocomplete,
+        },
+        {
+          name: 'role',
+          type: 'string',
+          required: false,
+          description: 'New team role (not global access)',
+          choices: ROLE_CHOICES,
+        },
+        {
+          name: 'team_admin',
+          type: 'boolean',
+          required: false,
+          description: 'New team-admin flag (not global admin)',
+        },
+      ],
+      async handler({ options, ctx }) {
+        const result = await ctx.teamService.updateMember({
+          personId: options.user.personId,
+          discordSnowflake: options.user.id,
+          teamSlug: options.team,
+          teamId: options.teamId,
+          roleKindId: options.role ?? undefined,
+          isTeamAdmin: options.team_admin ?? undefined,
+          expectedMembership: options.expectedMembership,
+          beforeWrite: options.beforeMembershipWrite,
+        });
+        if (options.expectedMembership && result.outcome === 'UPDATE_UNCERTAIN') {
+          throw new Error(
+            'Membership update result is uncertain. Check current state before asking again.',
+          );
+        }
+        if (result.membership) options.onMembershipUpdated?.(result.membership);
+        return renderUpdateMemberResult(result);
       },
     },
     {
@@ -177,6 +236,50 @@ export default defineCommand({
         if (options.as_of !== null && options.as_of !== undefined) args.asOf = options.as_of;
         const result = await ctx.teamService.getRoster(args, { caller });
         return renderRosterResult(result);
+      },
+    },
+    {
+      name: 'google-status',
+      description: "Show a team's Google Group sync status (admin)",
+      auth: 'admin',
+      options: [
+        {
+          name: 'team',
+          type: 'string',
+          required: true,
+          description: 'Team slug',
+          autocomplete: allTeamsAutocomplete,
+        },
+      ],
+      async handler({ options, principal, ctx }) {
+        const caller = principal?.person;
+        const result = await ctx.teamService.getGoogleGroupStatus(
+          { teamSlug: options.team },
+          { caller },
+        );
+        return renderGoogleGroupStatusResult(result);
+      },
+    },
+    {
+      name: 'google-sync',
+      description: 'Retry Google Group sync and automatic settings (admin)',
+      auth: 'admin',
+      options: [
+        {
+          name: 'team',
+          type: 'string',
+          required: true,
+          description: 'Team slug',
+          autocomplete: allTeamsAutocomplete,
+        },
+      ],
+      async handler({ options, principal, ctx }) {
+        const caller = principal?.person;
+        const result = await ctx.teamService.syncGoogleGroup(
+          { teamSlug: options.team },
+          { caller },
+        );
+        return renderGoogleGroupSyncResult(result);
       },
     },
   ],

@@ -27,7 +27,9 @@ import base64
 import logging
 import threading
 
-from src.contracts import Segment, StopResponse
+from platform_auth.telemetry import span
+
+from src.contracts import AudioDrain, QnaResponse, Segment, StopResponse
 from src.pipeline.transcript import assemble_transcript
 
 _logger = logging.getLogger("meeting.audit")
@@ -53,6 +55,10 @@ AUDIO_DRAIN_TIMEOUT_S = 5.0
 
 class SessionAlreadyExistsError(ValueError):
     """Raised by ``SessionRegistry.create`` when the session_id is already active."""
+
+
+class MeetingNotActiveError(ValueError):
+    """A new question cannot be accepted once finalization has begun."""
 
 
 def words_to_segments(
@@ -248,6 +254,7 @@ class MeetingSession:
         self._deps = deps
         self._on_finalize = on_finalize
         self._started_at = deps["now"]()
+        self._stop_task = None
         self._speakers: dict[str, _SpeakerBuffer] = {}
         # Guards all reads/mutations of self._speakers (dict shape) and of any
         # individual buffer's mutable state (display_name, anchors,
@@ -271,6 +278,9 @@ class MeetingSession:
         except RuntimeError:
             self._loop = None
         self._finalized = False
+        # Separate from _stopping: the audio tail must still be accepted while
+        # stop waits for end-of-audio, but new questions must already be refused.
+        self._stop_requested = False
         # Set the instant finalization begins. stop() snapshots the buffers and
         # then awaits transcription + report building, during which the WS
         # ingest loop is still live (the bot only closes the socket after /stop
@@ -285,6 +295,7 @@ class MeetingSession:
         # off the transcript. The socket delivers in order, so the signal
         # arriving means all prior audio has already been fed.
         self._audio_complete = asyncio.Event()
+        self._audio_end_reason: AudioDrain = "unknown"
         # Every path that discards audio increments one of these. They are
         # reported as a single line at stop, because "words went missing" with
         # nothing in the logs is how most of this service's bugs reached
@@ -373,15 +384,6 @@ class MeetingSession:
             buf = self._speakers.get(speaker_id)
             if buf is None:
                 stream = self._deps["make_transcription_stream"]()
-                # TEMP_SUBTITLE_LATENCY: correlate transcriber timings with the bot's session.
-                # Remove this diagnostic block after branch testing; no names/audio/text.
-                _logger.info(
-                    "TEMP_SUBTITLE_LATENCY session_id=%s speaker_id=%s stream_id=%s "
-                    "event=stream_created",
-                    self.session_id,
-                    speaker_id,
-                    id(stream),
-                )
                 if self._subtitle_sink is not None:
                     stream.set_final_callback(lambda words: self._publish_final(speaker_id, words))
                 stream.start(self._loop)
@@ -424,6 +426,16 @@ class MeetingSession:
         segments.sort(key=lambda s: s.start_ms)
         return segments
 
+    async def qna(self, question: str) -> QnaResponse:
+        if self._stop_requested or self._stopping or self._finalized:
+            raise MeetingNotActiveError
+        elapsed_ms = max(0, int((self._deps["now"]() - self._started_at).total_seconds() * 1000))
+        # transcript_view does not yield: the clock and finalized speech are
+        # captured together before any network work. Never retain live buffers
+        # in the builder; a concurrent stop can safely clean them up afterwards.
+        segments = await self.transcript_view()
+        return await self._deps["qna_runner"](segments, elapsed_ms, question)
+
     def _meta(self, title: str | None = None) -> dict:
         elapsed_s = (self._deps["now"]() - self._started_at).total_seconds()
         minutes = max(0, int(elapsed_s // 60))
@@ -454,18 +466,16 @@ class MeetingSession:
             ", ".join(f"{reason}={count}" for reason, count in sorted(self._drops.items())),
         )
 
-    def mark_audio_complete(self) -> None:
-        """Called by the WS ingest loop when the bot signals end-of-audio.
+    def mark_audio_complete(self, *, disconnected: bool = False) -> None:
+        """Release the barrier once, retaining the first reason it opened."""
+        if not self._audio_complete.is_set():
+            self._audio_end_reason = "disconnected" if disconnected else "confirmed"
+            self._audio_complete.set()
 
-        Safe to call more than once, and before stop() -- the flag is what
-        matters, not the ordering.
-        """
-        self._audio_complete.set()
-
-    async def _await_audio_complete(self) -> None:
+    async def _await_audio_complete(self) -> AudioDrain:
         """Block until the tail of the meeting has been fed, or give up."""
         if self._audio_complete.is_set():
-            return
+            return self._audio_end_reason
         timeout = self._deps.get("audio_drain_timeout_s", AUDIO_DRAIN_TIMEOUT_S)
         try:
             await asyncio.wait_for(self._audio_complete.wait(), timeout)
@@ -476,12 +486,33 @@ class MeetingSession:
                 self.session_id,
                 timeout,
             )
+            return "timed_out"
+        return self._audio_end_reason
 
-    async def stop(self, title: str | None = None) -> StopResponse:
+    async def stop(self, title: str | None = None, record=None) -> StopResponse:
+        if record and record.started_at > self._deps["now"]():
+            raise ValueError("record start time is in the future")
+        self._stop_requested = True
+        if self._stop_task is None:
+            self._stop_task = asyncio.create_task(self._finalize(title, record))
+        return await asyncio.shield(self._stop_task)
+
+    async def _finalize(self, title, record) -> StopResponse:
+        with span("meeting.finalize", service="meeting") as attempt:
+            try:
+                return await self._build_response(title, record)
+            finally:
+                for reason, count in self.drop_summary().items():
+                    attempt.measure("drop_" + reason, count)
+
+    async def _build_response(self, title, record) -> StopResponse:
+        self._stop_requested = True
         # Wait for the tail BEFORE quiescing: the last frames may still be in
         # flight on the WS, and refusing them is exactly how the transcript lost
         # its ending. Stream them in, THEN cut.
-        await self._await_audio_complete()
+        with span("meeting.drain", service="meeting") as drain:
+            audio_drain = await self._await_audio_complete()
+            drain.outcome(audio_drain)
         # Now quiesce, so no frame can slip in between the snapshot and the end
         # of finalization.
         self._stopping = True
@@ -497,10 +528,21 @@ class MeetingSession:
             # and the work is independent per speaker -- serializing it would
             # make worst-case /stop latency N x that bound, which for a large
             # meeting exceeds the bot's HTTP timeout and loses the minutes.
-            per_speaker = await asyncio.gather(
-                *(buf.finalize(anchors) for buf, _, anchors in snapshot),
-                return_exceptions=True,
-            )
+            with span("meeting.speech_flush", service="meeting") as flush:
+                per_speaker = await asyncio.gather(
+                    *(buf.finalize(anchors) for buf, _, anchors in snapshot),
+                    return_exceptions=True,
+                )
+                outcomes = {
+                    "failed"
+                    if isinstance(words, BaseException)
+                    else getattr(buf.stream, "flush_outcome", "success")
+                    for (buf, _, _), words in zip(snapshot, per_speaker)
+                }
+                if "failed" in outcomes:
+                    flush.outcome("failed")
+                elif "timed_out" in outcomes:
+                    flush.outcome("timed_out")
             for (buf, display_name, _anchors), words in zip(snapshot, per_speaker):
                 if isinstance(words, BaseException):
                     # One speaker's stream failing must not lose everyone else's
@@ -515,9 +557,7 @@ class MeetingSession:
                 segments.extend(words_to_segments(display_name, words))
             segments.sort(key=lambda s: s.start_ms)
 
-            incomplete = any(isinstance(words, BaseException) for words in per_speaker) or any(
-                getattr(buf.stream, "incomplete", False) for buf, _, _ in snapshot
-            )
+            incomplete = audio_drain != "confirmed" or bool(outcomes - {"success"})
             # Final callbacks have run before aclose returns. Enqueue completion
             # behind them, before the independent (and slower) report pipeline.
             self._finish_subtitles("incomplete" if incomplete else "complete")
@@ -529,24 +569,48 @@ class MeetingSession:
             # The sync internals (llm_client/minutes/pdf) are intentionally left
             # as-is -- thread-offloading at this async boundary is the chosen
             # fix, not an async rewrite of those modules.
-            minutes, pdf_bytes = await asyncio.to_thread(
-                self._deps["report_builder"], segments, self._meta(title)
-            )
+            with span("meeting.report", service="meeting") as report:
+                minutes, pdf_bytes = await asyncio.to_thread(
+                    self._deps["report_builder"], segments, self._meta(title)
+                )
+                if not pdf_bytes:
+                    if record is None:
+                        raise RuntimeError("meeting PDF generation failed")
+                    report.outcome("partial")
             pdf_b64 = base64.b64encode(pdf_bytes).decode("ascii")
 
             # Meeting audio is deliberately NOT returned: consumers get the
             # minutes PDF only. Nothing mixes, persists, or ships audio -- the
             # buffered PCM exists solely as transcription input and dies with
             # the session.
-            return StopResponse(
+            response = StopResponse(
                 transcript=transcript_text,
                 minutes=minutes,
                 pdf_b64=pdf_b64,
+                audio_drain=audio_drain,
             )
+            if record is not None:
+                from src.contracts import RecordResult
+
+                payload = record.model_dump(mode="json") | {
+                    "ended_at": self._deps["now"]().isoformat(),
+                    "title": (title or minutes.title or "Meeting")[:200],
+                    "summary": minutes.summary,
+                    "decisions": minutes.decisions,
+                    "action_items": minutes.action_items,
+                    "transcript": transcript_text,
+                }
+                handoff = self._deps.get("record_handoff")
+                if handoff is not None:
+                    response.record = await handoff.submit(self.session_id, payload)
+                else:
+                    response.record = RecordResult(status="handoff_pending")
+                    _logger.error("meeting.record_handoff_failed meeting_id=%s", self.session_id)
+            return response
         finally:
             self._cleanup()
 
-    def discard(self) -> None:
+    def discard(self) -> bool:
         """Lightweight teardown for abrupt disconnects (e.g. WS drop without a
         preceding ``POST /stop``): deregister the session and abort each
         speaker's Transcribe stream. Deliberately does NOT transcribe/summarize/build a PDF -- those
@@ -556,7 +620,10 @@ class MeetingSession:
         Idempotent: safe to call more than once, and safe to call after
         ``stop()`` has already run (both funnel through the same cleanup).
         """
+        if self._stop_requested or self._finalized:
+            return False
         self._cleanup()
+        return True
 
     def _cleanup(self) -> None:
         if self._finalized:

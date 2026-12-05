@@ -4,7 +4,7 @@ from datetime import date, datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, computed_field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 
 
 AccessLevel = Literal["member", "admin", "superuser"]
@@ -70,7 +70,7 @@ class TeamMembership(DirectoryBase):
 
 
 class Provider(DirectoryBase):
-    id: str  # slug PK, e.g. "discord", "github", "notion", "uoft_email"
+    id: str  # slug PK, e.g. "discord", "github", "uoft_email"
     label: str
     description: str | None = None
     active: bool = True
@@ -110,6 +110,64 @@ class PersonUpdate(BaseModel):
     @classmethod
     def normalize_email(cls, v: str | None) -> str | None:
         return _normalize_email(v) if v is not None else None
+
+
+class PrimaryEmailLookup(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    email: str = Field(min_length=1, max_length=320, repr=False)
+
+    @field_validator("email")
+    @classmethod
+    def normalize(cls, value):
+        email = _normalize_email(value)
+        if not email or "\x00" in email:
+            raise ValueError("email must be nonblank and contain no NUL")
+        return email
+
+
+class PersonSearch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    email: str | None = Field(default=None, min_length=1, max_length=320)
+    active_only: bool = True
+    limit: int = Field(default=5, ge=1, le=10, strict=True)
+
+    @field_validator("name", "email")
+    @classmethod
+    def normalize_filter(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip().lower()
+        if not value or "\x00" in value:
+            raise ValueError("search filter must be nonblank and contain no NUL")
+        return value
+
+    @model_validator(mode="after")
+    def require_filter(self) -> "PersonSearch":
+        if self.name is None and self.email is None:
+            raise ValueError("provide name or email")
+        return self
+
+
+class PersonSearchMatch(BaseModel):
+    """Only the fields needed to distinguish directory candidates."""
+
+    model_config = ConfigDict(extra="forbid", from_attributes=True)
+
+    id: UUID
+    display_name: str
+    primary_email: str
+    active: bool
+
+
+class PersonSearchResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    matches: list[PersonSearchMatch]
+    has_more: bool
+    needs_disambiguation: bool
 
 
 class TeamCreate(BaseModel):
@@ -204,6 +262,49 @@ class ChannelTeamsReplace(BaseModel):
         if len(set(v)) != len(v):
             raise ValueError("team_ids must not contain duplicates")
         return v
+
+
+GoogleGroupStatus = Literal["synced", "needs_external_members", "failed"]
+
+
+class PendingGroupChange(BaseModel):
+    """A membership write whose outcome is not yet confirmed."""
+
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["add", "remove"]
+    email: str
+    membership_name: str | None = None  # exact resource being removed
+    operation_name: str | None = None  # diagnostic, when Google returned one
+
+
+class TeamGoogleGroup(DirectoryBase):
+    """A team's managed Google Group and the outcome of its last sync.
+
+    `group_name` is the Cloud Identity resource (`groups/{id}`); it is None
+    until creation succeeds, and `group_email` is fixed once it is set.
+    """
+
+    team_id: UUID
+    group_email: str
+    group_name: str | None = None
+    status: GoogleGroupStatus
+    last_error: str | None = None
+    last_synced_at: datetime | None = None
+    pending_changes: list[PendingGroupChange] = Field(default_factory=list)
+    # Internal evidence for person reads. A legacy API/cron write changes updated_at
+    # without clearing these columns, so only an exact row version can authorize.
+    rejected_additions: list[str] = Field(default_factory=list, exclude=True)
+    roster_checked_at: datetime | None = Field(default=None, exclude=True)
+
+    @property
+    def permits_individual_lookup(self) -> bool:
+        return bool(
+            self.status == "failed"
+            and self.group_name
+            and not self.pending_changes
+            and self.rejected_additions
+            and self.roster_checked_at == self.updated_at
+        )
 
 
 class ApiKey(DirectoryBase):

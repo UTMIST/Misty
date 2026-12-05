@@ -96,13 +96,19 @@ Issues carry labels on three independent axes:
 | Knowledge | `area/*` (often two or three) | Which parts of the system are involved, and so what you'd need to know to pick it up. |
 | State | `blocked` / `ready` | Whether it can be started right now. |
 
-**`ready` means up for grabs:** no open blockers and nobody assigned. The
-state labels are automated, not applied by hand. Each issue form has a
-**"Blocked by"** field (`#40, #42`), and a workflow keeps the labels in sync:
-closing the last blocker flips an issue from `blocked` to `ready`, reopening
-a blocker re-blocks it, and assigning yourself removes `ready` because the
-issue just left the queue. That's why claiming means *assigning yourself*,
-not just leaving a comment.
+**Check blockers and assignees before claiming a `ready` issue.** Native
+dependencies and the form's **"Blocked by"** field (`#40, #42`) describe hard
+prerequisites. New issues enter Backlog; `ready` means unassigned work in Ready
+with no unresolved blockers. Use `on hold` for deliberate deferrals. Claim by
+*assigning yourself*, not just commenting.
+
+Issues and PRs are added automatically. Explicit closing links connect their
+progress: put `Closes #123` in a PR description only when merging finishes the
+issue's whole scope. A partial implementation should use a plain reference and
+leave acceptance open. GitHub closes linked issues on merge to the default
+branch, `staging`. See the [board automation runbook](../.github/PROJECT-BOARD.md)
+for review/reopen transitions, native settings, and the replacement Actions
+workflow's activation requirements.
 
 ### Filing an issue
 

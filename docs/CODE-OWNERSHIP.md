@@ -15,7 +15,7 @@ or a runtime concept. They exist only for review scope.
 
 ## The canonical list
 
-Fourteen buckets. Every tracked file lands in exactly one.
+Fifteen buckets. Every tracked file lands in exactly one.
 
 | Zone | What it covers | Owner | `pr-zone-check` pattern | CODEOWNERS line |
 |---|---|---|---|---|
@@ -24,6 +24,7 @@ Fourteen buckets. Every tracked file lands in exactly one.
 | `packages/other` | Any package with no zone of its own yet. Transitional — see below. | @qiuethan | `packages/*` | `/packages/` |
 | `services/connectors` | Stateless `POST /fetch` — returns document text from external sources (Google Drive/Docs) so consumers never hold source credentials. [README](../services/connectors/README.md) | @michelle-yl | `services/connectors/*` | `/services/connectors/` |
 | `services/documentation-system` | Catalog API for the org's links — docs, sheets, repos, videos — with owners, tags, and content snapshots. [README](../services/documentation-system/README.md) | @angelayzheng | `services/documentation-system/*` | `/services/documentation-system/` |
+| `services/gateway` | Public API with scoped consumer keys, rate limits, and curated reads from private services. [README](../services/gateway/README.md) | @qiuethan | `services/gateway/*` | `/services/gateway/` |
 | `services/llm` | Stateless `POST /chat` fronting Claude on Bedrock. The single choke point for credentials, model catalog, and provider quirks. [README](../services/llm/README.md) | @Williamzhibo | `services/llm/*` | `/services/llm/` |
 | `services/meeting` | Stateful HTTP + WebSocket service: live Discord voice audio to Amazon Transcribe, then a rolling transcript, minutes, and a PDF. [README](../services/meeting/README.md) | @andrei-akopian | `services/meeting/*` | `/services/meeting/` |
 | `services/team-tracking` | Source of truth for the directory — people, teams, roles, memberships, external identity mapping. [README](../services/team-tracking/README.md) | @michelle-yl | `services/team-tracking/*` | `/services/team-tracking/` |
@@ -66,14 +67,16 @@ until it gets its own line in both files.
 | [`.github/CODEOWNERS`](../.github/CODEOWNERS) | GitHub auto-requests the zone's owner on a matching PR | No — `require_code_owner_reviews` is off, so it requests but does not gate |
 | [`codeowners-valid.yml`](../.github/workflows/codeowners-valid.yml) | Fails when CODEOWNERS names an owner GitHub cannot resolve or who lacks write access — a failure that is otherwise completely silent | **Yes** — the job exits non-zero |
 | [`pr-zone-check.yml`](../.github/workflows/pr-zone-check.yml) | Warns when one PR touches more than one zone; writes the list to the job summary | No — ends in `exit 0` by design |
-| [`zone-label.yml`](../.github/workflows/zone-label.yml) + [`labeler.yml`](../.github/labeler.yml) | Applies `zone: <name>` labels from the paths a PR touches, so zones are visible on the PR list | No |
+| [`zone-label.yml`](../.github/workflows/zone-label.yml) + [`labeler.yml`](../.github/labeler.yml) | After the [PR label event](../.github/workflows/pr-label-events.yml), applies a size label and `zone: <name>` labels from the current PR files. Fork PRs use the same default-branch workflow | No |
 | [`label-consistency.yml`](../.github/workflows/label-consistency.yml) + [`scripts/check-labels.mjs`](../scripts/check-labels.mjs) | Fails when the copies of the list disagree, when `labeler.yml`'s globs resolve a path to a different zone than `zone_for()` does, or when a `services/*` / `packages/*` directory has no zone | **Yes, when made a required check** — the job itself exits non-zero |
 | [`PULL_REQUEST_TEMPLATE.md`](../.github/PULL_REQUEST_TEMPLATE.md) | Prompts the author to name the zone | No |
 
-`label-consistency` is the only one that fails a run, and only about the list's
-*internal* consistency — nothing here gates a merge on which zones a PR touches.
-`pr-zone-check` becomes enforcing by changing its trailing `exit 0` to `exit 1`
-and adding the job as a required status check in branch protection.
+`label-consistency` fails on taxonomy inconsistencies; `codeowners-valid` also
+fails on invalid owners. A failing job only gates merging when GitHub requires
+that check. The zone check currently warns without rejecting multi-zone PRs.
+To enforce it, add `exit 1` **inside the `count > 1` branch**, preserve the final
+`exit 0` for valid single-zone PRs, and make the job a required status check.
+Changing only the final exit would reject valid PRs too.
 
 ## Zones are for PRs. Areas are for issues.
 
@@ -86,7 +89,7 @@ deliberate:
 | Answers | Which directory bucket, and so who reviews it | Which parts of the system are involved, and so what you need to know to pick it up |
 | Cardinality | **One.** A file has exactly one zone, and a PR is expected to stay inside one | **Several.** Most issues here carry two or three |
 | Set by | [`zone-label.yml`](../.github/workflows/zone-label.yml), from the changed paths | [`area-label-issues.yml`](../.github/workflows/area-label-issues.yml), from the form's Area dropdown |
-| The list | The fourteen above | `bot`, `deployment`, `docs-system`, `integration`, `observability`, `service`, `tooling` |
+| The list | The zones above | `bot`, `deployment`, `docs-system`, `integration`, `observability`, `service`, `tooling` |
 
 The cardinality is the reason they cannot be one namespace. A zone is
 single-valued by construction — that is the whole basis of `pr-zone-check`
@@ -194,7 +197,7 @@ catch that. It checks that the service *has a zone*, not that it has tests.
 
 ## Deliberate gaps, and one that isn't
 
-**The templates offer 12 of the 14 zones, on purpose.** They list `root` but not
+**The templates omit the transitional zones, on purpose.** They list `root` but not
 `services/other` or `packages/other`. Those two are *transitional* buckets — a
 PR landing in one means something was added that nobody registered, and the
 right response is to give it a real zone

@@ -22,7 +22,9 @@ dependencies = [
     "alembic>=1.13",
     "uvicorn[standard]>=0.32",
     "argon2-cffi>=23.1",
+    "google-auth[requests]>=2.30",
     "platform-auth",
+    "httpx>=0.27",
 ]
 
 [project.optional-dependencies]
@@ -39,6 +41,7 @@ platform-auth = { workspace = true }
 [project.scripts]
 team-tracking-keys = "src.cli:main"
 team-tracking-seed = "src.seed_cli:main"
+team-tracking-groups = "src.groups_cli:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

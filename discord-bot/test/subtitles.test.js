@@ -269,6 +269,17 @@ test('a stalled Discord request cannot extend finish beyond its thirty-second de
   assert.equal(finished, true);
 });
 
+test('transport loss after terminal completion preserves the successful Discord drain', async () => {
+  const f = harness();
+  await f.ready();
+  f.emit(1, 'last words');
+  f.complete(1);
+  await f.captions.connectionLost();
+  assert.equal(f.sent.at(-1).content, 'Subtitles ended.');
+  assert.equal(f.notices.length, 0);
+  assert.deepEqual(f.archived, [f.thread]);
+});
+
 test('a failed report closes subtitle history immediately without waiting for completion', async () => {
   const timer = clock();
   const archived = [];
@@ -293,7 +304,7 @@ test('a failed report closes subtitle history immediately without waiting for co
     makeRecorder: () => ({ async start() {}, async stop() {} }),
     poster: async () => {},
   });
-  await surface.start({ guildId: 'g1', textChannel: {} });
+  await surface.start({ guildId: 'g1', voiceChannel: { id: 'v1' }, save: false, textChannel: {} });
   let result;
   surface.stop('g1').then((value) => {
     result = value;
@@ -439,7 +450,7 @@ test('recording status exposes a subtitle link only after setup and until subtit
     makeRecorder: () => ({ async start() {}, async stop() {} }),
     async poster() {},
   });
-  await surface.start({ guildId: 'g1', textChannel: {} });
+  await surface.start({ guildId: 'g1', voiceChannel: { id: 'v1' }, save: false, textChannel: {} });
   assert.equal(surface.status('g1').subtitleThreadId, null);
   release({ id: 'sub1' });
   await settle();
@@ -472,7 +483,13 @@ test('different servers and successive sessions keep tail captions and archives 
       },
       async stop(sessionId) {
         // Start a new session while the old session has left the server map.
-        if (sessionId === 's1') await surface.start({ guildId: 'g1', textChannel: 'next' });
+        if (sessionId === 's1')
+          await surface.start({
+            guildId: 'g1',
+            voiceChannel: { id: 'v1' },
+            save: false,
+            textChannel: 'next',
+          });
         sockets.get(sessionId).onEvent({
           type: 'subtitles.chunk',
           session_id: sessionId,
@@ -494,8 +511,18 @@ test('different servers and successive sessions keep tail captions and archives 
     makeRecorder: () => ({ async start() {}, async stop() {} }),
     poster: async () => {},
   });
-  await surface.start({ guildId: 'g1', textChannel: 'first' });
-  await surface.start({ guildId: 'g2', textChannel: 'other' });
+  await surface.start({
+    guildId: 'g1',
+    voiceChannel: { id: 'v1' },
+    save: false,
+    textChannel: 'first',
+  });
+  await surface.start({
+    guildId: 'g2',
+    voiceChannel: { id: 'v2' },
+    save: false,
+    textChannel: 'other',
+  });
   await surface.stop('g1');
   await surface.stop('g2');
   await surface.stop('g1');
@@ -526,11 +553,12 @@ test('subtitles:false skips subscription and thread creation while still posting
     makeRecorder: () => ({ async start() {}, async stop() {} }),
     poster: async () => {
       posted = true;
+      return { status: 'posted' };
     },
   });
-  await surface.start({ guildId: 'g1', subtitles: false });
+  await surface.start({ guildId: 'g1', voiceChannel: { id: 'v1' }, save: false, subtitles: false });
   assert.equal(options.subtitles, false);
-  assert.equal(surface.status('g1').subtitleThreadId, null);
+  assert.equal(surface.status('g1').subtitleThreadId, undefined);
   assert.deepEqual(await surface.stop('g1'), { status: 'stopped' });
   assert.equal(posted, true);
 });
