@@ -16,6 +16,7 @@ from src.storage.postgres import PostgresStorageAdapter
 from src.storage.schema import api_keys
 from storage_cases import StorageCases
 from login_storage_cases import LoginStorageCases
+from mcp_session_cases import McpSessionStorageCases
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("RUN_PG_TESTS") != "1", reason="set RUN_PG_TESTS=1 to run Postgres tests"
@@ -32,12 +33,21 @@ def engine():
 
 @pytest.fixture
 def adapter(engine):
-    from src.storage.schema import login_challenges, login_limits
+    from src.storage.schema import (
+        login_challenges,
+        login_limits,
+        mcp_auth_requests,
+        mcp_sessions,
+        mcp_spent_refresh,
+    )
 
     with engine.begin() as conn:
         conn.execute(delete(api_keys))
         conn.execute(delete(login_challenges))
         conn.execute(delete(login_limits))
+        conn.execute(delete(mcp_spent_refresh))
+        conn.execute(delete(mcp_sessions))
+        conn.execute(delete(mcp_auth_requests))
     return PostgresStorageAdapter(engine)
 
 
@@ -46,6 +56,10 @@ class TestPostgresStorage(StorageCases):
 
 
 class TestPostgresLoginStorage(LoginStorageCases):
+    pass
+
+
+class TestPostgresMcpSessionStorage(McpSessionStorageCases):
     pass
 
 

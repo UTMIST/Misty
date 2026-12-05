@@ -98,6 +98,47 @@ internal key, directory availability, or upstream response needs investigation.
 Never downgrade a live key database as a deployment check; the migration round trip
 belongs to disposable test databases only.
 
+## Enable MCP sign-in
+
+Requires [email login](#enable-email-login) to be working first; sign-in routes
+exist only when `MCP_ENABLED` and `EMAIL_LOGIN_ENABLED` are both true.
+
+1. Apply gateway migration **003** via the normal pre-deploy step. It adds the
+   `mcp_auth_requests`, `mcp_sessions` and `mcp_spent_refresh` tables and
+   changes nothing else. Readiness checks them. If a staging database is ever
+   restored from a production copy, delete their rows; sessions are bound to
+   `misty:production` and would not authenticate in staging, but they should not
+   be carried around.
+2. Set `GATEWAY_PUBLIC_URL` to the gateway's public `https://` origin (no path).
+   Startup refuses a non-https value outside local when MCP is enabled. Agents
+   connect to `<GATEWAY_PUBLIC_URL>/mcp`.
+3. Leave `MCP_ALLOWED_CLIENTS` unset for Claude Code only. To add a client, copy
+   its client ID metadata document URL and loopback redirect URIs into the JSON
+   object; the gateway never fetches the document, so re-check it when a client
+   changes its sign-in.
+4. Check that no key is named `mcp`: the login page files its challenges and
+   quotas under that name, so the gateway refuses `/v1/auth` to such a key
+   (`403`), and `gateway-keys issue` no longer accepts it. If `gateway-keys list`
+   shows one, issue its consumer a replacement under another name, switch the
+   consumer over, then `gateway-keys revoke` the old key.
+5. Set `MCP_ENABLED=true` (with the `DOC_*` settings) and redeploy.
+
+To end all of one person's MCP sessions (their agents get `401` and must sign in
+again):
+
+```bash
+uv --directory services/gateway --project . run python -m src.cli --actor <operator> \
+  revoke-sessions <person_id>
+```
+
+It prints the number of sessions removed and one JSON audit line on stderr.
+Retiring a member in the directory also ends their sessions at the next refresh.
+
+To stop new sign-ins, set `EMAIL_LOGIN_ENABLED=false`; existing access tokens
+keep working until they expire, and refreshes are refused. Set `MCP_ENABLED=false`
+to remove `/mcp` entirely. Migration 003 downgrades cleanly; it discards every
+session, which signs every agent out.
+
 ## Enable email login
 
 The feature is off by default; existing resolver deployments continue to work.

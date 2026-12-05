@@ -1,10 +1,12 @@
 """The MCP endpoint at /mcp, kept separate from the /v1 routers.
 
 Mounted only when MCP_ENABLED is true; while off, /mcp does not exist and
-answers 404. This module adds no tools and no sign-in yet: every request is
-rejected with 401 until #440 replaces `_NoTokensYet` with real token
-verification. See docs/ARCHITECTURE.md#mcp-endpoint for why the official SDK
-is used and how it mounts.
+answers 404. Bearer tokens are checked against the session store (see
+oauth.py); a request without a live token for this resource and environment
+gets 401. The sign-in routes (discovery, /authorize, /token, /revoke and the
+login page) are mounted only when EMAIL_LOGIN_ENABLED is also true. See
+docs/ARCHITECTURE.md#mcp-endpoint for why the official SDK is used and how it
+mounts.
 """
 
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -12,21 +14,22 @@ import logging
 
 from fastapi import FastAPI
 from mcp.server.auth.middleware.bearer_auth import BearerAuthBackend, RequireAuthMiddleware
+from mcp.server.auth.provider import ProviderTokenVerifier
+from mcp.server.auth.routes import build_resource_metadata_url
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.middleware.authentication import AuthenticationMiddleware
 from starlette.responses import JSONResponse
 from starlette.routing import Route
+from pydantic import AnyHttpUrl
 from starlette.types import Receive, Scope, Send
 
+from src.api.deps import directory_for, get_directory, get_storage
+from src.config import get_settings
+from src.mcp_server import login
+from src.mcp_server.oauth import MistyOAuthProvider, sign_in_routes
+
 MCP_PATH = "/mcp"
-
-
-class _NoTokensYet:
-    """Rejects every bearer token: no tokens can be issued until #440."""
-
-    async def verify_token(self, token: str):
-        return None
 
 
 def _build_server() -> MCPServer:
@@ -93,18 +96,40 @@ async def _handle(scope: Scope, receive: Receive, send: Send) -> None:
     await scope["app"].state.mcp_session_manager.handle_request(scope, receive, send)
 
 
-# A plain ASGI endpoint (not a FastAPI route), so it accepts every HTTP method
-# the transport uses. The gateway's app-level middleware (audit log, per-IP
-# edge limit) still wraps it, because it sits inside the same app.
-_endpoint = AuthenticationMiddleware(
-    RequireAuthMiddleware(_handle, required_scopes=[]),
-    backend=BearerAuthBackend(_NoTokensYet()),
-)
+def build_provider(app: FastAPI) -> MistyOAuthProvider:
+    # Resolved per call, honoring dependency overrides, so tests inject fakes
+    # exactly as they do for the FastAPI routes.
+    def storage():
+        return app.dependency_overrides.get(get_storage, get_storage)()
+
+    def directory():
+        override = app.dependency_overrides.get(get_directory)
+        return override() if override is not None else directory_for(app)
+
+    return MistyOAuthProvider(get_settings(), storage=storage, directory=directory)
 
 
 def mount_mcp(app: FastAPI) -> None:
-    """Add /mcp to the app and run the MCP session manager with its lifespan."""
-    app.router.routes.append(Route(MCP_PATH, endpoint=_endpoint, include_in_schema=False))
+    """Add /mcp (and sign-in, when email login is on) and run the MCP session manager."""
+    provider = build_provider(app)
+    sign_in = get_settings().email_login_enabled
+    resource = AnyHttpUrl(provider.resource)
+    # A plain ASGI endpoint (not a FastAPI route), so it accepts every HTTP method
+    # the transport uses. The gateway's app-level middleware (audit log, per-IP
+    # edge limit) still wraps it, because it sits inside the same app.
+    endpoint = AuthenticationMiddleware(
+        RequireAuthMiddleware(
+            _handle,
+            required_scopes=[],
+            # Points agents at discovery, but only while sign-in is served.
+            resource_metadata_url=build_resource_metadata_url(resource) if sign_in else None,
+        ),
+        backend=BearerAuthBackend(ProviderTokenVerifier(provider), resource_server_url=resource),
+    )
+    app.router.routes.append(Route(MCP_PATH, endpoint=endpoint, include_in_schema=False))
+    if sign_in:
+        app.router.routes.extend(sign_in_routes(provider))
+        app.include_router(login.router)
     inner = app.router.lifespan_context
 
     @asynccontextmanager
