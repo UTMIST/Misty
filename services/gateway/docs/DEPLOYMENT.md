@@ -36,7 +36,8 @@ Add `gateway` to the existing Misty project. Configure each environment:
 | `DIRECTORY_API_KEY` | Issued internal `tt_` key above |
 | `GATEWAY_ENV` | `staging` or `production` |
 | `PORT` | `8000` |
-| `TRUST_PROXY_HEADERS` | `true` behind Railway's public edge, which overwrites `X-Real-IP` |
+| `TRUST_PROXY_HEADERS` | `true` for the public gateway after preparing the [authenticated relay](#public-ingress). Use `false` for direct/private-only instances. |
+| `GATEWAY_INGRESS_SECRET` | Per-environment random secret shared only with the relay; minimum 32 printable non-space ASCII characters when trust is enabled. |
 | Replicas / workers | One replica, one Uvicorn worker |
 
 Ensure team-tracking explicitly sets `PORT=8000` so the variable reference resolves.
@@ -45,15 +46,77 @@ starting and checks `/health/ready`. Empty/default internal keys fail startup;
 an unavailable or unmigrated gateway database fails readiness.
 The image runs the API, migrations, and key CLI as the unprivileged `gateway` user.
 
-Generate a public HTTPS domain for **gateway only**, targeting port 8000. Private
-services retain private networking. Enable proxy-header trust only for ingress
-that overwrites `X-Real-IP`. The limiter ignores `X-Forwarded-For`; private-network
-requests bypass Railway's header sanitization. See [proxy trust](ARCHITECTURE.md).
-Do not configure `API_KEY`: it is ignored.
+Generate a Railway HTTPS origin for gateway, targeting port 8000. Other Misty
+services retain private networking. The public client domain belongs to the relay.
 
 The local commands pin the service directory and invoke its Python module because
 workspace console scripts share the `src.cli` import name. In the isolated deployed
 container, `gateway-keys` and `team-tracking-keys` work directly.
+
+## Public ingress
+
+Railway's public edge overwrites `X-Real-IP`, but other services in the same
+environment can send headers directly to a private port. A gateway sharing the
+Misty environment therefore needs an authenticated relay for public traffic.
+Keep the gateway and its internal upstream services in their existing environment.
+
+Before enabling a separate relay hostname, deploy the [gateway slash-redirect fix](https://github.com/UTMIST/Misty/pull/487)
+and verify non-canonical API paths return 404. Older revisions can construct
+a redirect from the origin hostname and internal HTTP scheme.
+
+1. Create a separate Railway environment or project with **only the relay**.
+   Expose it solely through Railway HTTP networking. Do not add a raw TCP proxy,
+   peer its private network, or allow other services to share that environment.
+   These conditions are what make the edge-supplied `X-Real-IP` at the relay
+   trustworthy. Keep the gateway's generated HTTPS origin fixed and distinct
+   from the public client domain.
+2. Generate a high-entropy value (e.g. 32 random bytes encoded as hex). Store it
+   as `GATEWAY_INGRESS_SECRET` on the relay and gateway. Use independent values
+   for staging and production. Keep both the ingress key and consumer keys out
+   of headers captured in logs, metrics and error reports.
+3. For a Caddy relay, mount the following Caddyfile, set `PORT`, and replace
+   `gateway-origin.example` with the gateway's generated Railway hostname.
+   Caddy sets both private headers on every request. Consumers continue to send
+   their usual gateway keys. The global logger excludes HTTP request/error
+   dumps, including sensitive headers on upstream failure. Leave HTTP access
+   and debug logging off.
+
+   ```caddyfile
+   {
+       log default {
+           exclude http
+       }
+   }
+   :{$PORT} {
+       reverse_proxy https://gateway-origin.example {
+           header_up Host {upstream_hostport}
+           header_up X-Misty-Client-IP {http.request.header.X-Real-IP}
+           header_up X-Misty-Ingress-Key {env.GATEWAY_INGRESS_SECRET}
+       }
+   }
+   ```
+
+4. **Before merging into either auto-deploy branch**, prepare the relay,
+   both copies of the secret and `TRUST_PROXY_HEADERS=true`. Plan a coordinated
+   cutover of the existing public hostname to the relay as the new revision
+   becomes active. Allow a maintenance window during this change: the old build
+   sees the relay's IP and the new build rejects unsigned public traffic with
+   403. Preserve consumer-visible hostnames and login issuers. Validate in
+   staging before promoting to production.
+5. Check the relay path with ordinary authenticated requests from two known
+   clients. Verify distinct `remote` addresses in gateway audit entries and a
+   separate `peer` for the transport. Direct private calls use their own peer;
+   the native public origin returns 403 on API calls without relay proof. Health
+   checks on either path remain available and cannot verify relay setup.
+   Keep `--no-proxy-headers` in any Uvicorn start-command override. Coordinate
+   key rotation on both sides. On rollback restore the matching gateway
+   revision, public domain routing and relay configuration together.
+
+The native gateway accepts exactly one key and one valid client IP from the
+relay. Missing, invalid or duplicate attestation on a forwarded request returns
+403 before credential lookup. Direct private requests omit both headers.
+Operational details of the managed edge are in [Railway's networking specs](https://docs.railway.com/networking/public-networking/specs-and-limits)
+and [ingress trust guidance](https://station.railway.com/questions/supported-proxy-trust-configuration-for-198549e9).
 
 ## External consumer keys
 
@@ -109,7 +172,9 @@ exist only when `MCP_ENABLED` and `EMAIL_LOGIN_ENABLED` are both true.
    restored from a production copy, delete their rows; sessions are bound to
    `misty:production` and would not authenticate in staging, but they should not
    be carried around.
-2. Set `GATEWAY_PUBLIC_URL` to the gateway's public `https://` origin (no path).
+2. Set `GATEWAY_PUBLIC_URL` to the client-facing `https://` origin (no path).
+   With the [authenticated relay](#public-ingress), use the relay's public hostname
+   so discovery, redirects and browser form submissions all pass through it.
    Startup refuses a non-https value outside local when MCP is enabled. Agents
    connect to `<GATEWAY_PUBLIC_URL>/mcp`.
 3. Leave `MCP_ALLOWED_CLIENTS` unset for Claude Code only. To add a client, copy

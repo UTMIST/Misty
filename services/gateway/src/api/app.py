@@ -26,7 +26,8 @@ logger = logging.getLogger("gateway")
 
 
 def create_app() -> FastAPI:
-    verify_production_secrets()
+    settings = get_settings()
+    verify_production_secrets(settings)
     redact_access_log()
     app = FastAPI(
         title="UTMIST gateway",
@@ -44,8 +45,8 @@ def create_app() -> FastAPI:
     app.add_middleware(LoginBodyLimitMiddleware)
     app.add_middleware(
         ClientRateLimitMiddleware,
-        limit=get_settings().edge_requests_per_minute,
-        trust_proxy=get_settings().trust_proxy_headers,
+        limit=settings.edge_requests_per_minute,
+        ingress_secret=settings.gateway_ingress_secret if settings.trust_proxy_headers else None,
     )
     app.add_middleware(LoginBoundaryMiddleware)
     app.add_middleware(AuditLogMiddleware, logger_name="gateway.audit")
