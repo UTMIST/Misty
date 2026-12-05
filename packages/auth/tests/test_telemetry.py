@@ -79,31 +79,17 @@ def test_node_and_python_share_the_contract():
     assert json.loads(node.read_text()) == t.CONTRACT
 
 
-def test_sink_stall_and_failure_leave_caller_unblocked():
-    from threading import Event
+def test_export_failure_leaves_application_outcome_unchanged(monkeypatch):
+    monkeypatch.setenv("TELEMETRY_ENABLED", "true")
+    monkeypatch.setenv("TELEMETRY_ENV", "local")
 
-    entered, release, recovered = Event(), Event(), Event()
-    rows = []
+    def broken(event):
+        raise RuntimeError("offline")
 
-    def write(event):
-        rows.append(event)
-        if len(rows) == 1:
-            entered.set()
-            assert release.wait(2)
-            raise RuntimeError("fixture sink")
-        recovered.set()
-
-    emitter = t.Emitter(write, capacity=1)
-    emitter.offer({})
-    assert entered.wait(2)
-    try:
-        emitter.offer({})
-        emitter.offer({})
-    finally:
-        release.set()
-    assert recovered.wait(2)
-    assert rows[1]["dropped_before"] == 2 and rows[1]["sequence"] == 2
-    assert rows[0]["process_started_at"] == rows[1]["process_started_at"]
+    monkeypatch.setattr(t._emitter, "offer", broken)
+    with t.span("login.confirm", service="gateway") as call:
+        call.outcome("confirmed")
+    assert call.result == "confirmed"
 
 
 @pytest.mark.parametrize("enabled", [True, False])
@@ -169,3 +155,14 @@ def test_internal_traffic_provenance(
     with t.request_span(request, service + ".audit"):
         assert t.trace_headers()["x-misty-traffic"] == expected
     assert events[-1]["traffic"] == expected
+
+
+def test_invalid_sdk_batch_settings_preserve_nested_work(monkeypatch):
+    monkeypatch.setenv("TELEMETRY_ENABLED", "true")
+    monkeypatch.setenv("TELEMETRY_ENV", "local")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")
+    monkeypatch.setenv("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "257")
+    monkeypatch.setenv("OTEL_BSP_MAX_QUEUE_SIZE", "256")
+    with t.span("login.confirm", service="gateway"):
+        with t.span("login.check"):
+            assert t.trace_headers() == {}

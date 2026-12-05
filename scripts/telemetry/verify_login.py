@@ -11,7 +11,6 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
-from types import SimpleNamespace
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -93,9 +92,9 @@ def http(base, path, data=None, key=None):
         return response.status, json.load(response)
 
 
-def verify(work):
-    from collect import pull
-    from store import connect, iso
+def verify(work, endpoint, receipts, spans, batches, metrics):
+    from import_otlp import receipt, replay as replay_archive
+    from store import connect
 
     logs = {}
     bases = {}
@@ -108,6 +107,10 @@ def verify(work):
             logs[name] = work / (name + ".log")
             log = stack.enter_context(logs[name].open("w"))
             env = {
+                "OTEL_EXPORTER_OTLP_ENDPOINT": endpoint,
+                "OTEL_BLRP_SCHEDULE_DELAY": "20",
+                "OTEL_BSP_SCHEDULE_DELAY": "20",
+                "OTEL_METRIC_EXPORT_INTERVAL": "50",
                 "PATH": os.environ["PATH"],
                 "TELEMETRY_ENABLED": "true",
                 "TELEMETRY_ENV": "local",
@@ -167,8 +170,9 @@ def verify(work):
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
             if any(
-                '"operation":"login.delivery"' in line and '"event_name":"end"' in line
-                for line in logs["gateway"].read_text().splitlines()
+                event.get("operation") == "login.delivery"
+                and event.get("event_name") == "end"
+                for event in map(receipt, list(receipts))
             ):
                 break
             time.sleep(0.02)
@@ -185,28 +189,29 @@ def verify(work):
     db = connect(work / "evidence.sqlite", "local")
     try:
         now = datetime.now(timezone.utc)
-        raw_locations = []
-        for name, path in logs.items():
-            rows = work / (name + ".jsonl")
-            with rows.open("w") as target:
-                for line in path.read_text().splitlines():
-                    if EMAIL.split("@")[0] in line:
-                        raw_locations.append(name)
-                    target.write(
-                        json.dumps({"timestamp": iso(now), "message": line}) + "\n"
-                    )
-            args = SimpleNamespace(
-                command="import",
-                service=name,
-                environment="local",
-                until=iso(now),
-                available_since=None,
-                traffic="synthetic",
-                input=rows,
-                overlap_seconds=60,
-                window_seconds=300,
-            )
-            pull(db, args, now)
+        observed = [receipt(item) for item in receipts]
+        assert {
+            "process.cpu.time",
+            "process.memory.usage",
+            "misty.workflow.completions",
+        } <= {m.name for m in metrics}
+        assert spans and observed
+        actual = {(s.trace_id.hex(), s.span_id.hex(), s.name) for s in spans}
+        for e in observed:
+            if e["event_name"] == "end":
+                assert (e["trace_id"], e["span_id"], e["operation"]) in actual
+        raw_locations = [
+            name
+            for name, path in logs.items()
+            if EMAIL.split("@")[0] in path.read_text()
+        ]
+        archive = work / "receipts.jsonl"
+        # Collector file exporter uses the OTLP JSON mapping with hex IDs.
+        from otlp_fixture import collector_json
+
+        archive.write_text("".join(collector_json(batch) + "\n" for batch in batches))
+        assert replay_archive(db, archive, "local", now)["added"] == len(observed)
+        assert replay_archive(db, archive, "local", now)["duplicate"] == len(observed)
         events = [json.loads(r[0]) for r in db.execute("select payload from events")]
         persisted = " ".join(db.iterdump())
         assert all(
@@ -329,5 +334,7 @@ if __name__ == "__main__":
     if opts.serve:
         serve(opts.serve, opts.fd, Path.cwd())
     else:
-        with TemporaryDirectory() as folder:
-            print(json.dumps(verify(Path(folder)), indent=2))
+        from otlp_fixture import receive
+
+        with TemporaryDirectory() as folder, receive() as sink:
+            print(json.dumps(verify(Path(folder), *sink), indent=2))

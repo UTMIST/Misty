@@ -229,5 +229,6 @@ One table (`verification_codes`), two endpoints plus `/health`, two storage adap
 - [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) — task walkthroughs and the pre-push checklist
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — deploy shape, variables, key provisioning, troubleshooting
 
-The shared telemetry pilot is opt-in through process environment variables.
+Set `TELEMETRY_ENABLED=true`, select `TELEMETRY_ENV`, and supply
+`OTEL_EXPORTER_OTLP_ENDPOINT` to export workflow telemetry.
 [Producer settings and collection runbook](../../docs/OBSERVABILITY-COLLECTION.md)

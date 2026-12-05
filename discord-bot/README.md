@@ -445,7 +445,7 @@ parallel to team-tracking's scoped-key auth.
 
 | Configuration | Default | Meaning |
 | --- | --- | --- |
-| `RECORDING_TRACE_ENABLED` | `false` | Enable restricted recording diagnostics on the bot. Filter Railway logs in one environment by `trace_id` to join bot stop events to the meeting request. |
+| `RECORDING_TRACE_ENABLED` | `false` | Enable restricted recording diagnostics on the bot. Filter OTLP receipts in one environment by `trace_id` to join bot stop events to the meeting request. |
 | `HELPER_TOOLS_ENABLED` | `false` | Literal `true` enables authorized document retrieval and command tools for Discord mentions and DMs |
 
 Enable only after retrieval and the destination's channel configuration are
@@ -962,5 +962,6 @@ through the normal deployment step after rollout. This command is deliberately
 not a helper/model tool. See [OAuth operations](../services/connectors/docs/GITHUB-LINKING.md)
 for scopes, callback/volume setup and recovery. No private repository Q&A is added.
 
-The shared telemetry pilot is opt-in through process environment variables.
+Set `TELEMETRY_ENABLED=true`, select `TELEMETRY_ENV`, and supply
+`OTEL_EXPORTER_OTLP_ENDPOINT` to export workflow telemetry.
 [Producer settings and collection runbook](../docs/OBSERVABILITY-COLLECTION.md)

@@ -1,0 +1,33 @@
+# Optional private relay for operators who also need the recording cohort reports.
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: ${env:MISTY_OTLP_LISTEN:-127.0.0.1:4319}
+processors:
+  batch:
+    send_batch_size: 256
+    send_batch_max_size: 256
+exporters:
+  otlp_http:
+    endpoint: ${env:OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4318}
+  file/receipts:
+    path: ${env:MISTY_OTLP_ARCHIVE}/receipts.jsonl
+    rotation:
+      max_megabytes: 16
+      max_days: 7
+      max_backups: 16
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlp_http, file/receipts]
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlp_http]
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlp_http]

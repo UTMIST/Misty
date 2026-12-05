@@ -359,6 +359,8 @@ test('unconfigured recording surface traces denied and eligible starts through t
   const output = execFileSync(
     process.execPath,
     [
+      '--import',
+      new URL('../test-support/captureReceipts.js', import.meta.url).href,
       '--input-type=module',
       '-e',
       `
@@ -377,7 +379,11 @@ test('unconfigured recording surface traces denied and eligible starts through t
     assert.match(failed.content, /isn't configured/);
   `,
     ],
-    { cwd: fileURLToPath(new URL('..', import.meta.url)), encoding: 'utf8' },
+    {
+      cwd: fileURLToPath(new URL('..', import.meta.url)),
+      encoding: 'utf8',
+      env: { ...process.env, TELEMETRY_ENV: 'local' },
+    },
   );
   const events = output.trim().split('\n').filter(Boolean).map(JSON.parse);
   assert.deepEqual(

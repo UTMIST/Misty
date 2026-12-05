@@ -59,9 +59,7 @@ def install_workflow(root, feature):
                 "package.json",
                 "scripts/recording-report.js",
                 "src/meeting/recordingProjection.js",
-                "src/meeting/stopTrace.js",
-                "src/telemetry.js",
-                "src/telemetryContract.json",
+                "src/meeting/recordingEvent.js",
             )
         )
     else:
@@ -305,16 +303,6 @@ class DashboardHostTests(unittest.TestCase):
                     ("summary", []),
                     ("prune", []),
                     ("import", [*source, "--input", export]),
-                    (
-                        "railway",
-                        [
-                            *source,
-                            "--environment-id",
-                            "00000000-0000-4000-8000-000000000001",
-                            "--service-id",
-                            "00000000-0000-4000-8000-000000000002",
-                        ],
-                    ),
                 ):
                     with self.subTest(command=command, target=path.name):
                         result = subprocess.run(
@@ -328,7 +316,6 @@ class DashboardHostTests(unittest.TestCase):
                                 env,
                                 *options,
                             ],
-                            env={**os.environ, "RAILWAY_VIEWER_TOKEN": ""},
                             capture_output=True,
                         )
                         self.assertNotEqual(result.returncode, 0)

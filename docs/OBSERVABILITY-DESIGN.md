@@ -5,12 +5,11 @@ The dashboard must show both the end of capture and the delivery of the requeste
 Use the same measurement rules for answers, catalog updates, and the proposed features.
 [Dashboard wireframes](OBSERVABILITY-VIEWS.md#overview) · [Implementation tickets and definitions of done](OBSERVABILITY-IMPLEMENTATION.md) · [Design issue #342](https://github.com/UTMIST/Misty/issues/342)
 
-## Distributed traces in Railway logs
+## Distributed traces and workflow receipts
 
-Keep logs in Railway for the first implementation. Emit one structured JSON line to stdout per
-observation. A maintainer can filter the environment's logs by `trace_id` to follow one attempt
-across deployments, or by component and operation to investigate the same dependency across attempts.
-Use the OpenTelemetry trace model for the shape of the data. [OpenTelemetry traces](https://opentelemetry.io/docs/concepts/signals/traces/) · [Railway logs](https://docs.railway.com/observability/logs)
+The OpenTelemetry SDKs create spans for timed operations and send correlated log
+records for lifecycle observations. A maintainer can follow one trace across
+deployments in the OTLP backend. [Collection and replay](OBSERVABILITY-COLLECTION.md)
 
 | Field | What the producer records |
 | --- | --- |
@@ -116,12 +115,10 @@ For cost per completion, use the same group of attempts for the cost and the cou
 Divide their known provider cost, including retry costs, by their confirmed completions.
 Show usage coverage with the result. Leave the result blank when the group has no confirmed completions.
 
-Start the staging trial with a synthetic recording. From its Railway records, reconstruct the
+Start the staging trial with a synthetic recording. From its OTLP records, reconstruct the
 call tree and the capture, save, and delivery outcomes. Replay the records out of order with a
 duplicate delivery acknowledgment and verify the same state and counts. Repeat with the
-acknowledgment missing and a bot restart to verify unknown delivery. A future migration can
-map the same records to an OpenTelemetry exporter or another log store. Use this replay to
-check the new destination against Railway before switching readers.
+acknowledgment missing and a bot restart to verify unknown delivery.
 
 Test the overview with a lead and the timeline with a maintainer.
 Keep the existing runner alerts. Readiness polling has a separate approval process.

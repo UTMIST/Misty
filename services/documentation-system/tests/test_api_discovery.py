@@ -335,8 +335,11 @@ def test_http_runner_imports_nested_shares_through_catalog_and_reuses_refresh(ct
                 200,
                 json={"items": listings[folder_id], "next_page_token": None, "incomplete": False},
             )
-        return client.request(
+        result = client.request(
             request.method, request.url.path, headers=dict(request.headers), content=request.content
+        )
+        return httpx.Response(
+            result.status_code, headers=dict(result.headers), content=result.content
         )
 
     settings = Settings(

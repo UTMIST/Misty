@@ -1,0 +1,416 @@
+{
+  "uid": "misty-workflows",
+  "title": "Misty workflow observations",
+  "schemaVersion": 39,
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "refresh": "30s",
+  "templating": {
+    "list": [
+      {
+        "type": "custom",
+        "name": "environment",
+        "query": "local,staging,production",
+        "current": {
+          "text": "local",
+          "value": "local"
+        }
+      },
+      {
+        "type": "custom",
+        "name": "traffic",
+        "query": "member,synthetic,background",
+        "current": {
+          "text": "member",
+          "value": "member"
+        }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Recording receipts",
+      "description": "Expand the trace ID to follow capture, drain, save and Discord delivery. A send acknowledgement and a catalog acknowledgement are separate receipts.",
+      "type": "logs",
+      "datasource": {
+        "uid": "loki",
+        "type": "loki"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "uid": "loki",
+            "type": "loki"
+          },
+          "expr": "{deployment_environment_name=\"$environment\",service_name=~\".+\"} | traffic = \"$traffic\" | schema = \"misty.recording.v1\"",
+          "queryType": "range"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Answers and delivery",
+      "description": "An admitted request without a terminal result is unresolved. Partial delivery and failed delivery retain their own outcomes.",
+      "type": "logs",
+      "datasource": {
+        "uid": "loki",
+        "type": "loki"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "uid": "loki",
+            "type": "loki"
+          },
+          "expr": "{deployment_environment_name=\"$environment\",service_name=~\".+\"} | traffic = \"$traffic\" | operation =~ \"answer(\\\\..*)?\"",
+          "queryType": "range"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Catalog search",
+      "description": "Compare complete, incomplete and unverified search results separately.",
+      "type": "logs",
+      "datasource": {
+        "uid": "loki",
+        "type": "loki"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "uid": "loki",
+            "type": "loki"
+          },
+          "expr": "{deployment_environment_name=\"$environment\",service_name=~\".+\"} | traffic = \"$traffic\" | operation = \"catalog.search\" | event_name = \"end\"",
+          "queryType": "range"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Discovery, refresh and freshness",
+      "description": "Expand the measures on each completed run. Missing inventory leaves freshness unknown.",
+      "type": "logs",
+      "datasource": {
+        "uid": "loki",
+        "type": "loki"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "uid": "loki",
+            "type": "loki"
+          },
+          "expr": "{deployment_environment_name=\"$environment\",service_name=~\".+\"} | traffic = \"$traffic\" | operation =~ \"catalog\\\\.(discovery|refresh|freshness)\"",
+          "queryType": "range"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Login workflow",
+      "description": "Follow the trace through directory lookup, code delivery, confirmation and redemption.",
+      "type": "logs",
+      "datasource": {
+        "uid": "loki",
+        "type": "loki"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "uid": "loki",
+            "type": "loki"
+          },
+          "expr": "{deployment_environment_name=\"$environment\",service_name=~\".+\"} | traffic = \"$traffic\" | operation =~ \"login\\\\..+\"",
+          "queryType": "range"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Dependency failures",
+      "description": "These are observed failures. Use the trace to inspect retries and the caller.",
+      "type": "logs",
+      "datasource": {
+        "uid": "loki",
+        "type": "loki"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "uid": "loki",
+            "type": "loki"
+          },
+          "expr": "{deployment_environment_name=\"$environment\",service_name=~\".+\"} | traffic = \"$traffic\" | event_name = \"end\" | result =~ \"failed|ambiguous|unavailable|denied|timeout|timed_out|internal_error|storage_unavailable|directory_unavailable\"",
+          "queryType": "range"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Collector scrape availability",
+      "description": "1 means Prometheus could scrape the Collector. A missing series leaves availability unknown.",
+      "type": "timeseries",
+      "datasource": {
+        "uid": "prometheus",
+        "type": "prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "uid": "prometheus",
+            "type": "prometheus"
+          },
+          "expr": "up{job=\"opentelemetry-collector\"}",
+          "queryType": "range"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Collector export failures",
+      "description": "Failed log export attempts per second. A later successful retry can deliver the same batch.",
+      "type": "timeseries",
+      "datasource": {
+        "uid": "prometheus",
+        "type": "prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "uid": "prometheus",
+            "type": "prometheus"
+          },
+          "expr": "sum by (exporter) (rate(otelcol_exporter_send_failed_log_records_total[$__rate_interval]))",
+          "queryType": "range"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Answer delivery outcomes",
+      "type": "timeseries",
+      "description": "Completed observed spans by outcome. An absent series leaves the result unknown. Open the cohort report to include unfinished work.",
+      "gridPos": {
+        "x": 0,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "tempo",
+        "uid": "tempo"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "tempo",
+            "uid": "tempo"
+          },
+          "refId": "A",
+          "queryType": "traceql",
+          "metricsQueryType": "range",
+          "query": "{resource.deployment.environment.name = \"$environment\" && span.misty.traffic = \"$traffic\" && name =~ \"answer\"} | count_over_time() by (name, span.misty.result)"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "Search completeness",
+      "type": "timeseries",
+      "description": "Completed observed spans by outcome. An absent series leaves the result unknown. Open the cohort report to include unfinished work.",
+      "gridPos": {
+        "x": 12,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "tempo",
+        "uid": "tempo"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "tempo",
+            "uid": "tempo"
+          },
+          "refId": "A",
+          "queryType": "traceql",
+          "metricsQueryType": "range",
+          "query": "{resource.deployment.environment.name = \"$environment\" && span.misty.traffic = \"$traffic\" && name =~ \"catalog[.]search\"} | count_over_time() by (name, span.misty.result)"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "title": "Catalog run outcomes",
+      "type": "timeseries",
+      "description": "Completed observed spans by outcome. An absent series leaves the result unknown. Open the cohort report to include unfinished work.",
+      "gridPos": {
+        "x": 0,
+        "y": 40,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "tempo",
+        "uid": "tempo"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "tempo",
+            "uid": "tempo"
+          },
+          "refId": "A",
+          "queryType": "traceql",
+          "metricsQueryType": "range",
+          "query": "{resource.deployment.environment.name = \"$environment\" && span.misty.traffic = \"$traffic\" && name =~ \"catalog[.](discovery|refresh)\"} | count_over_time() by (name, span.misty.result)"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "title": "Login outcomes",
+      "type": "timeseries",
+      "description": "Completed observed spans by outcome. An absent series leaves the result unknown. Open the cohort report to include unfinished work.",
+      "gridPos": {
+        "x": 12,
+        "y": 40,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "tempo",
+        "uid": "tempo"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "tempo",
+            "uid": "tempo"
+          },
+          "refId": "A",
+          "queryType": "traceql",
+          "metricsQueryType": "range",
+          "query": "{resource.deployment.environment.name = \"$environment\" && span.misty.traffic = \"$traffic\" && name =~ \"login[.](start|confirm|redeem)\"} | count_over_time() by (name, span.misty.result)"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "title": "Resident process memory",
+      "type": "timeseries",
+      "description": "All traffic in this process. Each process instance has its own series.",
+      "gridPos": {
+        "x": 0,
+        "y": 48,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "uid": "prometheus",
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "uid": "prometheus",
+            "type": "prometheus"
+          },
+          "expr": "process_memory_usage_bytes{deployment_environment_name=\"$environment\"}",
+          "legendFormat": "{{service_name}} {{service_instance_id}}"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "title": "Process CPU cores",
+      "type": "timeseries",
+      "description": "All traffic in this process. Each process instance has its own series.",
+      "gridPos": {
+        "x": 12,
+        "y": 48,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "uid": "prometheus",
+        "type": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "uid": "prometheus",
+            "type": "prometheus"
+          },
+          "expr": "rate(process_cpu_time_seconds_total{deployment_environment_name=\"$environment\"}[$__rate_interval])",
+          "legendFormat": "{{service_name}} {{service_instance_id}}"
+        }
+      ]
+    }
+  ]
+}
