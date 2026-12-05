@@ -117,13 +117,61 @@ The window is short on purpose. A held session keeps its Transcribe streams park
 
 ## Concurrency in the WebSocket handler
 
+### Finalized subtitle delivery
+
+Live subtitles reuse the existing bot-initiated authenticated socket. The bot
+opens one connection per meeting, with one active recording per Discord server;
+two servers recording concurrently have separate sessions, sockets, and queues.
+A stopping session can overlap the next session while its final results drain.
+The bot therefore binds captions and cleanup to session-owned thread objects,
+not to whichever session currently occupies the server map.
+
+The transcriber stores each final result in the ordinary transcript **before**
+calling its optional synchronous observer on the event loop. Observer failures
+cannot erase words or kill transcription. Sessions map word timestamps through
+the existing speaker anchors and close immutable chunks at each AWS final-result
+boundary, using the existing segmentation rules within that result. The full
+HTTP transcript and PDF continue to regroup all words as before.
+
+At the API boundary, one nonblocking enqueue function allocates the per-session
+sequence and inserts the event without yielding. One sender consumes the FIFO,
+awaiting each socket send. This prevents concurrent speakers from assigning
+numbers in one order and sending in another. Completion uses the same FIFO and
+is inserted only after all speaker closes finish; it precedes the independent
+report builder. The wire fields and queue limits live in [API.md](API.md#optional-messages-the-server-sends).
+
+Sequence order is **finalization/delivery order**, not speech chronology. Each
+speaker has an independent AWS stream, so earlier speech may finalize later.
+The bot sends its first chunk as soon as its thread is ready, then sorts only
+within each subsequent two-second batch by `start_ms`, breaking ties
+with sequence. Previously posted messages stay unchanged. Late captions may
+appear in a later batch, which is an accepted trade-off for immutable history.
+
+This is an in-memory delivery queue, not durable messaging. No replay or
+reconnection is implemented. Sequence numbers help detect gaps and validate
+completion; they do not recover dropped chunks or acknowledge Discord delivery.
+The bounded queue and send timeout isolate a slow consumer from audio and PDF
+work. Client-side buffering and cleanup are bounded too; archive and error
+notifications remain best-effort when Discord is unavailable.
+
+Polling would avoid an outgoing-event protocol, but the existing endpoint
+rebuilds and transfers the entire transcript on each request, including during
+silence. WS sends only new finalized chunks and avoids the polling interval.
+Neither approach makes AWS finalize speech sooner. No fixed worst-case live
+subtitle delay is promised, and no provider stabilization setting is changed.
+Temporary content-free latency measurements are documented in the
+[recording guide](../../../docs/MEETING-RECORDING.md#live-subtitles); the
+`TEMP_SUBTITLE_LATENCY` comments mark the diagnostics for removal after branch testing.
+
+### Audio ingest
+
 Three things in `stream_meeting` exist because of specific failures:
 
 - **`session.feed` runs on a thread** (`asyncio.to_thread`). Opus decode is blocking CPU work; running it on the event loop would stall every *other* meeting's connection.
 - **A raising `feed` drops one frame, not the meeting.** The broad `except` around it is deliberate — but it is pointedly *not* `except WebSocketDisconnect`, which must still propagate and break the loop.
 - **A second connect for an active `session_id` closes cleanly** with 1008 rather than crashing the handler post-accept, and leaves the existing session untouched.
 
-Malformed binary framing and feed failures drop the frame; unparseable JSON and text matching neither control shape are silently skipped. Only the binary path counts drops (`empty_ws_frame`, `malformed_ws_frame`, `feed_raised`); ignored text has no counter or log. Control values are not fully validated: an unhashable `speaker_id` raises out of the handler and enters disconnect recovery. Send string speaker/name values and preserve nonfatal handling when extending the protocol; see the [wire-contract limitation](API.md#messages-the-server-accepts).
+Malformed binary framing and feed failures drop the frame; unparseable JSON and text matching neither control shape are silently skipped. Only the binary path counts drops (`empty_ws_frame`, `malformed_ws_frame`, `feed_raised`); ignored text has no counter or log. The receive loop skips speaker controls with a non-string ID or display name. See the [wire contract](API.md#messages-the-server-accepts).
 
 The AWS client uses a yielding input buffer (`src/stt/client.py`). The SDK's
 default buffer immediately raises `BlockingIOError` when empty, and CRT retries

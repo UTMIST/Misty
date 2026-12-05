@@ -6,6 +6,7 @@ import { startHealthServer } from './healthServer.js';
 import { wireDiscordClient } from './adapters/discord/index.js';
 import { makeMeetingPosters, meetingRequestTransport } from './adapters/discord/meetingPosts.js';
 import { startMeetingDelivery } from './meeting/meetingDelivery.js';
+import { makeSubtitleAdapter } from './adapters/discord/subtitles.js';
 import { runtimeMode } from './runtimeMode.js';
 
 async function main() {
@@ -49,7 +50,10 @@ async function main() {
       partials: [Partials.Channel],
     });
   }
-  const appContext = createAppContext(config, makeMeetingPosters(client));
+  const appContext = createAppContext(config, {
+    ...makeMeetingPosters(client),
+    subtitleAdapter: client ? makeSubtitleAdapter() : undefined,
+  });
   if (client) {
     wireDiscordClient(client, { commands, appContext });
     client.once('clientReady', (c) => console.log(`Bot ready as ${c.user.tag}`));

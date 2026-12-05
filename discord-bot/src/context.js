@@ -41,7 +41,10 @@ import { createMeetingDelivery } from './meeting/meetingDelivery.js';
  * @param {Function} [deps.postMeetingLink] Posts/edits an existing saved record's link.
  * @returns {object} Shared application context passed through the router.
  */
-export function createAppContext(config, { poster, notify, postMeetingLink } = {}) {
+export function createAppContext(
+  config,
+  { poster, notify, postMeetingLink, subtitleAdapter } = {},
+) {
   const directory = createDirectoryClient({
     baseUrl: config.directoryBaseUrl,
     apiKey: config.directoryApiKey,
@@ -100,6 +103,7 @@ export function createAppContext(config, { poster, notify, postMeetingLink } = {
       makeRecorder: (o) => createRecorder(o),
       poster: poster ?? (async () => {}),
       notify: notify ?? (async () => {}),
+      subtitleAdapter,
       deliverRecord: meetingDelivery?.deliver,
       now: Date.now,
     });

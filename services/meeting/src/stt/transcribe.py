@@ -12,6 +12,7 @@ of any AWS SDK/network/credential dependency.
 import asyncio
 import contextlib
 import logging
+from time import monotonic
 
 from amazon_transcribe.exceptions import BadRequestException
 
@@ -64,7 +65,8 @@ class _StreamingTranscription:
     so ``send()`` never blocks the ingest path and never touches asyncio state
     from the wrong thread.
 
-    Public contract: ``start`` / ``send`` / ``words`` / ``aclose`` / ``abort``.
+    Public contract: ``start`` / ``send`` / ``words`` / ``aclose`` / ``abort``,
+    plus optional ``set_final_callback`` and the ``flush_outcome`` indicator.
 
     Restarts: AWS ends a streaming session on its own (idle timeout, or the 4h
     per-stream cap). Each session reports word times relative to ITS OWN start,
@@ -86,6 +88,7 @@ class _StreamingTranscription:
         self._words: list[dict] = []
         self.flush_outcome = "success"
         self._close_deadline = None
+        self._on_final = None
         self._closing = False
         # Distinct from ``_closing``: abort() is a hard teardown, and it can
         # land BEFORE the scheduled _spawn() has run. ``_spawn`` checks this so
@@ -98,6 +101,33 @@ class _StreamingTranscription:
         self._sent_bytes = 0
         self._delivered_bytes = 0
         self._attempted_bytes = 0
+        # TEMP_SUBTITLE_LATENCY: temporary measurement state; remove after branch testing.
+        self._latency_started_at: float | None = None
+        self._latency_events: set[str] = set()
+
+    def _measure_latency(self, event: str) -> None:
+        # TEMP_SUBTITLE_LATENCY: removable stub; IDs/timings only, never audio or text.
+        # Remove this helper, its state/import, and its call sites after branch testing.
+        if self._on_final is None or event in self._latency_events:
+            return
+        now = monotonic()
+        if self._latency_started_at is None:
+            self._latency_started_at = now
+        self._latency_events.add(event)
+        _logger.info(
+            "TEMP_SUBTITLE_LATENCY stream_id=%s event=%s elapsed_ms=%.1f",
+            id(self),
+            event,
+            (now - self._latency_started_at) * 1000,
+        )
+
+    def set_final_callback(self, callback) -> None:
+        """Observe each immutable final result on the pump's event loop.
+
+        The observer must be synchronous/nonblocking. Subtitle delivery never
+        owns the transcript: store words first and isolate observer failures.
+        """
+        self._on_final = callback
 
     def _resolve_client(self):
         if self._client is None:
@@ -136,6 +166,7 @@ class _StreamingTranscription:
             _logger.debug("dropping %s bytes of audio: stream is closing", len(pcm))
             return
         try:
+            self._measure_latency("first_audio_queued")  # TEMP_SUBTITLE_LATENCY
             self._loop.call_soon_threadsafe(self._queue.put_nowait, pcm)
         except RuntimeError:
             pass  # loop already closed; nothing to do
@@ -347,6 +378,7 @@ class _StreamingTranscription:
         # A failed send consumes its slot in the source audio timeline. Queued
         # or carried chunks still belong to this or a later provider session.
         offset_ms = self._attempted_bytes // self._bytes_per_ms
+        self._measure_latency("aws_connect_started")  # TEMP_SUBTITLE_LATENCY
         stream = await asyncio.wait_for(
             client.start_stream_transcription(
                 language_code=LANGUAGE_CODE,
@@ -355,6 +387,7 @@ class _StreamingTranscription:
             ),
             SESSION_CONNECT_TIMEOUT_S,
         )
+        self._measure_latency("aws_connected")  # TEMP_SUBTITLE_LATENCY
 
         async def consume() -> None:
             try:
@@ -365,8 +398,18 @@ class _StreamingTranscription:
                     for result in transcript.results or []:
                         # Partials get revised; only finals may reach the transcript.
                         if result.is_partial:
+                            self._measure_latency("first_partial")
                             continue
-                        self._words.extend(_words_from_result(result, offset_ms))
+                        words = _words_from_result(result, offset_ms)
+                        self._words.extend(words)
+                        if words:
+                            self._measure_latency("first_final")  # TEMP_SUBTITLE_LATENCY
+                        if words and self._on_final is not None:
+                            try:
+                                self._on_final(words)
+                            except Exception:  # noqa: BLE001 -- subtitles are optional
+                                _logger.warning("subtitle final-result observer failed")
+
             except BadRequestException as exc:
                 # AWS ends an idle speech-only stream with this specific error.
                 # Treat it as EOF whether /stop or the next packet arrives first.

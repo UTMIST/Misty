@@ -1,5 +1,5 @@
 import { pdfDeliveryNotices, unconfirmedStopNotice } from '../../messages/meeting.js';
-import { MessageFlags } from 'discord.js';
+import { ChannelType, MessageFlags } from 'discord.js';
 import { authMessages } from '../../messages/auth.js';
 import { renderRecordingAnnouncement } from '../../messages/helperActions.js';
 import { resolvePrincipal } from '../../auth/principal.js';
@@ -120,6 +120,7 @@ export async function handleRecordInteraction(interaction, appContext, recordCom
       textChannel: interaction.channel,
       subcommand: interaction.options.getSubcommand(false),
       name: interaction.options.getString?.('name') ?? null,
+      subtitles: interaction.options.getBoolean?.('subtitles') ?? true,
       save: interaction.options.getBoolean?.('save') ?? true,
     },
     appContext,
@@ -187,6 +188,18 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
   }
 
   if (subcommand === 'start') {
+    if (
+      request.textChannel?.type === ChannelType.GuildVoice ||
+      request.textChannel?.type === ChannelType.GuildStageVoice
+    ) {
+      noteStartRejected();
+      await reply(
+        'Starting a recording is not supported in voice-channel text chat. Run `/record start` in a server text channel while connected to voice. No recording was started.',
+      );
+      return payload;
+    }
+    const privateThread = request.textChannel?.type === ChannelType.PrivateThread;
+    const subtitlesRequested = request.subtitles ?? true;
     const voiceChannel = request.voiceChannel;
     if (!voiceChannel) {
       noteStartRejected();
@@ -218,6 +231,7 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
         requesterId: request.requesterId,
         name: request.name ?? null,
         save: request.save ?? true,
+        subtitles: subtitlesRequested && !privateThread,
       });
     } catch (e) {
       if (request.propagateErrors) throw new Error('Recording start failed');
@@ -250,7 +264,10 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
       const recordingChannel =
         activeRecording(appContext.meetingSurface, request.guildId)?.voiceChannel ?? voiceChannel;
       await reply(
-        `🔴 Misty is now recording in ${describeVoiceChannel(recordingChannel)}. ${autoStopMessage(recordingChannel)}`,
+        `🔴 Misty is now recording in ${describeVoiceChannel(recordingChannel)}. ${autoStopMessage(recordingChannel)}` +
+          (subtitlesRequested && privateThread
+            ? ' Live subtitles are off for this private thread.'
+            : ''),
         renderRecordingAnnouncement('start'),
       );
     } else await reply("Couldn't start recording — the recording state is unavailable.");
@@ -267,7 +284,10 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
       const active = activeRecording(appContext.meetingSurface, request.guildId);
       if (active)
         await reply(
-          activeStatusMessage(request, result, active, resolvedBotId),
+          activeStatusMessage(request, result, active, resolvedBotId) +
+            (result.subtitleThreadId && active.textChannelId === request.textChannel?.id
+              ? `\nLive subtitles: <#${result.subtitleThreadId}>`
+              : ''),
           active.textChannelId === request.textChannel?.id
             ? renderRecordingAnnouncement('status', result.elapsedMs ?? 0)
             : null,

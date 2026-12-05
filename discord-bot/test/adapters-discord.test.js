@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { MessageFlags } from 'discord.js';
+import { ChannelType, MessageFlags } from 'discord.js';
 import { defineCommand } from '../src/defineCommand.js';
 import {
   interactionToIntent,
@@ -366,6 +366,41 @@ function fakeRecordInteraction({ subcommand, voiceChannel = null, calls, guildId
 // subcommand auth (start='linked', status/stop='public') straight from metadata.
 const recordCommands = new Map([['record', record]]);
 
+for (const channelType of [ChannelType.GuildVoice, ChannelType.GuildStageVoice]) {
+  for (const subtitles of [true, false]) {
+    test(`/record start refuses voice-channel text chat (${channelType}, subtitles:${subtitles})`, async () => {
+      const calls = [];
+      let started = false;
+      const client = fakeClient();
+      wireDiscordClient(client, {
+        commands: recordCommands,
+        appContext: {
+          directory: { getPersonByDiscordId: async () => ({ id: 'p1' }) },
+          meetingSurface: {
+            start: () => {
+              started = true;
+              return { status: 'recording' };
+            },
+          },
+        },
+      });
+      const interaction = fakeRecordInteraction({
+        subcommand: 'start',
+        voiceChannel: { id: 'vc1' },
+        calls,
+      });
+      interaction.channel.type = channelType;
+      interaction.options.getBoolean = () => subtitles;
+      await client.emit(interaction);
+      assert.equal(started, false);
+      const content = calls.find((c) => c.method === 'editReply').payload.content;
+      assert.match(content, /not supported.*voice.channel.*chat/i);
+      assert.match(content, /text channel/i);
+      assert.match(content, /no recording.*started/i);
+    });
+  }
+}
+
 for (const save of [null, false, true]) {
   test(`/record start preserves the save option (${save})`, async () => {
     let started;
@@ -387,10 +422,7 @@ for (const save of [null, false, true]) {
       voiceChannel: { id: 'vc1' },
       calls: [],
     });
-    interaction.options.getBoolean = (name) => {
-      assert.equal(name, 'save');
-      return save;
-    };
+    interaction.options.getBoolean = (name) => (name === 'save' ? save : null);
     await client.emit(interaction);
     assert.equal(started.save, save ?? true);
     assert.equal(started.requesterId, 'u1');
@@ -491,8 +523,63 @@ test('/record start proceeds for a LINKED caller in a voice channel', async () =
 
   assert.ok(startArgs, 'a linked caller should reach meetingSurface.start');
   assert.equal(startArgs.voiceChannel, voiceChannel);
+  assert.equal(startArgs.subtitles, true);
   const edit = calls.find((c) => c.method === 'editReply');
   assert.match(edit.payload.content, /recording/i);
+});
+
+test('/record start in a private thread skips subtitle publication and tells the requester', async () => {
+  let started;
+  const calls = [];
+  const client = fakeClient();
+  wireDiscordClient(client, {
+    commands: recordCommands,
+    appContext: {
+      directory: { getPersonByDiscordId: async () => ({ id: 'p1' }) },
+      meetingSurface: {
+        start: async (args) => {
+          started = args;
+          return { status: 'recording' };
+        },
+      },
+    },
+  });
+  const interaction = fakeRecordInteraction({
+    subcommand: 'start',
+    voiceChannel: { id: 'v1' },
+    calls,
+  });
+  interaction.channel.type = ChannelType.PrivateThread;
+  await client.emit(interaction);
+  assert.equal(started.subtitles, false);
+  assert.equal(started.save, true);
+  assert.match(
+    calls.find((call) => call.method === 'editReply').payload.content,
+    /subtitles are off for this private thread/i,
+  );
+});
+
+test('/record start passes an explicit subtitles:false through to the meeting', async () => {
+  let startArgs;
+  const appContext = {
+    directory: { getPersonByDiscordId: async () => ({ id: 'p1' }) },
+    meetingSurface: {
+      start: (args) => {
+        startArgs = args;
+        return { status: 'recording' };
+      },
+    },
+  };
+  const client = fakeClient();
+  wireDiscordClient(client, { commands: recordCommands, appContext });
+  const interaction = fakeRecordInteraction({
+    subcommand: 'start',
+    voiceChannel: { id: 'vc1' },
+    calls: [],
+  });
+  interaction.options.getBoolean = (name) => (name === 'subtitles' ? false : null);
+  await client.emit(interaction);
+  assert.equal(startArgs.subtitles, false);
 });
 
 test('/record start fails closed (no start) when the directory is unavailable', async () => {
@@ -604,6 +691,31 @@ test('/record status is PUBLIC: works for an unlinked caller without a directory
   const edit = calls.find((c) => c.method === 'editReply');
   assert.match(edit.payload.content, /no recording in progress/i);
 });
+
+for (const sameOrigin of [true, false]) {
+  test(`/record status scopes the subtitle link to its origin (same origin: ${sameOrigin})`, async () => {
+    const calls = [];
+    const client = fakeClient();
+    wireDiscordClient(client, {
+      commands: recordCommands,
+      appContext: {
+        meetingSurface: {
+          status: () => ({ status: 'recording', elapsedMs: 12_000, subtitleThreadId: 'sub1' }),
+          activeSession: () => ({
+            sessionId: 's1',
+            voiceChannel: { id: 'vc1' },
+            textChannelId: sameOrigin ? 'tc1' : 'tc2',
+          }),
+        },
+      },
+    });
+    const interaction = fakeRecordInteraction({ subcommand: 'status', calls });
+    await client.emit(interaction);
+    const content = calls.find((c) => c.method === 'editReply').payload.content;
+    assert.equal(content.includes('Live subtitles: <#sub1>'), sameOrigin);
+    assert.match(content, /12s elapsed/);
+  });
+}
 
 test('/record status explains that Misty will join the voice channel when recording starts', async () => {
   const calls = [];

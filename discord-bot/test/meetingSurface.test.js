@@ -835,6 +835,35 @@ test('a saved recording stops forwarding immediately on a channel move', async (
   assert.ok(fakes.notifies.some(({ content }) => /moved voice channels/.test(content)));
 });
 
+test('a captioned recording with save disabled stops forwarding on a voice-channel move', async () => {
+  const fakes = makeFakes();
+  const surface = createMeetingSurface({ ...fakes, subtitleAdapter: {} });
+  await surface.start({
+    guildId: 'g1',
+    voiceChannel: { id: 'v1' },
+    textChannel: { id: 'tc1' },
+    save: false,
+  });
+  const { opts, sessionId } = fakes.openStreamCalls[0];
+  assert.equal(opts.subtitles, true);
+  assert.match(fakes.notifies[0].content, /searchable Discord subtitle thread/);
+  assert.doesNotMatch(fakes.notifies[0].content, /Google Doc/);
+  const frames = [];
+  fakes.stream.sendFrame = (...args) => frames.push(args);
+  fakes.recorder.stop = async () => {
+    fakes.makeRecorderCalls[0].sink.sendFrame('speaker', 0, Buffer.from('destination'));
+    opts.onEvent({
+      type: 'subtitles.complete',
+      session_id: sessionId,
+      status: 'complete',
+      last_sequence: 0,
+    });
+  };
+  assert.equal((await surface.updateVoiceChannel('g1', { id: 'v2' })).status, 'stopped');
+  assert.equal(frames.length, 0);
+  assert.equal(fakes.posterCalls.length, 1);
+});
+
 test('save:false recordings continue to follow channel moves', async () => {
   const fakes = makeFakes();
   const surface = createMeetingSurface({ ...fakes });

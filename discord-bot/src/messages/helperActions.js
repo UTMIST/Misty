@@ -72,6 +72,9 @@ export function renderActionSummary({
     commandName === 'record' && subcommand === 'start'
       ? `Save transcript and minutes as a Google Doc: ${(options.save ?? true) ? 'yes' : 'no'}`
       : null,
+    commandName === 'record' && subcommand === 'start'
+      ? `Publish live subtitles (except in private threads): ${(options.subtitles ?? true) ? 'yes' : 'no'}`
+      : null,
     commandName === 'record' && subcommand === 'stop'
       ? `Recording voice channel: ${request.recordingVoiceChannelId ? `<#${request.recordingVoiceChannelId}>` : 'no active recording'}. Applies only to the recording active when you asked.`
       : null,
