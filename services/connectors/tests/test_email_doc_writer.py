@@ -29,10 +29,15 @@ class Drive:
     def __init__(self):
         self.created = []
         self.perms = {"email-root": [ADMIN], "doc": [ADMIN]}
+        self.canonical_emails = {}
+        self.drop_creates = False
+        self.inject_on_readback = None
         self.deleted = []
         self.revoked = []
+        self.list_perm_kwargs = []
         self.pages = None
         self.trashed = False
+        self.exported = 0
         self.tag = "sub-1"
         self.seq = 0
 
@@ -77,6 +82,7 @@ class Files:
 
     def export(self, **kwargs):
         assert kwargs["mimeType"] == "text/plain"
+        self.d.exported += 1
         return Request(b"Archived forwarded email body")
 
     def delete(self, *, fileId, **kwargs):
@@ -89,14 +95,39 @@ class Permissions:
         self.d = drive
 
     def list(self, *, fileId, **kwargs):
-        return Request({"permissions": list(self.d.perms[fileId])})
+        self.d.list_perm_kwargs.append((fileId, kwargs))
+        include_published = kwargs.get("includePermissionsForView") == "published"
+        visible = [
+            p for p in self.d.perms[fileId] if include_published or p.get("view") != "published"
+        ]
+        return Request({"permissions": visible})
 
     def create(self, *, fileId, body, sendNotificationEmail=True, **kwargs):
         assert sendNotificationEmail is False
+        if not self.d.drop_creates:
+            stored = dict(body)
+            raw_email = (stored.get("emailAddress") or "").lower()
+            canonical = self.d.canonical_emails.get(raw_email, raw_email)
+            if raw_email in self.d.canonical_emails:
+                stored["emailAddress"] = canonical
+            # Match real Google Drive: creating a permission for a principal already
+            # present on the file returns the existing permission ID idempotently.
+            for existing in self.d.perms[fileId]:
+                if (
+                    existing.get("type") == stored.get("type")
+                    and (existing.get("emailAddress") or "").lower() == canonical
+                    and existing.get("role") == stored.get("role")
+                ):
+                    return Request({"id": existing["id"]})
+            self.d.seq += 1
+            pid = f"perm-{self.d.seq}"
+            self.d.perms[fileId].append(stored | {"id": pid})
+            if self.d.inject_on_readback is not None:
+                self.d.perms[fileId].append(dict(self.d.inject_on_readback))
+                self.d.inject_on_readback = None
+            return Request({"id": pid})
         self.d.seq += 1
-        pid = f"perm-{self.d.seq}"
-        self.d.perms[fileId].append(body | {"id": pid})
-        return Request({"id": pid})
+        return Request({"id": f"perm-{self.d.seq}"})
 
     def delete(self, *, fileId, permissionId, **kwargs):
         self.d.revoked.append(permissionId)
@@ -368,3 +399,99 @@ def test_execute_disables_retries_and_normalizes_uncertainty(status, uncertain):
         _execute(FailingRequest())
     assert exc.value.uncertain is uncertain
     assert "sensitive upstream body" not in str(exc.value)
+
+
+def test_share_recognizes_drive_canonicalized_alias_and_still_rejects_unrelated_grants():
+    drive = Drive()
+    drive.canonical_emails = {
+        "alice.alias@mail.utoronto.ca": "alice@utmist.ca",
+        "sponsors-alias@utmist.ca": "sponsorship@utmist.ca",
+    }
+    w = make_writer(drive)
+
+    perms = w.share("doc", "alice.alias@mail.utoronto.ca", ["sponsors-alias@utmist.ca"])
+    assert {(p.principal_type, p.principal, p.role) for p in perms} == {
+        ("user", "infra@utmist.ca", "owner"),
+        ("user", "alice@utmist.ca", "reader"),
+        ("group", "sponsorship@utmist.ca", "reader"),
+    }
+    assert drive.revoked == []
+
+    # Subsequent audience update with canonicalized alias still succeeds cleanly.
+    perms_after = w.share("doc", "alice.alias@mail.utoronto.ca", [])
+    assert {(p.principal_type, p.principal, p.role) for p in perms_after} == {
+        ("user", "infra@utmist.ca", "owner"),
+        ("user", "alice@utmist.ca", "reader"),
+    }
+
+    # Unrelated non-admin grant appearing on readback is still rejected and revoked.
+    drive2 = Drive()
+    drive2.canonical_emails = {"alice.alias@mail.utoronto.ca": "alice@utmist.ca"}
+    drive2.inject_on_readback = {
+        "id": "perm-rogue",
+        "type": "user",
+        "emailAddress": "bob@utmist.ca",
+        "role": "reader",
+    }
+    with pytest.raises(EmailDocWriteError, match="unexpected_acl"):
+        make_writer(drive2).share("doc", "alice.alias@mail.utoronto.ca", [])
+    assert "perm-rogue" in drive2.revoked
+
+
+def test_allowlisted_recipients_without_existing_access_receive_grants_and_are_verified():
+    drive = Drive()
+    w = GoogleEmailDocWriter(
+        root_folder_id="email-root",
+        admin_emails=["infra@utmist.ca", "president@utmist.ca", "exec@utmist.ca"],
+        drive=drive,
+    )
+    perms = w.share("doc", "president@utmist.ca", ["exec@utmist.ca"])
+    assert {(p.principal_type, p.principal, p.role) for p in perms} == {
+        ("user", "infra@utmist.ca", "owner"),
+        ("user", "president@utmist.ca", "reader"),
+        ("group", "exec@utmist.ca", "reader"),
+    }
+
+    # Unsharing the allowlisted group revokes its direct reader grant while keeping owner + submitter.
+    perms_private = w.share("doc", "president@utmist.ca", [])
+    assert {(p.principal_type, p.principal, p.role) for p in perms_private} == {
+        ("user", "infra@utmist.ca", "owner"),
+        ("user", "president@utmist.ca", "reader"),
+    }
+
+    # If Drive fails to materialize grants for allowlisted recipients, share fails closed.
+    drive_dropped = Drive()
+    drive_dropped.drop_creates = True
+    w_dropped = GoogleEmailDocWriter(
+        root_folder_id="email-root",
+        admin_emails=["infra@utmist.ca", "president@utmist.ca", "exec@utmist.ca"],
+        drive=drive_dropped,
+    )
+    with pytest.raises(EmailDocWriteError, match="sharing_incomplete"):
+        w_dropped.share("doc", "president@utmist.ca", ["exec@utmist.ca"])
+
+
+def test_published_view_permissions_are_requested_and_rejected_on_share_and_fetch():
+    drive = Drive()
+    # Only visible when includePermissionsForView="published" is passed!
+    drive.perms["doc"].append(
+        {
+            "id": "pub-rendition",
+            "type": "anyone",
+            "role": "reader",
+            "view": "published",
+        }
+    )
+    w = make_writer(drive)
+
+    with pytest.raises(EmailDocWriteError, match="unexpected_acl"):
+        w.fetch("doc")
+    assert drive.exported == 0
+    assert any(
+        fid == "doc" and kw.get("includePermissionsForView") == "published"
+        for fid, kw in drive.list_perm_kwargs
+    )
+
+    with pytest.raises(EmailDocWriteError, match="unexpected_acl"):
+        w.share("doc", "alice@utmist.ca", [])
+    assert "pub-rendition" in drive.revoked
