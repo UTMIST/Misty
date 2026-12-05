@@ -197,6 +197,9 @@ Two kinds of key are accepted:
 | `docs:write` | Mutating `/docs` endpoints (`POST`, `PATCH`, `DELETE`) except `POST /docs/index` |
 | `docs:index` | `POST /docs/index` — admin (re-)indexing, which spends embedding-provider budget — and `GET /docs/index/status` |
 | `act-as-user` | Literal additional scope for `X-On-Behalf-Of`, including for admins and writes with person context |
+| `emails:read` | Submitter-scoped `/email-submissions` reads when combined with literal `act-as-user` and `X-On-Behalf-Of` |
+| `emails:write` | `POST /email-submissions/poll` and `/email-submissions/poll-runs/{run_id}` |
+| `emails:admin` | Operator listing/inspection across submitters, terminal failure marking, and notification retries |
 | `admin` | Wildcard for endpoint scopes; does not substitute for literal assertion scopes |
 
 Search always requires person or channel context; see [authorized retrieval](#authorized-retrieval-post-search)
@@ -990,3 +993,61 @@ resolves that identity. Internal callers authenticate with `X-API-Key`.
 Keep the generation inside the bot. Models select lexical terms and an optional
 branch. The read credential is restricted to trusted bot deployments that reserve
 before inference. These operations are independent of catalog document visibility.
+
+## Forwarded-email submissions
+
+These endpoints own durable forwarded-email intake, active-member identity
+binding, deduplication, and threaded receipt/failure-notice state (#457). Input
+models forbid extra fields and hide submitted values in validation errors;
+responses and audit logs omit message bodies, `untrusted_claimed_headers`,
+`verified_sender_email`, and `outer_message_id`.
+
+| Method/path | Scope | Behavior |
+|---|---|---|
+| `POST /email-submissions/poll?limit=25&max_pages=5&page_token=&advance_watermark=true` | `emails:write` | Poll unseen `INBOX` messages via connectors (returning `next_page_token` to resume pagination across batches), bind active members, send due receipts, prune expired rows |
+| `POST /email-submissions/poll-runs/{run_id}` | `emails:write` | Acquire singleton poller guard (`200` acquired, `409` occupied) |
+| `DELETE /email-submissions/poll-runs/{run_id}` | `emails:write` | Release matching poller guard (`200` released, `409` mismatch/absent) |
+| `GET /email-submissions` | `emails:read` + `act-as-user` + `X-On-Behalf-Of` (or `emails:admin`) | List sanitized submissions (`?status=&receipt_status=`) |
+| `GET /email-submissions/{submission_id}` | `emails:read` + `act-as-user` + `X-On-Behalf-Of` (or `emails:admin`) | Inspect one sanitized submission (`404` when absent or owned by another person) |
+| `POST /email-submissions/{submission_id}/fail` | `emails:admin` | `{error_code}` marks an accepted submission failed and queues one terminal failure notice |
+| `POST /email-submissions/{submission_id}/retry-notifications` | `emails:admin` | `?kind=receipt\|failure_notice` reconciles or retries a due/failed notification |
+
+### Identity, deduplication, and zero-backscatter rules
+
+1. **Mail authentication + active directory member:** `connectors` verifies a
+   single defect-free RFC 5322 `From:` mailbox against the topmost
+   `mx.google.com` `Authentication-Results` (`dmarc=pass` or `dmarc=none` with
+   organizationally aligned `dkim=pass`). `documentation-system` then resolves
+   that address through `team-tracking`'s `POST /people/search` JSON endpoint
+   (`primary_email` or verified `provider="email"` alias, `active_only=true`)
+   so sender addresses never appear in Team Tracking URLs or audit logs.
+   Unauthenticated, loop/bounce, non-inbox, unknown, and soft-retired senders
+   are recorded in `email_processed_messages` and **never** receive an outbound
+   email.
+2. **Directory outages and large backlogs resume safely:** `poll` resolves the
+   mailbox identity before choosing the query boundary (even when
+   `EMAIL_MAILBOX_IDENTITY` is unset) and owns the active scan's persisted
+   continuation in `email_inbox_state` (`scan_after_at`, `scan_page_token`,
+   `scan_had_failures`, and `scan_deferred_ids`). Multi-batch and multi-run
+   backlogs resume without re-scanning earlier pages, widening the initial
+   lookback window, stalling on a rejected Gmail `pageToken`, or letting
+   persistent inspection failures starve healthy messages behind them. If
+   `team-tracking` is unreachable or returns 5xx, the message is counted under
+   `directory_deferred`, left unmarked in `email_processed_messages`, and
+   retried on the next scan without advancing the watermark. Non-200 `5xx`/`408`
+   responses retain the polling guard unless the API attests completion of the
+   exact `run_id` via `X-Misty-Email-Poll-Completed`.
+3. **Deduplication vs. independent forwards:** provider/poll retries match on
+   `(mailbox_identity, gmail_message_id)` and MTA duplicates from the same
+   member match on `(mailbox_identity, submitter_person_id, outer_message_id)`.
+   Separate forwards by different members always create independent
+   `EmailSubmission` records.
+4. **Receipts, rate limits, and uncertain sends:** authenticated active members
+   receive a threaded plain-text receipt (or a single `rejected_oversize` /
+   terminal `failed` notice) capped at 5/hour per member and 30/hour globally.
+   Excess sends mark `receipt_status: "suppressed_rate_limit"` while keeping the
+   accepted submission durable. Ambiguous send outcomes (`uncertain: true`)
+   reconcile against `/google/gmail/receipt-check` before any retry so duplicate
+   emails are never sent blindly. Notification errors are tracked in
+   `notification_last_error` so sending or retrying a failure notice never
+   overwrites or clears the submission's `last_error`.

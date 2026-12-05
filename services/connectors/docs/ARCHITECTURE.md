@@ -223,8 +223,37 @@ See [the HTTP contract, adoption policy and recovery guide](../../team-tracking/
 
 ### GitHub MCP source reads
 
-The public reader uses a per-question stdio process with a read-only installation
-token. REST handles identity, installation membership and the exact branch
-head. Source comes from MCP; the tree anchors candidate paths and file hashes
+The public reader uses a per-question stdio process and a loopback listener that
+charges every upstream request to the request budget. The connector keeps the
+read-only installation token and verifies identity, installation membership
+and the exact branch head over REST. MCP navigates the source. The pinned tree
+anchors candidate paths and file hashes
 even when default-branch search races a new commit. Unknown visibility and
 provider outages fail closed. [Source contract](API.md#public-github-repository-operations)
+
+## Gmail forwarding mailbox
+
+`contracts/gmail.py` defines the `GmailMailbox` Protocol; `src/sources/gmail_google.py`
+owns the Google Gmail client and MIME/RFC 8601 parsing, wired in `src/api/deps.py`
+with its own Workspace user OAuth credentials (`gmail.readonly` and `gmail.send`)
+so mailbox access stays isolated from both the read-only Drive service account
+and the `drive.file` meeting writer. Each request builds a fresh no-retry
+`GmailHttp` transport and executes with `num_retries=0`, surfacing
+`GmailError(code, uncertain)`.
+
+Like `/fetch`, connectors is **not** the directory authorization boundary here:
+it verifies transport-level mail authentication from `mx.google.com` (checking
+only the topmost `Authentication-Results` header to block pre-injected headers,
+requiring a single defect-free RFC 5322 `From:` mailbox, comparing
+organizational domains via the Mozilla Public Suffix List for relaxed alignment,
+and enforcing loop and `MAX_EMAIL_BYTES` metadata/streamed raw-byte caps before
+parsing MIME), prunes attachment and `message/*` subtrees before text
+extraction, and separates the forwarder's note from quoted
+`untrusted_claimed_headers`. `documentation-system` resolves whether that
+authenticated address belongs to an active Misty member, owns deduplication and
+outbound rate limits, and reconciles `uncertain: true` reply outcomes via
+`/google/gmail/receipt-check` (checking `X-Misty-Receipt-ID` on the Gmail thread
+and falling back to a bounded `SENT` metadata scan across threads) before
+retrying a send. FastAPI's `RequestValidationError` handler strips submitted
+`input` values and redacts caller-supplied extra field names from 422 responses
+so private email fields are never echoed.

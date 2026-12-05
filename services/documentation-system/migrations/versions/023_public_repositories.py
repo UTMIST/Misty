@@ -1,14 +1,14 @@
 """Enroll public GitHub repositories and reserve daily Q&A spending.
 
-Revision ID: 022
-Revises: 021
+Revision ID: 023
+Revises: 022
 """
 
 from alembic import op
 import sqlalchemy as sa
 
-revision = "022"
-down_revision = "021"
+revision = "023"
+down_revision = "022"
 branch_labels = None
 depends_on = None
 

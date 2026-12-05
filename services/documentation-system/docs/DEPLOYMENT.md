@@ -197,6 +197,15 @@ Migration history:
   updating links. `doc_source_url_backfill` retains exact originals for rollback.
   Downgrading to `017` restores only rows still carrying the replacement URL and drops
   that rollback table; later URL edits and newly inserted documents survive.
+- **`022_email_submissions`** — adds `email_poll_run`, `email_inbox_state`,
+  `email_submissions`, `email_processed_messages`, and `email_outbound_sends` for
+  durable forwarded-email intake and rate-limited threaded receipts (#457).
+  Downgrading to `021` drops those five tables cleanly while preserving all
+  catalog, chunk, refresh-guard, meeting, and vocabulary-run records; stop
+  `email_poll` runners before downgrading.
+- **`023_public_repositories`** — adds repository enrollment and daily Q&A
+  spending tables. Downgrading to `022` drops both tables and preserves forwarded
+  email state. Disable repository Q&A before downgrading.
 
 Downgrading `008` removes the chunk table/index, preserving catalog records and full
 content. The database-level `vector` extension remains installed, even if `008`
@@ -988,7 +997,7 @@ are separate work.
 
 ## Public repository Q&A
 
-1. Apply migration 022. Configure the [connector read App](../../connectors/docs/DEPLOYMENT.md#public-repository-reader).
+1. Apply migration `023_public_repositories`. Configure the [connector read App](../../connectors/docs/DEPLOYMENT.md#public-repository-reader).
    Grant the catalog's existing connector consumer `github-public:read` alongside its existing scopes.
 2. Issue a named catalog key with `github-public:manage` to the enrolling maintainer.
    After owner approval, enroll by the current stable org and repository IDs.
@@ -1017,3 +1026,49 @@ To stop, set the daily cap to zero and redeploy the catalog or remove a single
 enrollment immediately. Disable the bot flag for new questions. Before restoring
 the cap, verify installation scope, current IDs, visibility and pricing.
 [HTTP operations](API.md#public-repository-qa)
+
+## Forwarded-email polling
+
+1. Provision separate Google Workspace mailboxes (`misty-staging@utmist.ca` in
+   staging, `misty@utmist.ca` in production) on `connectors` following its
+   [Gmail setup runbook](../../connectors/docs/DEPLOYMENT.md#gmail-forwarding-mailbox-setup),
+   confirming `utmist.ca` custom-domain DKIM and DMARC are enabled.
+2. Add `email-read,email-send` to `documentation-system`'s `connectors_` entry
+   in `connectors` `CONSUMER_KEYS` and redeploy `connectors`.
+3. Set `EMAIL_MAILBOX_IDENTITY` on `documentation-system` (`misty-staging@utmist.ca`
+   or `misty@utmist.ca`) and deploy migration `022`. Ensure `DIRECTORY_API_KEY`
+   retains `people:read` and `identifiers:read`.
+4. Issue a dedicated poller key from `services/documentation-system`:
+   ```bash
+   uv --project . run python -m src.cli issue --name email-poll-staging --scopes emails:write
+   ```
+5. Create one dedicated cron service named `doc-email-poll` in the Railway
+   dashboard (do not use legacy config-as-code files, which new Railway services
+   cannot opt into and which override dashboard values). Connect repository
+   `UTMIST/Misty` (branch `staging` in staging, `main` in production), keep the
+   root directory `/`, set
+   `RAILWAY_DOCKERFILE_PATH=/services/documentation-system/Dockerfile`, and leave
+   the Railway config file path blank. Set one replica, no HTTP healthcheck, no
+   pre-deploy command, and no automatic restart (the catalog API owns
+   migrations). Set `DOCS_BASE_URL` and configure `DOCS_API_KEY` and
+   `EMAIL_POLL_MONITOR_URL` as
+   [sealed Railway variables](https://docs.railway.com/variables#sealed-variables)
+   (no database or Google credentials on the runner). Exclude this worker when
+   cloning services into `dev` or PR previews, and gate the start command on
+   `RAILWAY_ENVIRONMENT_NAME` so a copied PR preview never polls:
+   - **Staging:** start command
+     ```sh
+     sh -c 'if [ "${RAILWAY_ENVIRONMENT_NAME:-}" = staging ]; then exec python -m src.email_poll --require-monitor; fi'
+     ```
+     and cron schedule `0 * * * *` (hourly, so Neon Postgres can sleep when idle).
+   - **Production:** start command
+     ```sh
+     sh -c 'if [ "${RAILWAY_ENVIRONMENT_NAME:-}" = production ]; then exec python -m src.email_poll --require-monitor; fi'
+     ```
+     and cron schedule `*/5 * * * *`.
+   After deploying or activating an environment, verify the deployed revision,
+   effective start command, and cron schedule in the Railway service Settings
+   and Cron Runs tab (or via `railway cron run`), and confirm a clean completion
+   heartbeat on `EMAIL_POLL_MONITOR_URL`. Pause the cron to disable polling.
+6. For stuck-guard recovery after confirming the old runner and API call have
+   stopped, release the exact run UUID with `DELETE /email-submissions/poll-runs/{run_id}`.
