@@ -157,12 +157,25 @@ def test_internal_traffic_provenance(
     assert events[-1]["traffic"] == expected
 
 
-def test_invalid_sdk_batch_settings_preserve_nested_work(monkeypatch):
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {
+            "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:1",
+            "OTEL_BSP_MAX_EXPORT_BATCH_SIZE": "257",
+            "OTEL_BSP_MAX_QUEUE_SIZE": "256",
+        },
+        {
+            "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT": "http://127.0.0.1:1/v1/metrics",
+            "OTEL_METRICS_EXEMPLAR_FILTER": "misspelled",
+        },
+    ],
+)
+def test_invalid_sdk_settings_preserve_nested_work(monkeypatch, settings):
     monkeypatch.setenv("TELEMETRY_ENABLED", "true")
     monkeypatch.setenv("TELEMETRY_ENV", "local")
-    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")
-    monkeypatch.setenv("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "257")
-    monkeypatch.setenv("OTEL_BSP_MAX_QUEUE_SIZE", "256")
+    for key, value in settings.items():
+        monkeypatch.setenv(key, value)
     with t.span("login.confirm", service="gateway"):
         with t.span("login.check"):
             assert t.trace_headers() == {}

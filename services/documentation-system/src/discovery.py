@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, m
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic_settings.exceptions import SettingsError
 
-from platform_auth.telemetry import span, trace_headers
+from platform_auth.telemetry import flush_on_exit, span, trace_headers
 
 
 class DiscoveryError(Exception):
@@ -493,6 +493,7 @@ def run_discovery(client, settings: Settings, state: State, save) -> ScanOutcome
     )
 
 
+@flush_on_exit()
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--status", action="store_true", help="print sanitized checkpoint counts")

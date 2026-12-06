@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import sys
@@ -109,8 +110,9 @@ def verify(work, endpoint, receipts, spans, batches, metrics):
             env = {
                 "OTEL_EXPORTER_OTLP_ENDPOINT": endpoint,
                 "OTEL_BLRP_SCHEDULE_DELAY": "20",
-                "OTEL_BSP_SCHEDULE_DELAY": "20",
-                "OTEL_METRIC_EXPORT_INTERVAL": "50",
+                # Hold completed spans in the SDK until Uvicorn handles SIGTERM.
+                "OTEL_BSP_SCHEDULE_DELAY": "60000",
+                "OTEL_METRIC_EXPORT_INTERVAL": "60000",
                 "PATH": os.environ["PATH"],
                 "TELEMETRY_ENABLED": "true",
                 "TELEMETRY_ENV": "local",
@@ -137,10 +139,12 @@ def verify(work, endpoint, receipts, spans, batches, metrics):
             def stop(p=child):
                 p.terminate()
                 try:
-                    p.wait(timeout=4)
+                    code = p.wait(timeout=4)
                 except subprocess.TimeoutExpired:
                     p.kill()
                     p.wait(timeout=4)
+                    raise
+                assert code in (0, -signal.SIGTERM), code
 
             stack.callback(stop)
             deadline = time.monotonic() + 10
@@ -195,7 +199,9 @@ def verify(work, endpoint, receipts, spans, batches, metrics):
             "process.memory.usage",
             "misty.workflow.completions",
         } <= {m.name for m in metrics}
-        assert spans and observed
+        assert spans and observed, (
+            f"Shutdown exported {len(spans)} spans and {len(observed)} receipts"
+        )
         actual = {(s.trace_id.hex(), s.span_id.hex(), s.name) for s in spans}
         for e in observed:
             if e["event_name"] == "end":
@@ -315,6 +321,7 @@ def verify(work, endpoint, receipts, spans, batches, metrics):
             },
             "linked_components": edges,
             "events_collected": len(events),
+            "spans_collected_after_shutdown": len(spans),
             "legacy_synthetic_email_locations": sorted(raw_locations),
             "member_or_login_values_in_collector": False,
         }
@@ -336,5 +343,10 @@ if __name__ == "__main__":
     else:
         from otlp_fixture import receive
 
-        with TemporaryDirectory() as folder, receive() as sink:
-            print(json.dumps(verify(Path(folder), *sink), indent=2))
+        from threading import Event
+
+        results = {}
+        for name, ack in (("healthy", None), ("metric_ack_withheld", Event())):
+            with TemporaryDirectory() as folder, receive(hold_metric_ack=ack) as sink:
+                results[name] = verify(Path(folder), *sink)
+        print(json.dumps(results, indent=2))

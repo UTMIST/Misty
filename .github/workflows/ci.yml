@@ -289,6 +289,10 @@ jobs:
         working-directory: .
         run: uv run --frozen --all-packages python scripts/telemetry/verify_login.py
 
+      - name: Verify catalog jobs exit with a stalled metrics receiver
+        working-directory: .
+        run: uv run --frozen --all-packages python scripts/telemetry/verify_jobs.py
+
   node-test:
     runs-on: ubuntu-latest
     defaults:
@@ -384,8 +388,11 @@ jobs:
             await withSpan('answer', async span => span.outcome('partial'));
             await flushTelemetry();"
           outcome_query=$(jq -r '.panels[] | select(.title == "Answer delivery outcomes") | .targets[0].query' observability/workflows.json | sed 's/\$environment/local/g;s/\$traffic/synthetic/g')
+          scrape_query=$(jq -r '.panels[] | select(.title == "Collector scrape availability") | .targets[0].expr' observability/workflows.json)
           for attempt in {1..30}; do
-            if curl --fail --silent --get http://localhost:3000/api/datasources/proxy/uid/loki/loki/api/v1/query_range \
+            if curl --fail --silent --get http://localhost:3000/api/datasources/proxy/uid/prometheus/api/v1/query \
+                --data-urlencode "query=$scrape_query" | jq -e 'any(.data.result[]?; .value[1] == "1")' &&
+               curl --fail --silent --get http://localhost:3000/api/datasources/proxy/uid/loki/loki/api/v1/query_range \
                 --data-urlencode 'query={service_name="discord-bot",deployment_environment_name="local"} | traffic="synthetic" | operation="answer" | result="partial"' \
                 | jq -e '.data.result | length > 0' &&
                curl --fail --silent --get http://localhost:3000/api/datasources/proxy/uid/prometheus/api/v1/query \

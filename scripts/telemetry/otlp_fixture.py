@@ -14,7 +14,7 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
 
 
 @contextmanager
-def receive():
+def receive(*, hold_metric_ack=None):
     receipts = []
     spans = []
     batches = []
@@ -49,6 +49,8 @@ def receive():
                 ).resource_metrics:
                     for scope in resource.scope_metrics:
                         metrics.extend(scope.metrics)
+                if hold_metric_ack is not None:
+                    hold_metric_ack.wait(15)
             elif self.path == "/v1/traces":
                 batch = ExportTraceServiceRequest.FromString(data)
                 for resource in batch.resource_spans:
@@ -76,6 +78,8 @@ def receive():
                 metrics,
             )
         finally:
+            if hold_metric_ack is not None:
+                hold_metric_ack.set()
             server.shutdown()
             thread.join()
 

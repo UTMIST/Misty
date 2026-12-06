@@ -25,7 +25,10 @@ The public gateway starts a fresh trace. Other services accept a single valid
 W3C parent after internal authentication. Only an explicitly trusted issued key can
 forward traffic class. Retries get sibling spans. Persisted recording context lets
 recovery link to the original trace. The database and Discord own delivery state.
-An OTLP acknowledgment concerns only the telemetry batch.
+An OTLP acknowledgment concerns only the telemetry batch. On graceful ASGI shutdown or catalog job exit, Python producers give all
+three signals a shared 500 ms deadline to flush independently. A slow or
+unavailable receiver can leave its last batch missing. Standalone Python
+producers should call `flush()` before exiting.
 
 ## Run locally
 
@@ -108,6 +111,7 @@ old reader also requires a producer version that emitted the historical format.
 uv sync --frozen --all-packages --all-extras
 (cd discord-bot && npm ci)
 .venv/bin/python scripts/telemetry/verify_login.py
+.venv/bin/python scripts/telemetry/verify_jobs.py
 .venv/bin/python scripts/telemetry/verify_otel.py
 .venv/bin/python scripts/telemetry/verify_otel.py --collector /path/to/otelcol-contrib
 .venv/bin/python -m unittest discover -s scripts/telemetry

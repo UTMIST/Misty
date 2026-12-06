@@ -195,7 +195,7 @@
     {
       "id": 7,
       "title": "Collector scrape availability",
-      "description": "1 means Prometheus could scrape the Collector. A missing series leaves availability unknown.",
+      "description": "1 means the bundled Collector scraped its metrics endpoint at the sample time. A missing or stale series leaves current availability unknown.",
       "type": "timeseries",
       "datasource": {
         "uid": "prometheus",
@@ -214,7 +214,7 @@
             "uid": "prometheus",
             "type": "prometheus"
           },
-          "expr": "up{job=\"opentelemetry-collector\"}",
+          "expr": "up{job=~\"otelcol-contrib|opentelemetry-collector\"}",
           "queryType": "range"
         }
       ]

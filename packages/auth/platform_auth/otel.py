@@ -3,7 +3,8 @@
 import logging
 import os
 import time
-from concurrent.futures import Future, TimeoutError
+from concurrent.futures import Future, wait
+from contextlib import ExitStack
 from contextvars import ContextVar
 from datetime import datetime
 from functools import lru_cache
@@ -43,7 +44,7 @@ def span_context(ids):
 
 
 _lock = Lock()
-_providers = []
+_providers = {}  # SDK provider -> latest flush attempt, if any
 
 
 @lru_cache
@@ -56,36 +57,57 @@ def _providers_for(service, environment, traces, logs, metrics):
         }
     )
     try:
-        trace_processor = BatchSpanProcessor(OTLPSpanExporter()) if traces else None
-        reader = PeriodicExportingMetricReader(OTLPMetricExporter()) if metrics else None
-        log_processor = BatchLogRecordProcessor(OTLPLogExporter()) if logs else None
+        with ExitStack() as setup:
+            provider = TracerProvider(
+                resource=resource,
+                id_generator=RecordingIds(),
+                sampler=ALWAYS_ON,
+                shutdown_on_exit=False,
+            )
+            setup.callback(provider.shutdown)
+            if traces:
+                provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
+            logger = LoggerProvider(resource=resource, shutdown_on_exit=False)
+            setup.callback(logger.shutdown)
+            if logs:
+                logger.add_log_record_processor(BatchLogRecordProcessor(OTLPLogExporter()))
+            completions = None
+            if metrics:
+                reader = PeriodicExportingMetricReader(OTLPMetricExporter())
+                try:
+                    metrics_provider = MeterProvider(
+                        resource=resource, metric_readers=[reader], shutdown_on_exit=False
+                    )
+                except Exception:
+                    reader.shutdown()
+                    raise
+                setup.callback(metrics_provider.shutdown)
+                meter = metrics_provider.get_meter("misty")
+                completions = meter.create_counter("misty.workflow.completions")
+                meter.create_observable_counter(
+                    "process.cpu.time",
+                    unit="s",
+                    callbacks=[lambda _: [Observation(time.process_time())]],
+                )
+                process = psutil.Process()
+                meter.create_observable_gauge(
+                    "process.memory.usage",
+                    unit="By",
+                    callbacks=[lambda _: [Observation(process.memory_info().rss)]],
+                )
+            instruments = provider.get_tracer("misty"), logger.get_logger("misty"), completions
+            if metrics:
+                _providers[metrics_provider] = None
+            if traces:
+                _providers[provider] = None
+            if logs:
+                _providers[logger] = None
+            setup.pop_all()
+            return instruments
     except Exception:
         # Config parser errors can include header values. Emit only a fixed diagnostic.
         logging.getLogger(__name__).error("Invalid OTLP exporter configuration for %s", service)
         return None, None, None
-    provider = TracerProvider(resource=resource, id_generator=RecordingIds(), sampler=ALWAYS_ON)
-    logger = LoggerProvider(resource=resource)
-    if trace_processor:
-        provider.add_span_processor(trace_processor)
-    if log_processor:
-        logger.add_log_record_processor(log_processor)
-    completions = None
-    if reader:
-        metrics_provider = MeterProvider(resource=resource, metric_readers=[reader])
-        meter = metrics_provider.get_meter("misty")
-        completions = meter.create_counter("misty.workflow.completions")
-        meter.create_observable_counter(
-            "process.cpu.time", unit="s", callbacks=[lambda _: [Observation(time.process_time())]]
-        )
-        process = psutil.Process()
-        meter.create_observable_gauge(
-            "process.memory.usage",
-            unit="By",
-            callbacks=[lambda _: [Observation(process.memory_info().rss)]],
-        )
-        _providers.append(metrics_provider)
-    _providers.extend((provider, logger))
-    return provider.get_tracer("misty"), logger.get_logger("misty"), completions
 
 
 def instruments(service, environment):
@@ -146,38 +168,27 @@ class ReceiptLogger:
         )
 
 
-_flush_pending = None
-
-
-def _flush_providers(providers, deadline, result):
+def _flush_provider(provider, deadline, result):
     # Some SDK processors drain synchronously even when given timeout_millis.
     try:
-        for provider in providers:
-            remaining = int((deadline - time.monotonic()) * 1000)
-            if remaining <= 0 or not provider.force_flush(remaining):
-                result.set_result(False)
-                return
-        result.set_result(True)
+        remaining = int((deadline - time.monotonic()) * 1000)
+        result.set_result(remaining > 0 and provider.force_flush(remaining))
     except Exception:
         result.set_result(False)
 
 
 def flush(timeout=0.5):
-    global _flush_pending
     deadline = time.monotonic() + timeout
     with _lock:
-        if not _providers:
-            return True
-        if _flush_pending is None or _flush_pending.done():
-            _flush_pending = Future()
-            Thread(
-                target=_flush_providers,
-                args=(tuple(_providers), deadline, _flush_pending),
-                name="misty-otel-flush",
-                daemon=True,
-            ).start()
-        pending = _flush_pending
-    try:
-        return pending.result(timeout=max(0, deadline - time.monotonic()))
-    except TimeoutError:
-        return False
+        for provider, pending in _providers.items():
+            if pending is None or pending.done():
+                pending = _providers[provider] = Future()
+                Thread(
+                    target=_flush_provider,
+                    args=(provider, deadline, pending),
+                    name="misty-otel-flush",
+                    daemon=True,
+                ).start()
+        attempts = tuple(_providers.values())
+    done, unfinished = wait(attempts, timeout=max(0, deadline - time.monotonic()))
+    return not unfinished and all(attempt.result() for attempt in done)

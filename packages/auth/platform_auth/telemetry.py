@@ -185,6 +185,15 @@ class Span:
             pass
 
 
+@contextmanager
+def flush_on_exit():
+    """Give a one-shot job its bounded final export before interpreter shutdown."""
+    try:
+        yield
+    finally:
+        flush()
+
+
 def active_span():
     value = _context.get()
     return value.get() if isinstance(value, RequestSpan) else value
