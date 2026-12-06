@@ -104,7 +104,13 @@ def _from_mantle_block(value) -> LLMContentBlock:
 
 class BedrockClaudeProvider:
     def __init__(self, *, aws_region: str, default_model: str, timeout_s: float, client=None):
-        self._client = client or AnthropicBedrockMantle(aws_region=aws_region)
+        if client is None:
+            self._client = AnthropicBedrockMantle(aws_region=aws_region)
+            self._single_attempt_client = AnthropicBedrockMantle(
+                aws_region=aws_region, max_retries=0
+            )
+        else:
+            self._client = self._single_attempt_client = client
         self._default_model = default_model
         self._timeout_s = timeout_s
 
@@ -123,7 +129,10 @@ class BedrockClaudeProvider:
             kwargs["thinking"] = {"type": "adaptive"}
 
         try:
-            msg = self._client.with_options(timeout=self._timeout_s).messages.create(**kwargs)
+            if request.single_attempt:
+                msg = self._single_attempt_client.messages.create(timeout=self._timeout_s, **kwargs)
+            else:
+                msg = self._client.with_options(timeout=self._timeout_s).messages.create(**kwargs)
         except anthropic.RateLimitError as exc:
             raise ProviderRateLimited(str(exc)) from exc
         except (anthropic.APITimeoutError, anthropic.APIConnectionError) as exc:
@@ -174,7 +183,8 @@ class BedrockClaudeProvider:
             raise ProviderUnavailable("unsupported Bedrock tool request") from None
 
         try:
-            raw = self._client.messages.with_raw_response.create(timeout=self._timeout_s, **kwargs)
+            client = self._single_attempt_client if request.single_attempt else self._client
+            raw = client.messages.with_raw_response.create(timeout=self._timeout_s, **kwargs)
         except anthropic.RateLimitError:
             raise ProviderRateLimited("Bedrock rate limited") from None
         except (anthropic.APITimeoutError, anthropic.APIConnectionError):

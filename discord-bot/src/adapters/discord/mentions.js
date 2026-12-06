@@ -134,6 +134,8 @@ export async function sendHelperReply(
   { message, appContext, delivered, blocked } = {},
 ) {
   if (reply.action) return presentHelperAction(message, send, reply.action, appContext);
+  const payload = (content) =>
+    reply.allowedMentions ? { content, allowedMentions: reply.allowedMentions } : content;
   let withheld = false;
   let sendFailed = false;
   await sendDiscordMessage(async (part) => {
@@ -148,7 +150,7 @@ export async function sendHelperReply(
       if (!allowed) {
         withheld = true;
         blocked?.();
-        return send(WITHHELD_ANSWER);
+        return send(payload(WITHHELD_ANSWER));
       }
     }
     try {
@@ -159,7 +161,7 @@ export async function sendHelperReply(
       sendFailed = true;
       throw err;
     }
-  }, reply.content);
+  }, payload(reply.content));
 }
 
 export function startsWithBotMention(content, botId) {

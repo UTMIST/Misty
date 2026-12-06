@@ -30,6 +30,7 @@ from src.content import content_hash
 from src.google_identity import google_file_id
 from src.retrieval import candidate_limit, fuse, keyword_density, validate_search
 from src.storage.chunks import validate_chunks_for_content, validate_doc_chunks
+from contracts.public_repository import Enrollment
 from contracts.email import EmailInboxState, EmailSubmission
 from contracts.meeting import MeetingRecord
 from src.storage.email import changed_email_submission
@@ -73,6 +74,39 @@ class InMemoryStorageAdapter:
 
         self._vocabulary_lock = Lock()
         self._vocabulary_runs: dict[date, VocabularySnapshot] = {}
+
+        self._repo_lock = Lock()
+        self._repositories: dict[str, Enrollment] = {}
+        self._reserved_cents: dict[date, int] = {}
+
+    def enroll_repository(self, enrollment: Enrollment) -> Enrollment:
+        with self._repo_lock:
+            if enrollment.name in self._repositories or any(
+                row.repository_id == enrollment.repository_id for row in self._repositories.values()
+            ):
+                raise ValueError("repository already enrolled")
+            self._repositories[enrollment.name] = enrollment
+            return enrollment
+
+    def get_repository(self, name: str) -> Enrollment | None:
+        with self._repo_lock:
+            return self._repositories.get(name.lower())
+
+    def remove_repository(self, name: str, generation: UUID) -> bool:
+        with self._repo_lock:
+            existing = self._repositories.get(name.lower())
+            if existing is None or existing.generation != generation:
+                return False
+            del self._repositories[name.lower()]
+            return True
+
+    def reserve_repository_spend(self, day: date, cents: int, cap: int) -> bool:
+        with self._repo_lock:
+            total = self._reserved_cents.get(day, 0) + cents
+            if total > cap:
+                return False
+            self._reserved_cents[day] = total
+            return True
 
     def record_vocabulary_week(
         self, week: date, model: str, build: BuildVocabularySnapshot

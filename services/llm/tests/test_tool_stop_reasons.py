@@ -1,4 +1,5 @@
 import json
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -8,6 +9,7 @@ import pytest
 from anthropic import AnthropicBedrockMantle
 from botocore.awsrequest import AWSResponse
 from botocore.config import Config
+from botocore.exceptions import ReadTimeoutError
 from fastapi.testclient import TestClient
 
 from platform_auth import InMemoryKeyStore
@@ -151,6 +153,62 @@ def api_client(monkeypatch):
     app.dependency_overrides[get_key_store] = lambda: InMemoryKeyStore()
     with TestClient(app) as client:
         yield app, client, {"X-API-Key": "test-stop-reasons-key"}
+
+
+@pytest.mark.parametrize("backend", ["converse", "mantle"])
+def test_single_attempt_tool_chat_does_not_retry_read_timeout(backend, api_client, monkeypatch):
+    app, client, headers = api_client
+    requests = []
+
+    with ExitStack() as stack:
+        if backend == "converse":
+            make_sdk = boto3.client
+            monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+
+            def read_timeout(request):
+                requests.append(request)
+                raise ReadTimeoutError(endpoint_url=request.url)
+
+            def sdk_factory(service, **options):
+                sdk = make_sdk(
+                    service, aws_access_key_id="test", aws_secret_access_key="test", **options
+                )
+                stack.callback(sdk.close)
+                monkeypatch.setattr(sdk._endpoint.http_session, "send", read_timeout)
+                return sdk
+
+            monkeypatch.setattr(boto3, "client", sdk_factory)
+            provider = BedrockConverseProvider(
+                aws_region="us-east-1", default_model="claude-sonnet-4-6", timeout_s=1
+            )
+        else:
+
+            def read_timeout(request):
+                requests.append(request)
+                raise httpx.ReadTimeout("timeout", request=request)
+
+            def sdk_factory(**options):
+                return stack.enter_context(
+                    AnthropicBedrockMantle(
+                        **options,
+                        base_url="https://bedrock.invalid",
+                        skip_auth=True,
+                        http_client=httpx.Client(transport=httpx.MockTransport(read_timeout)),
+                    )
+                )
+
+            monkeypatch.setattr("src.providers.bedrock.AnthropicBedrockMantle", sdk_factory)
+            provider = BedrockClaudeProvider(
+                aws_region="us-east-1", default_model="claude-sonnet-4-6", timeout_s=1
+            )
+
+        app.dependency_overrides[get_llm] = lambda: provider
+        response = client.post(
+            "/chat", headers=headers, json={**_request(), "single_attempt": True}
+        )
+
+    assert response.status_code == 504
+    assert len(requests) == 1
 
 
 @pytest.mark.parametrize(

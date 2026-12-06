@@ -221,6 +221,16 @@ See [the identity/OAuth contract and operations guide](GITHUB-LINKING.md).
 
 See [the HTTP contract, adoption policy and recovery guide](../../team-tracking/docs/GITHUB-TEAMS.md).
 
+### GitHub MCP source reads
+
+The public reader uses a per-question stdio process and a loopback listener that
+charges every upstream request to the request budget. The connector keeps the
+read-only installation token and verifies identity, installation membership
+and the exact branch head over REST. MCP navigates the source. The pinned tree
+anchors candidate paths and file hashes
+even when default-branch search races a new commit. Unknown visibility and
+provider outages fail closed. [Source contract](API.md#public-github-repository-operations)
+
 ## Gmail forwarding mailbox
 
 `contracts/gmail.py` defines the `GmailMailbox` Protocol; `src/sources/gmail_google.py`

@@ -116,3 +116,18 @@ def _github_linking():
         ),
         HttpGitHubDirectory(s.github_directory_url, s.github_directory_api_key.get_secret_value()),
     )
+
+
+@lru_cache(maxsize=1)
+def get_public_repositories():
+    from google.auth.crypt import RSASigner
+    from src.sources.public_repository import GitHubPublicRepositories
+
+    s = get_settings()
+    key = s.github_read_private_key.get_secret_value()
+    return GitHubPublicRepositories(
+        s.github_read_org_id,
+        s.github_read_app_id,
+        s.github_read_installation_id,
+        RSASigner.from_string(key) if key else None,
+    )

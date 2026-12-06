@@ -1,3 +1,4 @@
+import { repositoryNames } from './publicRepository.js';
 import { resolvePrincipal } from './auth/principal.js';
 import { authorize } from './auth/policy.js';
 import { DirectoryUnavailable } from './clients/directoryClient.js';
@@ -93,6 +94,22 @@ export async function prepareHelperReply(
   // Retain user questions for follow-up retrieval, never replay old answers or
   // cached document text without a fresh authorized read.
   const safeTurns = turns.filter((turn) => turn.role === 'user');
+
+  if (appContext.answerPublicRepository && toolsAvailable(appContext, context)) {
+    const question = safeTurns.at(-1)?.text ?? '';
+    const repositories = repositoryNames(question);
+    if (repositories.length > 1)
+      return { content: 'Please ask about one UTMIST repository at a time.' };
+    if (repositories.length === 1) {
+      const reply = await appContext.answerPublicRepository({
+        name: repositories[0],
+        question,
+        principal,
+        request,
+      });
+      return { ...reply, allowedMentions: { parse: [] } };
+    }
+  }
 
   if (!toolsAvailable(appContext, context)) {
     let content;

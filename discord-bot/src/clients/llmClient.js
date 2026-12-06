@@ -27,10 +27,11 @@ export function createLlmClient({ baseUrl, apiKey, fetchImpl = fetch, timeoutMs 
   const headers = { 'X-API-Key': apiKey, 'Content-Type': 'application/json' };
 
   return {
-    async chat({ messages, system, model, maxTokens = 1024, tools, signal }) {
+    async chat({ messages, system, model, maxTokens = 1024, tools, signal, singleAttempt }) {
       const body = { messages, max_tokens: maxTokens };
       if (system) body.system = system;
       if (model) body.model = model;
+      if (singleAttempt === true) body.single_attempt = true;
       // Omitted, null, and [] all mean "no tools" to the service; forward only a
       // non-empty definition list so the text-only path stays byte-for-byte as
       // it was.
