@@ -203,8 +203,8 @@ Migration history:
   Downgrading to `021` drops those five tables cleanly while preserving all
   catalog, chunk, refresh-guard, meeting, and vocabulary-run records; stop
   `email_poll` runners before downgrading.
-- **`023_public_repositories`** — adds repository enrollment and daily Q&A
-  spending tables. Downgrading to `022` drops both tables and preserves forwarded
+- **`024_public_repositories`** — adds repository enrollment and daily Q&A
+  spending tables. Downgrading to `023` drops both tables and preserves forwarded
   email state. Disable repository Q&A before downgrading.
 
 Downgrading `008` removes the chunk table/index, preserving catalog records and full
@@ -997,7 +997,7 @@ are separate work.
 
 ## Public repository Q&A
 
-1. Apply migration `023_public_repositories`. Configure the [connector read App](../../connectors/docs/DEPLOYMENT.md#public-repository-reader).
+1. Apply migration `024_public_repositories`. Configure the [connector read App](../../connectors/docs/DEPLOYMENT.md#public-repository-reader).
    Grant the catalog's existing connector consumer `github-public:read` alongside its existing scopes.
 2. Issue a named catalog key with `github-public:manage` to the enrolling maintainer.
    After owner approval, enroll by the current stable org and repository IDs.
