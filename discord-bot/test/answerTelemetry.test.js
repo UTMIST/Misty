@@ -119,15 +119,24 @@ if (process.argv[2] === '--emit') {
 } else {
   test('Discord admission, tool rounds and acknowledged multipart delivery stay content-free', () => {
     for (const enabled of ['true', 'false']) {
-      const run = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--emit'], {
-        env: {
-          ...process.env,
-          TELEMETRY_ENV: 'local',
-          TELEMETRY_TRAFFIC: 'synthetic',
-          TELEMETRY_ENABLED: enabled,
+      const run = spawnSync(
+        process.execPath,
+        [
+          '--import',
+          new URL('../test-support/captureReceipts.js', import.meta.url).href,
+          fileURLToPath(import.meta.url),
+          '--emit',
+        ],
+        {
+          env: {
+            ...process.env,
+            TELEMETRY_ENV: 'local',
+            TELEMETRY_TRAFFIC: 'synthetic',
+            TELEMETRY_ENABLED: enabled,
+          },
+          encoding: 'utf8',
         },
-        encoding: 'utf8',
-      });
+      );
       assert.equal(run.status, 0, run.stderr);
       assert.doesNotMatch(run.stdout + run.stderr, /private-|secret-answer/);
       const events = run.stdout

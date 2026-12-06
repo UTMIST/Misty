@@ -1,0 +1,194 @@
+"""Process-owned OpenTelemetry SDKs for explicitly instrumented operations."""
+
+import logging
+import os
+import time
+from concurrent.futures import Future, wait
+from contextlib import ExitStack
+from contextvars import ContextVar
+from datetime import datetime
+from functools import lru_cache
+from threading import Lock, Thread
+from uuid import uuid4
+
+import psutil
+from opentelemetry import trace
+from opentelemetry.context import Context
+from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
+from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.metrics import Observation
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs.export import BatchLogRecordProcessor
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
+from opentelemetry.sdk.trace.sampling import ALWAYS_ON
+
+# Catalog recovery retains a trace ID even when its original process is gone.
+recovery_trace = ContextVar("misty_recovery_trace", default=None)
+
+
+class RecordingIds(RandomIdGenerator):
+    def generate_trace_id(self):
+        return recovery_trace.get() or super().generate_trace_id()
+
+
+def span_context(ids):
+    return trace.SpanContext(
+        int(ids[0], 16), int(ids[1], 16), True, trace.TraceFlags(trace.TraceFlags.SAMPLED)
+    )
+
+
+_lock = Lock()
+_providers = {}  # SDK provider -> latest flush attempt, if any
+
+
+@lru_cache
+def _providers_for(service, environment, traces, logs, metrics):
+    resource = Resource(
+        {
+            "service.name": service,
+            "service.instance.id": str(uuid4()),
+            "deployment.environment.name": environment,
+        }
+    )
+    try:
+        with ExitStack() as setup:
+            provider = TracerProvider(
+                resource=resource,
+                id_generator=RecordingIds(),
+                sampler=ALWAYS_ON,
+                shutdown_on_exit=False,
+            )
+            setup.callback(provider.shutdown)
+            if traces:
+                provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
+            logger = LoggerProvider(resource=resource, shutdown_on_exit=False)
+            setup.callback(logger.shutdown)
+            if logs:
+                logger.add_log_record_processor(BatchLogRecordProcessor(OTLPLogExporter()))
+            completions = None
+            if metrics:
+                reader = PeriodicExportingMetricReader(OTLPMetricExporter())
+                try:
+                    metrics_provider = MeterProvider(
+                        resource=resource, metric_readers=[reader], shutdown_on_exit=False
+                    )
+                except Exception:
+                    reader.shutdown()
+                    raise
+                setup.callback(metrics_provider.shutdown)
+                meter = metrics_provider.get_meter("misty")
+                completions = meter.create_counter("misty.workflow.completions")
+                meter.create_observable_counter(
+                    "process.cpu.time",
+                    unit="s",
+                    callbacks=[lambda _: [Observation(time.process_time())]],
+                )
+                process = psutil.Process()
+                meter.create_observable_gauge(
+                    "process.memory.usage",
+                    unit="By",
+                    callbacks=[lambda _: [Observation(process.memory_info().rss)]],
+                )
+            instruments = provider.get_tracer("misty"), logger.get_logger("misty"), completions
+            if metrics:
+                _providers[metrics_provider] = None
+            if traces:
+                _providers[provider] = None
+            if logs:
+                _providers[logger] = None
+            setup.pop_all()
+            return instruments
+    except Exception:
+        # Config parser errors can include header values. Emit only a fixed diagnostic.
+        logging.getLogger(__name__).error("Invalid OTLP exporter configuration for %s", service)
+        return None, None, None
+
+
+def instruments(service, environment):
+    endpoint = os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+    with _lock:
+        return _providers_for(
+            service,
+            environment,
+            os.getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") or endpoint,
+            os.getenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") or endpoint,
+            os.getenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT") or endpoint,
+        )
+
+
+def start(service, operation, environment, parent, trace_id, link, start_time):
+    tracer, _, _ = instruments(service, environment)
+    if tracer is None:
+        return trace.INVALID_SPAN
+    ctx = Context()
+    if parent:
+        ctx = trace.set_span_in_context(trace.NonRecordingSpan(span_context(parent)), ctx)
+    token = recovery_trace.set(int(trace_id, 16) if trace_id else None)
+    try:
+        return tracer.start_span(
+            operation,
+            context=ctx,
+            start_time=start_time,
+            kind={"http.request": trace.SpanKind.SERVER, "http.client": trace.SpanKind.CLIENT}.get(
+                operation, trace.SpanKind.INTERNAL
+            ),
+            links=[trace.Link(span_context(link))] if link else (),
+        )
+    finally:
+        recovery_trace.reset(token)
+
+
+class ReceiptLogger:
+    def offer(self, event):
+        _, logger, completions = instruments(event["service"], event["environment"])
+        if completions and event["event_name"] == "end":
+            completions.add(
+                1,
+                {
+                    "operation": event["operation"],
+                    "result": event["result"],
+                    "traffic": event["traffic"],
+                },
+            )
+        ids = span_context((event["trace_id"], event["span_id"]))
+        attrs = {k: v for k, v in event.items() if k not in ("trace_id", "span_id", "measures")}
+        attrs.update({f"misty.measure.{k}": v for k, v in event.get("measures", {}).items()})
+        logger.emit(
+            timestamp=int(datetime.fromisoformat(event["ts"]).timestamp() * 1000) * 1_000_000,
+            body=event["event_name"],
+            event_name=event["event_name"],
+            attributes=attrs,
+            context=trace.set_span_in_context(trace.NonRecordingSpan(ids), Context()),
+        )
+
+
+def _flush_provider(provider, deadline, result):
+    # Some SDK processors drain synchronously even when given timeout_millis.
+    try:
+        remaining = int((deadline - time.monotonic()) * 1000)
+        result.set_result(remaining > 0 and provider.force_flush(remaining))
+    except Exception:
+        result.set_result(False)
+
+
+def flush(timeout=0.5):
+    deadline = time.monotonic() + timeout
+    with _lock:
+        for provider, pending in _providers.items():
+            if pending is None or pending.done():
+                pending = _providers[provider] = Future()
+                Thread(
+                    target=_flush_provider,
+                    args=(provider, deadline, pending),
+                    name="misty-otel-flush",
+                    daemon=True,
+                ).start()
+        attempts = tuple(_providers.values())
+    done, unfinished = wait(attempts, timeout=max(0, deadline - time.monotonic()))
+    return not unfinished and all(attempt.result() for attempt in done)

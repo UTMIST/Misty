@@ -1,6 +1,6 @@
 # Observability implementation tickets
 
-The first release lets a maintainer answer “Why did someone get a link to a recording that ended early?” from staging Railway logs. A lead can see the partial recording in the overview. A maintainer can follow it from Discord through meeting finalization, catalog persistence, the Google writer, and delivery. Both views derive their answer from the same observations. [Measurement design](OBSERVABILITY-DESIGN.md) · [Recording wireframe](OBSERVABILITY-VIEWS.md#recording-investigation)
+The first release lets a maintainer answer “Why did someone get a link to a recording that ended early?” from staging workflow receipts. A lead can see the partial recording in the overview. A maintainer can follow it from Discord through meeting finalization, catalog persistence, the Google writer, and delivery. Both views derive their answer from the same observations. [Measurement design](OBSERVABILITY-DESIGN.md) · [Recording wireframe](OBSERVABILITY-VIEWS.md#recording-investigation)
 
 | Delivery milestone | Tickets | Acceptance evidence |
 | --- | --- | --- |

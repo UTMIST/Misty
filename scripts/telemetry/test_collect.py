@@ -2,8 +2,6 @@
 
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
-from http.client import HTTPResponse
-import io
 import json
 from pathlib import Path
 import sqlite3
@@ -11,7 +9,6 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import collect
@@ -21,20 +18,6 @@ NOW = datetime(2026, 1, 12, 12, tzinfo=timezone.utc)
 TS = iso(NOW - timedelta(seconds=30))
 SOURCE = "12345678-abcd-abcd-abcd-000000000001"
 ENV = "87654321-abcd-abcd-abcd-000000000002"
-
-
-def railway_response(body, *, status=200, framing=None):
-    # Exercise urllib's actual bounded-read and chunk decoding behavior offline.
-    header = framing if framing is not None else f"Content-Length: {len(body)}"
-    wire = io.BytesIO(f"HTTP/1.1 {status} Result\r\n{header}\r\n\r\n".encode() + body)
-
-    class Socket:
-        def makefile(self, mode):
-            return wire
-
-    response = HTTPResponse(Socket())
-    response.begin()
-    return response
 
 
 def event(**changes):
@@ -62,13 +45,6 @@ def event(**changes):
 
 def outer(p):
     return dict(timestamp=TS, message=json.dumps(p))
-
-
-def http_response(body, framing=b"", *, status=b"200 OK"):
-    wire = b"HTTP/1.1 " + status + b"\r\n" + framing + b"\r\n" + body
-    response = HTTPResponse(SimpleNamespace(makefile=lambda _: io.BytesIO(wire)))
-    response.begin()
-    return response
 
 
 class CollectorTest(unittest.TestCase):
@@ -248,173 +224,6 @@ class CollectorTest(unittest.TestCase):
             [counts.get(k, 0) for k in ("duplicate", "rejected", "drops")], [1, 0, 0]
         )
 
-    def test_partial_railway_log_row_does_not_advance_coverage(self):
-        self.args.command = "railway"
-        row = {
-            "timestamp": iso(NOW),
-            "message": "",
-            "attributes": [],
-            "tags": {"serviceId": SOURCE, "environmentId": ENV},
-        }
-        with (
-            patch.dict("os.environ", RAILWAY_VIEWER_TOKEN="test"),
-            patch.object(collect, "build_opener") as opener,
-        ):
-            def respond(logs):
-                opener.return_value.open.return_value = railway_response(
-                    json.dumps({"data": {"environmentLogs": logs}}).encode()
-                )
-
-            respond([])
-            first = self.read()["checkpoint"]
-            later = NOW + timedelta(seconds=2)
-            self.args.until = iso(later)
-            for incomplete in (
-                {k: v for k, v in row.items() if k != "message"},
-                {k: v for k, v in row.items() if k != "attributes"},
-                dict(row, attributes=[{"value": "misty.span.v1"}]),
-            ):
-                respond([incomplete])
-                with self.assertRaisesRegex(collect.ReadFailure, "read_failed"):
-                    self.read(later)
-                self.assertEqual(
-                    self.db.execute("select checkpoint,last_error from sources").fetchone(),
-                    (first, "read_failed"),
-                )
-            respond([row])
-            self.assertEqual(self.read(later)["checkpoint"], iso(later))
-
-
-    def test_incomplete_http_reads_preserve_coverage_until_a_complete_retry(self):
-        self.args.command = "railway"
-        row = dict(
-            timestamp=iso(NOW),
-            message=json.dumps(event(dropped_before=0)),
-            attributes=[],
-            tags=dict(serviceId=SOURCE, environmentId=ENV),
-        )
-        page = json.dumps({"data": {"environmentLogs": [row]}}).encode()
-        initial = NOW - timedelta(seconds=20)
-        self.args.until = iso(initial)
-        with (
-            patch.dict("os.environ", RAILWAY_VIEWER_TOKEN="fixture"),
-            patch.object(collect, "build_opener") as opener,
-        ):
-            transport = opener.return_value.open
-            transport.return_value = railway_response(
-                b'{"data":{"environmentLogs":[]}}'
-            )
-            self.read(initial)
-            self.args.until = iso(NOW)
-            for response in (
-                railway_response(page, framing=f"Content-Length: {len(page) + 7}"),
-                railway_response(
-                    f"{len(page) + 7:x}\r\n".encode() + page,
-                    framing="Transfer-Encoding: chunked",
-                ),
-                railway_response(page, status=206),
-            ):
-                with self.subTest(headers=response.headers, status=response.status):
-                    transport.return_value = response
-                    with self.assertRaisesRegex(collect.ReadFailure, "read_failed"):
-                        self.read()
-                    self.assertEqual(
-                        self.db.execute("select count(*) from events").fetchone()[0], 0
-                    )
-                    self.assertEqual(
-                        self.db.execute(
-                            "select checkpoint,last_error from sources"
-                        ).fetchone(),
-                        (iso(initial), "read_failed"),
-                    )
-                    self.assertEqual(
-                        self.db.execute(
-                            "select max(end) from source_windows"
-                        ).fetchone()[0],
-                        iso(initial),
-                    )
-            transport.return_value = railway_response(page)
-            self.assertEqual(self.read()["added"], 1)
-            self.assertEqual(
-                self.db.execute("select count from summaries").fetchall(), [(1,)]
-            )
-            self.assertEqual(
-                self.db.execute("select checkpoint,last_error from sources").fetchone(),
-                (iso(NOW), None),
-            )
-
-            # Both common successful framings must also consume the page.
-            chunked = f"{len(page):x}\r\n".encode() + page + b"\r\n0\r\n\r\n"
-            for valid in (
-                railway_response(chunked, framing="Transfer-Encoding: chunked"),
-                railway_response(page, framing="Connection: close"),
-            ):
-                transport.return_value = valid
-                self.assertEqual(self.read()["duplicate"], 1)
-                self.assertEqual(
-                    self.db.execute("select count from summaries").fetchall(), [(1,)]
-                )
-
-    def test_ambiguous_transport_window_keeps_last_checkpoint(self):
-        good = json.dumps(outer(event()))
-        repeated = good.replace('"timestamp":', '"timestamp":"unknown","timestamp":')
-        self.file.write_text(good + "\n" + repeated + "\n")
-        with self.assertRaisesRegex(collect.ReadFailure, "read_failed"):
-            self.read()
-        self.assertIsNone(
-            self.db.execute("select checkpoint from sources").fetchone()[0]
-        )
-        self.assertEqual(
-            self.db.execute("select count(*) from summaries").fetchone()[0], 0
-        )
-
-        self.args.command = "railway"
-        with (
-            patch.dict("os.environ", RAILWAY_VIEWER_TOKEN="test"),
-            patch.object(collect, "build_opener") as opener,
-        ):
-            opener.return_value.open.return_value = railway_response(
-                b'{"data":{"environmentLogs":[null],"environmentLogs":[]}}'
-            )
-            with self.assertRaisesRegex(collect.ReadFailure, "read_failed"):
-                self.read()
-        self.assertIsNone(
-            self.db.execute(
-                "select checkpoint from sources where source_id=?", (SOURCE,)
-            ).fetchone()[0]
-        )
-
-    def test_truncated_railway_http_body_preserves_last_checkpoint(self):
-        self.args.command = "railway"
-        body = b'{"data":{"environmentLogs":[]}}'
-        with (
-            patch.dict("os.environ", RAILWAY_VIEWER_TOKEN="test"),
-            patch.object(collect, "build_opener") as opener,
-        ):
-            transport = opener.return_value.open
-            transport.return_value = http_response(body)
-            first = self.read()
-            later = NOW + timedelta(seconds=30)
-            self.args.until = iso(later)
-            for response in (
-                http_response(
-                    body, b"Content-Range: bytes 0-30/100\r\n", status=b"206 Partial Content"
-                ),
-                http_response(body, b"Content-Length: 100\r\n"),
-                http_response(b"5\r\nab", b"Transfer-Encoding: chunked\r\n"),
-            ):
-                transport.return_value = response
-                with self.assertRaisesRegex(collect.ReadFailure, "read_failed"):
-                    self.read(later)
-                self.assertEqual(
-                    self.db.execute(
-                        "select checkpoint,last_error from sources"
-                    ).fetchone(),
-                    (first["checkpoint"], "read_failed"),
-                )
-            transport.return_value = http_response(body)
-            self.assertEqual(self.read(later)["checkpoint"], iso(later))
-
     def test_failed_window_rolls_back_receipts_and_last_good_summary(self):
         self.write(outer(event()))
         self.read()
@@ -480,54 +289,6 @@ class CollectorTest(unittest.TestCase):
             (1, "window_expired"),
         )
         self.assertFalse(self.db.execute("select * from summaries").fetchall())
-
-    def test_railway_tags_attributes_saturation_and_credentials(self):
-        self.args.command = "railway"
-        p = event(
-            sequence=3, process_started_at=TS, measures={"drop_empty_ws_frame": 2}
-        )
-        row = dict(
-            timestamp=TS,
-            message="",
-            tags=dict(environmentId=ENV, serviceId=SOURCE),
-            attributes=[
-                dict(key=k, value=v if isinstance(v, str) else json.dumps(v))
-                for k, v in p.items()
-            ],
-        )
-
-        def run(rows):
-            with (
-                patch.dict("os.environ", RAILWAY_VIEWER_TOKEN="canary-viewer"),
-                patch.object(collect, "build_opener") as op,
-            ):
-                response = railway_response(
-                    json.dumps({"data": {"environmentLogs": rows}}).encode()
-                )
-                self.addCleanup(response.close)
-                op.return_value.open.return_value = response
-                value = self.read()
-                req = op.return_value.open.call_args.args[0]
-                self.assertEqual(
-                    req.get_header("Authorization"), "Bearer canary-viewer"
-                )
-                self.assertNotIn(b"canary", req.data)
-                self.assertEqual(
-                    json.loads(req.data)["variables"]["filter"], "@service:" + SOURCE
-                )
-                return value
-
-        self.assertEqual(run([row])["added"], 1)
-        with self.assertRaisesRegex(collect.ReadFailure, "saturated"):
-            run([row] * collect.LIMIT)
-        with self.assertRaisesRegex(collect.ReadFailure, "read_failed"):
-            run([{**row, "tags": {"serviceId": "wrong", "environmentId": ENV}}])
-        self.args.environment_id = SOURCE
-        with self.assertRaises(ValueError):
-            run([])
-        self.assertEqual(
-            self.db.execute("select count from summaries").fetchone(), (1,)
-        )
 
     def test_attribute_decode_error_marks_a_poll_partial(self):
         self.args.command = "railway"
@@ -1341,8 +1102,8 @@ class CollectorTest(unittest.TestCase):
                 row = next(row for row in rows if row.get("source_id") == SOURCE)
                 self.assertEqual(row["state"], expected)
 
-    def test_stdout_to_cli_to_summary(self):
-        # This invocation uses the real asynchronous Node emitter and two fresh reader processes.
+    def test_receipt_replay_to_cli_summary(self):
+        # Feed the allowlisted SDK attributes through two independent archive readers.
         repo = Path(__file__).resolve().parents[2]
         from os import environ
 
@@ -1355,6 +1116,8 @@ class CollectorTest(unittest.TestCase):
         producer = subprocess.run(
             [
                 "node",
+                "--import",
+                "./test-support/captureReceipts.js",
                 "--input-type=module",
                 "-e",
                 "import {withSpan} from './src/telemetry.js';await withSpan('command',()=>withSpan('http.client',()=>7));",

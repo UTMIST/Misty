@@ -16,7 +16,7 @@ from uuid import uuid4
 import httpx
 from pydantic import AnyHttpUrl, BaseModel, Field, SecretStr, TypeAdapter, ValidationError
 
-from platform_auth.telemetry import span, trace_headers
+from platform_auth.telemetry import flush_on_exit, span, trace_headers
 
 from contracts.meeting import MeetingRetryResult
 
@@ -272,6 +272,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+@flush_on_exit()
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     with span("catalog.refresh", service="documentation-system", traffic="background") as call:
