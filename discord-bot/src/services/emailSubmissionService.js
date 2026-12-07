@@ -11,10 +11,39 @@ import { DirectoryUnavailable } from '../clients/directoryClient.js';
 export const llmSafe = false;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const PAGE_SIZE = 10;
 
 function validSubmissionId(value) {
   const trimmed = typeof value === 'string' ? value.trim() : '';
   return UUID_RE.test(trimmed) ? trimmed.toLowerCase() : null;
+}
+
+function slugifyLabel(value) {
+  return String(value ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+function matchRecordedTeam(existing, query) {
+  const needle = query.trim().toLowerCase();
+  const needleSlug = slugifyLabel(needle);
+  const confirmedTeams = Array.isArray(existing?.confirmed_audience?.teams)
+    ? existing.confirmed_audience.teams
+    : [];
+  for (const team of confirmedTeams) {
+    const tid = typeof team?.team_id === 'string' ? team.team_id.toLowerCase() : '';
+    const label = typeof team?.label === 'string' ? team.label.trim() : '';
+    if (
+      tid === needle ||
+      (label && label.toLowerCase() === needle) ||
+      (needleSlug && label && slugifyLabel(label) === needleSlug)
+    ) {
+      return { id: team.team_id, label: label || team.team_id };
+    }
+  }
+  return null;
 }
 
 /**
@@ -39,7 +68,7 @@ export function createEmailSubmissionService({ docClient, directory }) {
     return { teams };
   }
 
-  async function list({ personId, includeRemoved = false }) {
+  async function list({ personId, includeRemoved = false, page = 1 }) {
     try {
       const items = await docClient.listEmailSubmissions({ onBehalfOf: personId });
       const visible = includeRemoved
@@ -48,7 +77,19 @@ export function createEmailSubmissionService({ docClient, directory }) {
       visible.sort((a, b) =>
         String(b.received_at ?? '').localeCompare(String(a.received_at ?? '')),
       );
-      return { outcome: 'LISTED', submissions: visible };
+      const total = visible.length;
+      const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+      const requestedPage = Number.isInteger(page) && page >= 1 ? page : 1;
+      const currentPage = Math.min(requestedPage, totalPages);
+      const start = (currentPage - 1) * PAGE_SIZE;
+      return {
+        outcome: 'LISTED',
+        submissions: visible.slice(start, start + PAGE_SIZE),
+        total,
+        page: currentPage,
+        totalPages,
+        pageSize: PAGE_SIZE,
+      };
     } catch (e) {
       if (e instanceof DocUnavailable) return { outcome: 'DOC_DOWN' };
       throw e;
@@ -84,16 +125,14 @@ export function createEmailSubmissionService({ docClient, directory }) {
       const existing = await docClient.getEmailSubmission(id, { onBehalfOf: personId });
       if (!existing) return { outcome: 'NOT_FOUND' };
 
-      const priorIds = replace
-        ? []
-        : Array.isArray(existing.audience_team_ids)
-          ? existing.audience_team_ids
-          : [];
-      const mergedIds = [...new Set([...priorIds, ...resolved.teams.map((t) => t.id)])];
-      const updated = await docClient.updateEmailSubmissionSharing(id, {
-        teamIds: mergedIds,
-        onBehalfOf: personId,
-      });
+      const targetIds = resolved.teams.map((t) => t.id);
+      const expectedVersion = Number.isInteger(existing.version) ? existing.version : undefined;
+      const updated = await docClient.updateEmailSubmissionSharing(
+        id,
+        replace
+          ? { teamIds: targetIds, expectedVersion, onBehalfOf: personId }
+          : { addTeamIds: targetIds, expectedVersion, onBehalfOf: personId },
+      );
       if (!updated) return { outcome: 'NOT_FOUND' };
       return { outcome: 'SHARED', submission: updated };
     } catch (e) {
@@ -113,25 +152,40 @@ export function createEmailSubmissionService({ docClient, directory }) {
       const existing = await docClient.getEmailSubmission(id, { onBehalfOf: personId });
       if (!existing) return { outcome: 'NOT_FOUND' };
 
-      let nextIds = [];
+      const expectedVersion = Number.isInteger(existing.version) ? existing.version : undefined;
       let removedLabel = null;
+      let requestPayload;
+
       if (typeof teamSlug === 'string' && teamSlug.trim()) {
-        const resolved = await resolveActiveTeams([teamSlug]);
-        if (resolved.notFoundSlug) {
-          return { outcome: 'TEAM_NOT_FOUND', slug: resolved.notFoundSlug };
+        const needle = teamSlug.trim();
+        let target = matchRecordedTeam(existing, needle);
+        if (!target) {
+          const fromDir = await directory.getTeamBySlug(needle.toLowerCase());
+          const priorIds = Array.isArray(existing.audience_team_ids)
+            ? existing.audience_team_ids
+            : [];
+          if (fromDir && (fromDir.active !== false || priorIds.includes(fromDir.id))) {
+            target = { id: fromDir.id, label: fromDir.label || fromDir.slug || fromDir.id };
+          }
         }
-        const targetTeam = resolved.teams[0];
-        removedLabel = targetTeam.label;
-        const priorIds = Array.isArray(existing.audience_team_ids)
-          ? existing.audience_team_ids
-          : [];
-        nextIds = priorIds.filter((tid) => tid !== targetTeam.id);
+        if (!target) {
+          return { outcome: 'TEAM_NOT_FOUND', slug: needle.toLowerCase() };
+        }
+        removedLabel = target.label;
+        requestPayload = {
+          removeTeamIds: [target.id],
+          expectedVersion,
+          onBehalfOf: personId,
+        };
+      } else {
+        requestPayload = {
+          teamIds: [],
+          expectedVersion,
+          onBehalfOf: personId,
+        };
       }
 
-      const updated = await docClient.updateEmailSubmissionSharing(id, {
-        teamIds: nextIds,
-        onBehalfOf: personId,
-      });
+      const updated = await docClient.updateEmailSubmissionSharing(id, requestPayload);
       if (!updated) return { outcome: 'NOT_FOUND' };
       return {
         outcome: 'UNSHARED',

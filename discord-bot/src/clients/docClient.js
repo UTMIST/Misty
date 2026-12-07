@@ -232,17 +232,34 @@ export function createDocClient({ baseUrl, apiKey, fetchImpl = fetch }) {
       );
     },
 
-    async updateEmailSubmissionSharing(id, { teamIds, onBehalfOf } = {}) {
+    async updateEmailSubmissionSharing(
+      id,
+      { teamIds, addTeamIds, removeTeamIds, expectedVersion, onBehalfOf } = {},
+    ) {
       const personHeaders = requirePersonHeader(onBehalfOf);
-      if (!Array.isArray(teamIds)) {
-        throw new DocUnavailable('teamIds must be an array');
+      const body = {};
+      const hasFull = Array.isArray(teamIds);
+      const hasDelta = Array.isArray(addTeamIds) || Array.isArray(removeTeamIds);
+      if (hasFull && hasDelta) {
+        throw new DocUnavailable('teamIds cannot be combined with addTeamIds/removeTeamIds');
+      }
+      if (hasFull) {
+        body.team_ids = teamIds;
+      } else if (hasDelta) {
+        if (Array.isArray(addTeamIds)) body.add_team_ids = addTeamIds;
+        if (Array.isArray(removeTeamIds)) body.remove_team_ids = removeTeamIds;
+      } else {
+        throw new DocUnavailable('teamIds or addTeamIds/removeTeamIds must be an array');
+      }
+      if (Number.isInteger(expectedVersion) && expectedVersion >= 1) {
+        body.expected_version = expectedVersion;
       }
       return send(
         `/email-submissions/${encodeURIComponent(id)}/sharing`,
         {
           method: 'PUT',
           headers: personHeaders,
-          body: JSON.stringify({ team_ids: teamIds }),
+          body: JSON.stringify(body),
         },
         async (resp, parseJson) => {
           if (resp.ok) return parseJson(resp);

@@ -46,6 +46,7 @@ function sampleSubmission(overrides = {}) {
     doc_url: 'https://docs.google.com/document/d/gdoc_email_1/edit',
     omitted_attachment_count: 1,
     truncated: false,
+    version: 1,
     audience_team_ids: [],
     audience_team_labels: [],
     confirmed_audience: {
@@ -189,22 +190,39 @@ test('/email subcommands inspect status, confirm team sharing, revoke access, an
       assert.equal(onBehalfOf, PERSON_ID);
       return id === SUB_ID ? current : null;
     },
-    updateEmailSubmissionSharing: async (id, { teamIds, onBehalfOf }) => {
+    updateEmailSubmissionSharing: async (
+      id,
+      { teamIds, addTeamIds, removeTeamIds, expectedVersion, onBehalfOf },
+    ) => {
       assert.equal(id, SUB_ID);
       assert.equal(onBehalfOf, PERSON_ID);
-      if (teamIds.includes('unsynced-id')) {
+      if (expectedVersion !== undefined && expectedVersion !== current.version) {
+        throw new DocConflict('email submission was modified concurrently; retry');
+      }
+      let nextIds;
+      if (Array.isArray(teamIds)) {
+        nextIds = [...new Set(teamIds)];
+      } else {
+        const removeSet = new Set(removeTeamIds ?? []);
+        nextIds = current.audience_team_ids.filter((tid) => !removeSet.has(tid));
+        for (const tid of addTeamIds ?? []) {
+          if (!removeSet.has(tid) && !nextIds.includes(tid)) nextIds.push(tid);
+        }
+      }
+      if (nextIds.includes('unsynced-id')) {
         throw new DocConflict("team 'Events' does not have a healthy synced Google Group");
       }
-      const labels = teamIds.map((tid) =>
+      const labels = nextIds.map((tid) =>
         tid === SPONSOR_TEAM_ID ? 'Sponsorship' : 'Machine Learning',
       );
       current = sampleSubmission({
-        audience_team_ids: teamIds,
+        version: current.version + 1,
+        audience_team_ids: nextIds,
         audience_team_labels: labels,
         confirmed_audience: {
-          private_to_submitter: teamIds.length === 0,
+          private_to_submitter: nextIds.length === 0,
           submitter_active: true,
-          teams: teamIds.map((tid, idx) => ({ team_id: tid, label: labels[idx] })),
+          teams: nextIds.map((tid, idx) => ({ team_id: tid, label: labels[idx] })),
         },
       });
       return current;
@@ -430,4 +448,315 @@ test('helper retrieval cites forwarded email subject/date/quoted context and wit
     { doc_id: 'x', title: 'Bad link', url: 'javascript:alert(1)' },
   ]);
   assert.equal(renderedBadUrl, 'Answer body');
+});
+
+test('web playground isolates /email from real docClient before and after reset', async () => {
+  const { buildServer } = await import('../src/web/server.js');
+  let docClientTouched = false;
+  const realDocClient = {
+    listEmailSubmissions: async () => {
+      docClientTouched = true;
+      throw new Error('real docClient must never be called from web playground');
+    },
+    getEmailSubmission: async () => {
+      docClientTouched = true;
+      throw new Error('real docClient must never be called from web playground');
+    },
+    updateEmailSubmissionSharing: async () => {
+      docClientTouched = true;
+      throw new Error('real docClient must never be called from web playground');
+    },
+    removeEmailSubmission: async () => {
+      docClientTouched = true;
+      throw new Error('real docClient must never be called from web playground');
+    },
+  };
+  const directory = {
+    getPersonByDiscordId: async (discordId) => ({
+      id: PERSON_ID,
+      display_name: `Persona ${discordId}`,
+      active: true,
+      access_level: 'member',
+    }),
+    getTeamBySlug: async () => null,
+  };
+  const appContext = {
+    directory,
+    docClient: realDocClient,
+    emailSubmissionService: createEmailSubmissionService({ docClient: realDocClient, directory }),
+  };
+
+  let resets = 0;
+  const server = await buildServer({
+    commands,
+    appContext,
+    onReset: async () => {
+      resets += 1;
+    },
+  });
+  try {
+    const listResp = await server.inject({
+      method: 'POST',
+      url: '/api/commands/email/run',
+      payload: { subcommand: 'list', options: { page: '1' }, actingAs: '12345' },
+    });
+    assert.equal(listResp.statusCode, 200);
+    assert.match(listResp.json().content, /Playground Preview/);
+
+    const shareResp = await server.inject({
+      method: 'POST',
+      url: '/api/commands/email/run',
+      payload: {
+        subcommand: 'share',
+        options: { id: '00000000-0000-4000-8000-000000000001', team: 'sponsorship' },
+        actingAs: '12345',
+      },
+    });
+    assert.equal(shareResp.statusCode, 200);
+    assert.match(shareResp.json().content, /Updated sharing/);
+
+    const resetResp = await server.inject({ method: 'POST', url: '/api/reset' });
+    assert.equal(resetResp.statusCode, 200);
+    assert.equal(resets, 1);
+
+    const afterReset = await server.inject({
+      method: 'POST',
+      url: '/api/commands/email/run',
+      payload: { subcommand: 'list', options: {}, actingAs: '12345' },
+    });
+    assert.equal(afterReset.statusCode, 200);
+    assert.match(afterReset.json().content, /Private to you/);
+    assert.equal(docClientTouched, false);
+  } finally {
+    await server.close();
+  }
+});
+
+test('concurrent /email share and /email unshare cannot restore revoked access, and retired teams can be unshared', async () => {
+  let current = sampleSubmission({
+    version: 2,
+    audience_team_ids: [SPONSOR_TEAM_ID],
+    audience_team_labels: ['Sponsorship'],
+    confirmed_audience: {
+      private_to_submitter: false,
+      submitter_active: true,
+      teams: [{ team_id: SPONSOR_TEAM_ID, label: 'Sponsorship' }],
+    },
+  });
+
+  const sentBodies = [];
+  let pauseFirstGet = null;
+  let resumeShare = null;
+
+  const docClient = createDocClient({
+    baseUrl: 'http://doc',
+    apiKey: 'k',
+    fetchImpl: async (url, options) => {
+      if (
+        url.endsWith(`/email-submissions/${SUB_ID}`) &&
+        (!options.method || options.method === 'GET')
+      ) {
+        if (pauseFirstGet) {
+          const snap = structuredClone(current);
+          const notify = pauseFirstGet;
+          pauseFirstGet = null;
+          notify();
+          await new Promise((resolve) => {
+            resumeShare = resolve;
+          });
+          return jsonResponse(200, snap);
+        }
+        return jsonResponse(200, current);
+      }
+      if (url.endsWith(`/email-submissions/${SUB_ID}/sharing`) && options.method === 'PUT') {
+        const body = JSON.parse(options.body);
+        sentBodies.push(body);
+        if (body.expected_version !== undefined && body.expected_version !== current.version) {
+          return jsonResponse(409, {
+            detail: 'email submission was modified concurrently; retry',
+          });
+        }
+        let nextIds;
+        if (Array.isArray(body.team_ids)) {
+          nextIds = [...new Set(body.team_ids)];
+        } else {
+          const rem = new Set(body.remove_team_ids ?? []);
+          nextIds = current.audience_team_ids.filter((tid) => !rem.has(tid));
+          for (const tid of body.add_team_ids ?? []) {
+            if (!rem.has(tid) && !nextIds.includes(tid)) nextIds.push(tid);
+          }
+        }
+        const labelMap = new Map([
+          [SPONSOR_TEAM_ID, 'Sponsorship'],
+          [ML_TEAM_ID, 'Machine Learning'],
+        ]);
+        current = sampleSubmission({
+          version: current.version + 1,
+          audience_team_ids: nextIds,
+          audience_team_labels: nextIds.map((tid) => labelMap.get(tid)),
+          confirmed_audience: {
+            private_to_submitter: nextIds.length === 0,
+            submitter_active: true,
+            teams: nextIds.map((tid) => ({ team_id: tid, label: labelMap.get(tid) })),
+          },
+        });
+        return jsonResponse(200, current);
+      }
+      return jsonResponse(404, { detail: 'not found' });
+    },
+  });
+
+  const teams = new Map([
+    [
+      'sponsorship',
+      { id: SPONSOR_TEAM_ID, slug: 'sponsorship', label: 'Sponsorship', active: true },
+    ],
+    ['ml', { id: ML_TEAM_ID, slug: 'ml', label: 'Machine Learning', active: true }],
+  ]);
+  const directory = {
+    getTeamBySlug: async (slug) => teams.get(slug) ?? null,
+  };
+  const ctx = {
+    emailSubmissionService: createEmailSubmissionService({ docClient, directory }),
+  };
+  const principal = { person: { id: PERSON_ID, display_name: 'Alice' } };
+
+  // Start an additive share for ML, paused right after reading version 2.
+  const shareReadDone = new Promise((resolve) => {
+    pauseFirstGet = resolve;
+  });
+  const sharePromise = emailCmd.handler({
+    subcommand: 'share',
+    options: { id: SUB_ID, team: 'ml' },
+    principal,
+    ctx,
+  });
+  await shareReadDone;
+
+  // Meanwhile, unshare Sponsorship commits version 3!
+  const unshareReply = await emailCmd.handler({
+    subcommand: 'unshare',
+    options: { id: SUB_ID, team: 'sponsorship' },
+    principal,
+    ctx,
+  });
+  assert.match(unshareReply.content, /Private to you/);
+  assert.equal(current.version, 3);
+
+  // Resume the stale share: it sends expected_version: 2 + add_team_ids, gets 409,
+  // and NEVER restores Sponsorship!
+  resumeShare();
+  const staleShareReply = await sharePromise;
+  assert.match(staleShareReply.content, /updated by another request/i);
+  assert.deepEqual(current.audience_team_ids, []);
+  assert.deepEqual(sentBodies[0], { remove_team_ids: [SPONSOR_TEAM_ID], expected_version: 2 });
+  assert.deepEqual(sentBodies[1], { add_team_ids: [ML_TEAM_ID], expected_version: 2 });
+
+  // Now share with both Sponsorship and ML, then retire Sponsorship and remove it from directory!
+  await emailCmd.handler({
+    subcommand: 'share',
+    options: { id: SUB_ID, team: 'sponsorship', team2: 'ml' },
+    principal,
+    ctx,
+  });
+  assert.deepEqual(current.audience_team_ids, [SPONSOR_TEAM_ID, ML_TEAM_ID]);
+  teams.delete('sponsorship');
+
+  // Targeted unshare of retired Sponsorship by label/slug preserves ML!
+  const retiredUnshare = await emailCmd.handler({
+    subcommand: 'unshare',
+    options: { id: SUB_ID, team: 'sponsorship' },
+    principal,
+    ctx,
+  });
+  assert.match(retiredUnshare.content, /Revoked sharing for \*\*Sponsorship\*\*/);
+  assert.match(retiredUnshare.content, /You \+ teams: \*\*Machine Learning\*\*/);
+  assert.deepEqual(current.audience_team_ids, [ML_TEAM_ID]);
+});
+
+test('/email list paginates past 10 submissions, registers integer page option, and surfaces unconfirmed Drive deletion', async () => {
+  const { buildDiscordData } = await import('../src/registerCommands.js');
+  const discordJson = buildDiscordData(emailCmd);
+  const listSub = discordJson.options.find((o) => o.name === 'list');
+  const pageOpt = listSub.options.find((o) => o.name === 'page');
+  assert.equal(pageOpt.type, 4);
+  assert.equal(pageOpt.min_value, 1);
+
+  const items = Array.from({ length: 12 }, (_, idx) =>
+    sampleSubmission({
+      submission_id: `11111111-2222-3333-4444-${String(idx + 1).padStart(12, '0')}`,
+      received_at: `2026-11-${String(27 - idx).padStart(2, '0')}T04:00:00Z`,
+      subject: `Submission #${idx + 1}`,
+    }),
+  );
+  const removingSub = sampleSubmission({
+    submission_id: SUB_ID,
+    status: 'removed',
+    persistence_status: 'removing',
+    search_status: 'removed',
+    doc_url: null,
+  });
+
+  const docClient = {
+    listEmailSubmissions: async () => [...items, removingSub],
+    getEmailSubmission: async () => removingSub,
+    removeEmailSubmission: async () => removingSub,
+  };
+  const ctx = {
+    emailSubmissionService: createEmailSubmissionService({ docClient, directory: {} }),
+  };
+  const principal = { person: { id: PERSON_ID, display_name: 'Alice' } };
+
+  // Page 1 shows first 10 and tells the member how to reach page 2.
+  const page1 = await emailCmd.handler({
+    subcommand: 'list',
+    options: { page: 1 },
+    principal,
+    ctx,
+  });
+  assert.match(page1.content, /Submission \\#1\b/);
+  assert.match(page1.content, /Submission \\#10\b/);
+  assert.equal(page1.content.includes('Submission \\#11'), false);
+  assert.match(page1.content, /Page 1 of 2 · 12 total/);
+  assert.match(page1.content, /\/email list page:2/);
+
+  // Page 2 reaches the older submission IDs (#11 and #12).
+  const page2 = await emailCmd.handler({
+    subcommand: 'list',
+    options: { page: 2 },
+    principal,
+    ctx,
+  });
+  assert.match(page2.content, /Submission \\#11\b/);
+  assert.match(page2.content, /Submission \\#12\b/);
+  assert.match(page2.content, /11111111-2222-3333-4444-000000000012/);
+  assert.match(page2.content, /Page 2 of 2 · 12 total/);
+
+  // Unconfirmed Drive deletion (persistence_status='removing') is explicitly stated on remove, status, and list!
+  const remReply = await emailCmd.handler({
+    subcommand: 'remove',
+    options: { id: SUB_ID },
+    principal,
+    ctx,
+  });
+  assert.match(
+    remReply.content,
+    /Google Drive deletion and access revocation are still in progress/,
+  );
+
+  const statusReply = await emailCmd.handler({
+    subcommand: 'status',
+    options: { id: SUB_ID },
+    principal,
+    ctx,
+  });
+  assert.match(statusReply.content, /still in progress/i);
+
+  const listWithRemoved = await emailCmd.handler({
+    subcommand: 'list',
+    options: { include_removed: true, page: 1 },
+    principal,
+    ctx,
+  });
+  assert.match(listWithRemoved.content, /Google Drive deletion still in progress/);
 });

@@ -1,4 +1,5 @@
 import { createGithubLinkPreview } from './githubLinkPreview.js';
+import { createEmailSubmissionPreview } from './emailSubmissionPreview.js';
 import Fastify from 'fastify';
 import fastifyStatic from '@fastify/static';
 import path from 'node:path';
@@ -17,7 +18,11 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
  */
 export async function buildServer({ commands, appContext, onReset }) {
   const server = Fastify({ logger: false });
-  const webContext = { ...appContext, githubLinks: createGithubLinkPreview() };
+  const webContext = {
+    ...appContext,
+    githubLinks: createGithubLinkPreview(),
+    emailSubmissionService: createEmailSubmissionPreview(),
+  };
   let helperTurns = [];
   const dmHistory = new Map();
   const dmRequestTails = new Map();
@@ -98,7 +103,10 @@ export async function buildServer({ commands, appContext, onReset }) {
     dmHistory.clear();
     dmGeneration += 1;
     await onReset();
-    Object.assign(webContext, appContext, { githubLinks: createGithubLinkPreview() });
+    Object.assign(webContext, appContext, {
+      githubLinks: createGithubLinkPreview(),
+      emailSubmissionService: createEmailSubmissionPreview(),
+    });
     return { ok: true };
   });
 
@@ -203,6 +211,12 @@ export async function buildServer({ commands, appContext, onReset }) {
       } else if (o.type === 'boolean' && typeof value === 'string') {
         if (value === '') delete coerced[o.name];
         else coerced[o.name] = value === 'true';
+      } else if (o.type === 'integer' && typeof value === 'string') {
+        if (value === '') delete coerced[o.name];
+        else {
+          const parsed = Number.parseInt(value, 10);
+          if (Number.isInteger(parsed)) coerced[o.name] = parsed;
+        }
       }
     }
 

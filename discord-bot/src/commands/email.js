@@ -50,11 +50,19 @@ export default defineCommand({
           required: false,
           description: 'Include removed submissions',
         },
+        {
+          name: 'page',
+          type: 'integer',
+          required: false,
+          minValue: 1,
+          description: 'Page number (10 submissions per page)',
+        },
       ],
       async handler({ options, principal, ctx }) {
         const result = await ctx.emailSubmissionService.list({
           personId: principal.person.id,
           includeRemoved: Boolean(options.include_removed),
+          page: options.page ?? 1,
         });
         return renderEmailListResult(result);
       },
@@ -109,7 +117,11 @@ export default defineCommand({
       ephemeral: true,
       options: [
         ID_OPTION,
-        TEAM_OPTION('team', false, 'Specific team slug to revoke (omit to clear all teams)'),
+        TEAM_OPTION(
+          'team',
+          false,
+          'Specific team slug, label, or UUID to revoke (omit to clear all teams)',
+        ),
       ],
       async handler({ options, principal, ctx }) {
         const result = await ctx.emailSubmissionService.unshare({

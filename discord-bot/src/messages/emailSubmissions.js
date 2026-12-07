@@ -27,7 +27,9 @@ function formatSearchState(submission) {
     case 'failed':
       return `failed${submission?.last_error ? ` (${escapeInline(submission.last_error)})` : ''}`;
     case 'removed':
-      return 'removed';
+      return submission?.persistence_status === 'removing'
+        ? 'removed from search (Google Drive deletion still in progress)'
+        : 'removed';
     default:
       return escapeInline(state);
   }
@@ -52,13 +54,21 @@ export function renderEmailListResult(result) {
   const content = (() => {
     switch (result.outcome) {
       case 'LISTED': {
-        if (result.submissions.length === 0) {
+        const total = Number.isInteger(result.total) ? result.total : result.submissions.length;
+        if (total === 0 || result.submissions.length === 0) {
           return 'You have no archived forwarded emails. Forward a message from a verified email address to archive it privately.';
         }
-        const shown = result.submissions.slice(0, 10);
-        const lines = shown.map(renderOneLine);
-        if (result.submissions.length > shown.length) {
-          lines.push(`_(Showing 10 of ${result.submissions.length} submissions.)_`);
+        const page = Number.isInteger(result.page) ? result.page : 1;
+        const totalPages = Number.isInteger(result.totalPages)
+          ? result.totalPages
+          : Math.max(1, Math.ceil(total / 10));
+        const lines = result.submissions.map(renderOneLine);
+        if (totalPages > 1) {
+          const nextHint =
+            page < totalPages
+              ? ` — run \`/email list page:${page + 1}\` for older submissions`
+              : '';
+          lines.push(`_(Page ${page} of ${totalPages} · ${total} total${nextHint}.)_`);
         }
         return lines.join('\n');
       }
@@ -86,6 +96,11 @@ export function renderEmailStatusResult(result) {
           `Confirmed audience: ${formatAudience(s)}`,
         ];
         if (s.doc_url) lines.push(`Source Google Doc: <${s.doc_url}>`);
+        if (s.persistence_status === 'removing') {
+          lines.push(
+            '⚠️ Google Drive deletion and access revocation are still in progress (not yet confirmed).',
+          );
+        }
         if (s.omitted_attachment_count > 0) {
           lines.push(`⚠️ ${s.omitted_attachment_count} attachment(s) omitted (message text only).`);
         }
@@ -144,6 +159,9 @@ export function renderEmailSharingResult(result) {
         if (typeof result.detail === 'string' && result.detail.includes('synced Google Group')) {
           return `Cannot share with that team yet: ${escapeInline(result.detail)}. Ask an admin to run \`/team google-sync\` first so channel retrieval stays authorized.`;
         }
+        if (typeof result.detail === 'string' && result.detail.includes('modified concurrently')) {
+          return 'That submission was updated by another request. Run `/email status` and try again.';
+        }
         return `Could not update sharing right now: ${escapeInline(result.detail || 'conflict')}.`;
       case 'BAD_REFERENCE':
         return `Invalid team selection: ${escapeInline(result.detail)}.`;
@@ -168,7 +186,7 @@ export function renderEmailRemoveResult(result) {
         const s = result.submission;
         const pending = s.persistence_status === 'removing';
         return pending
-          ? `✅ Removed submission \`${s.submission_id}\` from Misty's catalog and search immediately; Google Drive deletion is finishing in the background.`
+          ? `✅ Removed submission \`${s.submission_id}\` from Misty's catalog and search immediately. ⚠️ Google Drive deletion and access revocation are still in progress and not yet confirmed — check \`/email status\` shortly.`
           : `✅ Permanently removed submission \`${s.submission_id}\` from Google Drive and Misty's search catalog.`;
       }
       case 'INVALID_ID':
