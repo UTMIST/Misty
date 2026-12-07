@@ -228,6 +228,28 @@ class StorageAdapter(Protocol):
         """Bounded submission IDs with a due receipt or failure-notice slot."""
         ...
 
+    def list_due_email_pipeline_ids(
+        self,
+        *,
+        now: datetime,
+        failed_payload_days: int,
+        retention_days: int,
+        limit: int,
+    ) -> list[UUID]:
+        """Bounded submission IDs due for Doc persistence, indexing, audience sync, reconcile, or retention."""
+        ...
+
+    def fence_email_submission_grants(
+        self,
+        submission_id: UUID,
+        *,
+        allowed_person_id: UUID | None,
+        allowed_team_ids: set[UUID],
+        actor: str,
+    ) -> None:
+        """Immediately prune catalog google_drive grants outside the recorded audience ceiling."""
+        ...
+
     def change_email_submission(
         self,
         submission: EmailSubmission,

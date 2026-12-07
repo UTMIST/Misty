@@ -85,7 +85,11 @@ def _refresh_existing_source_access(
     expected_content = storage.get_doc_content_meta(existing.id)
     try:
         result = fetch_catalog_content(
-            existing.source_id, existing.url, storage=storage, fetchers=fetchers
+            existing.source_id,
+            existing.url,
+            storage=storage,
+            fetchers=fetchers,
+            directory=directory,
         )
         if result.permissions is None:
             raise SourceAccessUnavailable("connector omitted Google source ACL")
@@ -211,7 +215,11 @@ def ingest_doc(
             if source_id in GOOGLE_SOURCE_IDS:
                 source_access_attempted_at = _now()
             result = fetch_catalog_content(
-                source_id, payload.url, storage=storage, fetchers=fetchers
+                source_id,
+                payload.url,
+                storage=storage,
+                fetchers=fetchers,
+                directory=directory,
             )
             warnings.extend(result.warnings)
             if source_id in GOOGLE_SOURCE_IDS:

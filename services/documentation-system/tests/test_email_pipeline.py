@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 import logging
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -294,3 +294,237 @@ def test_http_directory_and_email_doc_writer_clients_validate_and_sanitize():
         wclient.share("doc1", "alice@utmist.ca", [])
     assert e2.value.uncertain is True
     assert "sensitive upstream" not in str(e2.value)
+
+
+def test_http_archival_sharing_and_refetch_never_put_member_emails_in_directory_urls():
+    import json
+
+    from src.fetch.registry import FetcherRegistry
+    from tests.email_pipeline_cases import ML_TEAM_ID
+
+    storage = InMemoryStorageAdapter(build_seed_sources())
+    clock = Clock(datetime.now(timezone.utc).replace(microsecond=0))
+    gmail = FakeGmailClient()
+    writer = FakeEmailDocWriter(now=clock)
+    embedder = FakeEmbedder()
+    seen_urls: list[str] = []
+
+    def dir_handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        path = request.url.path
+        if request.method == "POST" and path == "/people/search":
+            body = json.loads(request.content)
+            email = body["email"]
+            if email in {"alice@utmist.ca", "alice.alias@mail.utoronto.ca"}:
+                return httpx.Response(
+                    200,
+                    json={
+                        "matches": [
+                            {
+                                "id": str(ALICE_ID),
+                                "active": True,
+                                "primary_email": "alice@utmist.ca",
+                                "display_name": "Alice",
+                            }
+                        ],
+                        "has_more": False,
+                    },
+                )
+            return httpx.Response(200, json={"matches": [], "has_more": False})
+        if path == f"/people/{ALICE_ID}":
+            return httpx.Response(200, json={"id": str(ALICE_ID), "active": True})
+        if path == "/teams/google-groups":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "team_id": str(SPONSOR_TEAM_ID),
+                        "group_email": "sponsorship@utmist.ca",
+                        "group_name": "groups/1",
+                        "status": "synced",
+                    },
+                    {
+                        "team_id": str(ML_TEAM_ID),
+                        "group_email": "ml@utmist.ca",
+                        "group_name": "groups/2",
+                        "status": "synced",
+                    },
+                ],
+            )
+        if path == f"/teams/{SPONSOR_TEAM_ID}":
+            return httpx.Response(
+                200,
+                json={
+                    "id": str(SPONSOR_TEAM_ID),
+                    "slug": "sponsorship",
+                    "label": "Sponsorship",
+                    "active": True,
+                },
+            )
+        if path.startswith("/teams/by-synced-google-group/"):
+            grp = path.removeprefix("/teams/by-synced-google-group/")
+            mapping = {"sponsorship@utmist.ca": SPONSOR_TEAM_ID, "ml@utmist.ca": ML_TEAM_ID}
+            tid = mapping.get(grp)
+            return httpx.Response(200, json={"id": str(tid)}) if tid else httpx.Response(404)
+        if path == "/memberships":
+            return httpx.Response(200, json=[])
+        if path.endswith("/synced-google-teams"):
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    directory = HttpDirectoryClient(
+        "http://directory.local",
+        "k",
+        client=httpx.Client(transport=httpx.MockTransport(dir_handler)),
+    )
+    settings = Settings(_env_file=None, email_mailbox_identity=MAILBOX)
+    svc = EmailSubmissions(
+        storage,
+        gmail,
+        directory,
+        settings,
+        writer=writer,
+        embedder=embedder,
+        now=clock,
+    )
+    gmail.add(make_synthetic_forward("msg_no_email_url"))
+
+    poller_key = _issue_key(storage, "email-poller", ["emails:write"])
+    bot_key = _issue_key(
+        storage,
+        "discord-bot",
+        ["docs:read", "docs:write", "emails:read", "emails:write", "act-as-user"],
+    )
+    fetchers = FetcherRegistry({})
+    fetchers.email_doc_writer = writer
+
+    from src.api.deps import get_fetchers
+
+    app = create_app()
+    app.dependency_overrides[get_storage] = lambda: storage
+    app.dependency_overrides[get_gmail_client] = lambda: gmail
+    app.dependency_overrides[get_directory] = lambda: directory
+    app.dependency_overrides[get_email_doc_writer] = lambda: writer
+    app.dependency_overrides[get_fetchers] = lambda: fetchers
+    app.dependency_overrides[get_embedder] = lambda: embedder
+    app.dependency_overrides[get_embeddings] = lambda: _FakeQueryEmbeddings()
+    app.dependency_overrides[get_email_service] = lambda: svc
+
+    with TestClient(app) as client:
+        assert (
+            client.post("/email-submissions/poll", headers={"X-API-Key": poller_key}).status_code
+            == 200
+        )
+        alice_headers = {"X-API-Key": bot_key, "X-On-Behalf-Of": str(ALICE_ID)}
+        item = client.get("/email-submissions", headers=alice_headers).json()[0]
+        sub_id = item["submission_id"]
+        v0 = item["version"]
+
+        # Atomic add_team_ids + expected_version succeeds; repeating with stale v0 returns 409!
+        r1 = client.put(
+            f"/email-submissions/{sub_id}/sharing",
+            headers=alice_headers,
+            json={"add_team_ids": [str(SPONSOR_TEAM_ID)], "expected_version": v0},
+        )
+        assert r1.status_code == 200
+        r_stale = client.put(
+            f"/email-submissions/{sub_id}/sharing",
+            headers=alice_headers,
+            json={"remove_team_ids": [str(SPONSOR_TEAM_ID)], "expected_version": v0},
+        )
+        assert r_stale.status_code == 409
+
+        # Ordinary HTTP /docs/{doc_id}/refetch succeeds cleanly when ACL matches recorded ceiling,
+        # and fails closed (502) if an unapproved Drive group is added directly!
+        sub_row = storage.get_email_submission(UUID(sub_id))
+        assert (
+            client.post(f"/docs/{sub_row.doc_id}/refetch", headers=alice_headers).status_code == 200
+        )
+        writer.docs[sub_row.google_document_id]["permissions"].append(
+            writer.docs[sub_row.google_document_id]["permissions"][-1].model_copy(
+                update={"permission_id": "group:ml@utmist.ca", "principal": "ml@utmist.ca"}
+            )
+        )
+        assert (
+            client.post(f"/docs/{sub_row.doc_id}/refetch", headers=alice_headers).status_code == 502
+        )
+
+    for url in seen_urls:
+        assert "alice" not in url.lower()
+        assert "@utoronto.ca" not in url.lower()
+
+
+def test_in_memory_concurrent_ingest_and_email_catalog_lock_order():
+    from concurrent.futures import ThreadPoolExecutor
+
+    from contracts.types import DocIngest
+    from src.fetch.registry import FetcherRegistry
+    from src.ingest import BadReference, ingest_doc
+
+    storage = InMemoryStorageAdapter(build_seed_sources())
+    clock = Clock(datetime.now(timezone.utc).replace(microsecond=0))
+    gmail = FakeGmailClient()
+    directory = FakePipelineDirectory()
+    writer = FakeEmailDocWriter(now=clock)
+    embedder = FakeEmbedder()
+    settings = Settings(_env_file=None, email_mailbox_identity=MAILBOX)
+    svc = EmailSubmissions(
+        storage,
+        gmail,
+        directory,
+        settings,
+        writer=writer,
+        embedder=embedder,
+        now=clock,
+    )
+    fetchers = FetcherRegistry({})
+    fetchers.email_doc_writer = writer
+
+    for i in range(8):
+        gmail.add(
+            make_synthetic_forward(
+                f"msg_conc_{i}",
+                thread_id=f"thr_conc_{i}",
+                outer_message_id=f"<conc-{i}@utoronto.ca>",
+            )
+        )
+    svc.poll(actor="email-poller")
+    subs = storage.list_email_submissions(submitter_person_id=ALICE_ID)
+
+    def email_worker() -> None:
+        for s in subs:
+            svc.update_sharing(
+                s.submission_id,
+                caller_person_id=ALICE_ID,
+                add_team_ids=[SPONSOR_TEAM_ID],
+                actor="discord-bot",
+            )
+            svc.remove(s.submission_id, caller_person_id=ALICE_ID, actor="discord-bot")
+
+    def ingest_worker() -> None:
+        for i, s in enumerate(subs):
+            try:
+                ingest_doc(
+                    DocIngest(url=s.doc_url or f"https://example.com/doc-{i}"),
+                    storage=storage,
+                    fetchers=fetchers,
+                    directory=directory,
+                    actor="ingester",
+                )
+            except BadReference:
+                pass
+            ingest_doc(
+                DocIngest(url=f"https://github.com/UTMIST/Misty/blob/main/doc-{i}.md"),
+                storage=storage,
+                fetchers=fetchers,
+                directory=directory,
+                actor="ingester",
+            )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        f1 = pool.submit(email_worker)
+        f2 = pool.submit(ingest_worker)
+        f3 = pool.submit(ingest_worker)
+        f1.result(timeout=10)
+        f2.result(timeout=10)
+        f3.result(timeout=10)

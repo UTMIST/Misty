@@ -510,7 +510,14 @@ def _refetch_doc_source(
         raise FetchError("document was permanently purged")
     expected_content = storage.get_doc_content_meta(doc.id)
     try:
-        result = fetch_catalog_content(doc.source_id, doc.url, storage=storage, fetchers=fetchers)
+        result = fetch_catalog_content(
+            doc.source_id,
+            doc.url,
+            storage=storage,
+            fetchers=fetchers,
+            directory=directory,
+            identity_cache=identity_cache,
+        )
     except SourceGone:
         # Remove text and chunks together only if no newer fetch stored text
         # while this request was waiting for the connector.

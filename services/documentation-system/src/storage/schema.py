@@ -352,6 +352,7 @@ email_submissions = Table(
     Column("persistence_attempts", Integer, nullable=False, server_default=text("0")),
     Column("next_reconcile_at", DateTime(timezone=True), nullable=True),
     Column("index_pending", Boolean, nullable=False, server_default=text("false")),
+    Column("sharing_sync_pending", Boolean, nullable=False, server_default=text("false")),
     Column("submitter_share_active", Boolean, nullable=False, server_default=text("true")),
     Column(
         "audience_team_ids", ARRAY(UUID(as_uuid=True)), nullable=False, server_default=text("'{}'")

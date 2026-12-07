@@ -130,16 +130,7 @@ class HttpDirectoryClient:
         except (KeyError, ValueError, TypeError) as e:
             raise DirectoryUnavailable(f"malformed directory response: {e}") from e
 
-    def get_person_id_by_verified_email(self, email: str) -> UUID | None:
-        encoded = quote(email.strip().lower(), safe="")
-        # primary_email is verified during registration; alternate `email`
-        # identifiers can only be created by the verification-backed flow.
-        person_id = self._get_id(f"/people/by-email/{encoded}")
-        if person_id is not None:
-            return person_id
-        return self._get_id(f"/people/by-identifier/email/{encoded}")
-
-    def get_active_member_by_verified_email(self, email: str) -> VerifiedMember | None:
+    def _search_person_by_email(self, email: str, *, active_only: bool) -> dict | None:
         # POST /people/search matches both primary_email and provider="email"
         # verified aliases in the request body so outsider/member addresses
         # never appear in Team Tracking URLs, access logs, or audit logs.
@@ -150,7 +141,7 @@ class HttpDirectoryClient:
             resp = internal_request(
                 self._client.post,
                 f"{self._base_url}/people/search",
-                json={"email": normalized, "active_only": True, "limit": 2},
+                json={"email": normalized, "active_only": active_only, "limit": 2},
                 headers={"X-API-Key": self._api_key},
             )
         except httpx.HTTPError as e:
@@ -171,8 +162,25 @@ class HttpDirectoryClient:
         if len(matches) > 1 or has_more or needs_disambiguation:
             raise DirectoryUnavailable("ambiguous directory email match")
         item = matches[0]
+        if not isinstance(item, dict) or "id" not in item:
+            raise DirectoryUnavailable("malformed directory response: missing id")
+        return item
+
+    def get_person_id_by_verified_email(self, email: str) -> UUID | None:
+        item = self._search_person_by_email(email, active_only=False)
+        if item is None:
+            return None
         try:
-            if not isinstance(item, dict) or not isinstance(item.get("active"), bool):
+            return UUID(item["id"])
+        except (KeyError, ValueError, TypeError) as e:
+            raise DirectoryUnavailable(f"malformed directory response: {e}") from e
+
+    def get_active_member_by_verified_email(self, email: str) -> VerifiedMember | None:
+        item = self._search_person_by_email(email, active_only=True)
+        if item is None:
+            return None
+        try:
+            if not isinstance(item.get("active"), bool):
                 raise ValueError("missing active flag")
             person_id = UUID(item["id"])
             primary_email = str(item["primary_email"]).strip().lower()

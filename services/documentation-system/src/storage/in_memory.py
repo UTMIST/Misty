@@ -415,6 +415,94 @@ class InMemoryStorageAdapter:
         due.sort(key=lambda s: (s.created_at, s.submission_id))
         return [s.submission_id for s in due[:limit]]
 
+    def list_due_email_pipeline_ids(
+        self,
+        *,
+        now: datetime,
+        failed_payload_days: int,
+        retention_days: int,
+        limit: int,
+    ) -> list[UUID]:
+        if limit <= 0:
+            return []
+        terminal = {"not_applicable", "failed", "inaccessible", "removing", "removed"}
+        due_rows: list[tuple[datetime, UUID]] = []
+        with self._email_lock:
+            for sub in self._email_submissions.values():
+                if sub.status == "rejected_oversize":
+                    continue
+                if sub.create_lease_until is not None and sub.create_lease_until > now:
+                    continue
+                times: list[datetime] = []
+                if sub.persistence_status not in terminal and (
+                    sub.persistence_status != "saved" or sub.index_pending
+                ):
+                    times.append(sub.next_attempt_at or sub.created_at)
+                if sub.sharing_sync_pending:
+                    times.append(sub.next_reconcile_at or sub.updated_at)
+                if sub.next_reconcile_at is not None:
+                    times.append(sub.next_reconcile_at)
+                if sub.persistence_status == "removing" or (
+                    sub.removed_at is not None and "pending" in sub.google_deletions.values()
+                ):
+                    times.append(sub.next_reconcile_at or sub.removed_at or sub.created_at)
+                if sub.removed_at is None:
+                    times.append(sub.received_at + timedelta(days=retention_days))
+                if sub.persistence_status == "failed" and sub.pending_payload is not None:
+                    times.append(
+                        (sub.failed_at or sub.created_at) + timedelta(days=failed_payload_days)
+                    )
+                if times and min(times) <= now:
+                    due_rows.append((min(times), sub.submission_id))
+        due_rows.sort(key=lambda pair: (pair[0], pair[1]))
+        return [sid for _, sid in due_rows[:limit]]
+
+    def fence_email_submission_grants(
+        self,
+        submission_id: UUID,
+        *,
+        allowed_person_id: UUID | None,
+        allowed_team_ids: set[UUID],
+        actor: str,
+    ) -> None:
+        with self._doc_creation_lock, self._email_lock:
+            sub = self._email_submissions.get(submission_id)
+            if sub is None:
+                return
+            target_doc_ids: set[UUID] = set()
+            if sub.doc_id is not None and sub.doc_id in self._docs:
+                target_doc_ids.add(sub.doc_id)
+            if sub.google_document_id:
+                found = self.get_doc_by_google_file_id(sub.google_document_id)
+                if found is not None:
+                    target_doc_ids.add(found.id)
+            for doc_id in target_doc_ids:
+                current_grants = self._grants.get(doc_id, [])
+                kept = [
+                    g
+                    for g in current_grants
+                    if g.origin != "google_drive"
+                    or (
+                        g.grantee_type == "person"
+                        and allowed_person_id is not None
+                        and g.grantee_id == allowed_person_id
+                    )
+                    or (g.grantee_type == "team" and g.grantee_id in allowed_team_ids)
+                ]
+                self._grants[doc_id] = kept
+                if not any(g.origin == "google_drive" for g in kept):
+                    doc = self._docs.get(doc_id)
+                    if doc is not None and doc.content_snapshot is not None:
+                        self._docs[doc_id] = doc.model_copy(
+                            update={
+                                "content_snapshot": None,
+                                "updated_at": _now(),
+                                "updated_by": actor,
+                            }
+                        )
+                    self._content.pop(doc_id, None)
+                    self._chunks.pop(doc_id, None)
+
     def change_email_submission(
         self,
         submission: EmailSubmission,
@@ -448,7 +536,7 @@ class InMemoryStorageAdapter:
     def catalog_email_submission(
         self, submission: EmailSubmission, result, grants, *, expires_at: datetime, actor: str
     ) -> bool:
-        with self._email_lock, self._doc_creation_lock:
+        with self._doc_creation_lock, self._email_lock:
             current = self._email_submissions.get(submission.submission_id)
             if (
                 not current
@@ -491,6 +579,7 @@ class InMemoryStorageAdapter:
                     "doc_id": doc_id,
                     "persistence_status": "saved",
                     "index_pending": bool(body and grants),
+                    "sharing_sync_pending": False,
                     "last_error": None,
                 },
                 actor,
@@ -501,7 +590,7 @@ class InMemoryStorageAdapter:
     def purge_email_submission_catalog(
         self, submission_id: UUID, google_document_ids: list[str], *, actor: str
     ) -> EmailSubmission:
-        with self._email_lock, self._doc_creation_lock:
+        with self._doc_creation_lock, self._email_lock:
             current = self._email_submissions.get(submission_id)
             if current is None or not current.removed_at:
                 raise ValueError("email removal marker required")
@@ -555,14 +644,63 @@ class InMemoryStorageAdapter:
         cleaned = 0
         with self._email_lock:
             for sid, sub in list(self._email_submissions.items()):
-                if (
-                    sub.created_at <= retention_cutoff
-                    and (sub.google_document_id is None or sub.google_deleted_at is not None)
-                    and "pending" not in sub.google_deletions.values()
-                ):
-                    del self._email_submissions[sid]
-                    cleaned += 1
-                    continue
+                has_known_google_ids = bool(
+                    sub.google_document_id
+                    or sub.removed_google_document_ids
+                    or sub.google_deletions
+                )
+                has_pending_deletions = "pending" in sub.google_deletions.values()
+                if sub.created_at <= retention_cutoff:
+                    can_delete_completely = (
+                        not has_known_google_ids
+                        and not has_pending_deletions
+                        and (
+                            (
+                                sub.persistence_status in {"not_applicable", "pending", "failed"}
+                                and sub.create_attempt_id is None
+                            )
+                            or sub.persistence_status == "removed"
+                        )
+                    )
+                    if can_delete_completely:
+                        del self._email_submissions[sid]
+                        cleaned += 1
+                        continue
+                    can_tombstone = (
+                        sub.persistence_status == "removed"
+                        and has_known_google_ids
+                        and not has_pending_deletions
+                        and (sub.google_document_id is None or sub.google_deleted_at is not None)
+                        and (
+                            sub.verified_sender_email != "redacted@invalid"
+                            or sub.outer_message_id is not None
+                            or sub.subject is not None
+                            or sub.submitter_label is not None
+                            or sub.pending_payload is not None
+                            or sub.doc_url is not None
+                            or sub.next_reconcile_at is not None
+                            or sub.next_attempt_at is not None
+                        )
+                    )
+                    if can_tombstone:
+                        self._email_submissions[sid] = changed_email_submission(
+                            sub,
+                            {
+                                "verified_sender_email": "redacted@invalid",
+                                "outer_message_id": None,
+                                "subject": None,
+                                "submitter_label": None,
+                                "pending_payload": None,
+                                "doc_url": None,
+                                "sharing_sync_pending": False,
+                                "next_attempt_at": None,
+                                "next_reconcile_at": None,
+                            },
+                            actor,
+                            now=now,
+                        )
+                        cleaned += 1
+                        continue
                 if (
                     sub.pending_payload is not None
                     and sub.failed_at is not None

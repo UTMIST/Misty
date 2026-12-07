@@ -7,6 +7,8 @@ from contracts.email import EmailSubmission
 from src.content import clamp_content, content_hash
 from src.url_norm import normalize_url
 
+REDACTED_SENDER_EMAIL = "redacted@invalid"
+
 
 def changed_email_submission(
     submission: EmailSubmission,
@@ -26,6 +28,14 @@ def changed_email_submission(
     )
     for field in immutable:
         if field in values and values[field] != getattr(submission, field):
+            # Retention may redact the sender of a confirmed-removed tombstone;
+            # nothing may ever set a different real address.
+            if (
+                field == "verified_sender_email"
+                and values[field] == REDACTED_SENDER_EMAIL
+                and submission.removed_at is not None
+            ):
+                continue
             raise ValueError(f"{field} is immutable")
     if submission.receipt_sent_at is not None and (
         values.get("receipt_sent_at", submission.receipt_sent_at) != submission.receipt_sent_at

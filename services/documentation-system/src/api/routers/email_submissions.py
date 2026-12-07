@@ -3,7 +3,7 @@ from uuid import UUID
 
 from anyio import from_thread
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from contracts.directory import DirectoryClient, DirectoryUnavailable
 from contracts.email import (
@@ -135,7 +135,19 @@ class FailSubmissionBody(BaseModel):
 
 class ShareSubmissionBody(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
-    team_ids: list[UUID] = Field(default_factory=list, max_length=25)
+    team_ids: list[UUID] | None = Field(default=None, max_length=25)
+    add_team_ids: list[UUID] | None = Field(default=None, max_length=25)
+    remove_team_ids: list[UUID] | None = Field(default=None, max_length=25)
+    expected_version: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def _validate_audience_mode(self) -> "ShareSubmissionBody":
+        has_delta = self.add_team_ids is not None or self.remove_team_ids is not None
+        if self.team_ids is not None and has_delta:
+            raise ValueError("team_ids cannot be combined with add_team_ids or remove_team_ids")
+        if self.team_ids is None and not has_delta:
+            raise ValueError("provide team_ids or add_team_ids/remove_team_ids")
+        return self
 
 
 # Literal routes registered before /{submission_id}.
@@ -217,7 +229,13 @@ def retry_due_email_submissions(
     _: AuthedKey = Depends(require_scope("emails:write")),
     service: EmailSubmissions = Depends(get_email_service),
 ) -> EmailRetryResult:
-    return service.retry_due(limit=limit, actor=actor)
+    try:
+        return service.retry_due(limit=limit, actor=actor)
+    except EmailStorageError:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "email_storage_unavailable", "uncertain": True},
+        ) from None
 
 
 @router.get("")
@@ -262,6 +280,9 @@ def update_email_submission_sharing(
             submission_id,
             caller_person_id=caller_person_id,
             team_ids=body.team_ids,
+            add_team_ids=body.add_team_ids,
+            remove_team_ids=body.remove_team_ids,
+            expected_version=body.expected_version,
             actor=actor,
         )
     except EmailNotFound:
@@ -274,6 +295,11 @@ def update_email_submission_sharing(
         raise HTTPException(status_code=409, detail=str(exc)) from None
     except DirectoryUnavailable:
         raise HTTPException(status_code=503, detail="directory unavailable") from None
+    except EmailStorageError:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "email_storage_unavailable", "uncertain": True},
+        ) from None
     except EmailDocWriteError as exc:
         code = 503 if exc.code == "writer_not_configured" else 502 if exc.uncertain else 409
         raise HTTPException(
@@ -290,11 +316,17 @@ def remove_email_submission(
     actor: str = Depends(get_actor),
     service: EmailSubmissions = Depends(get_email_service),
 ) -> dict:
-    removed = service.remove(
-        submission_id,
-        actor=actor,
-        caller_person_id=caller_person_id,
-    )
+    try:
+        removed = service.remove(
+            submission_id,
+            actor=actor,
+            caller_person_id=caller_person_id,
+        )
+    except EmailStorageError:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "email_storage_unavailable", "uncertain": True},
+        ) from None
     if removed is None:
         raise HTTPException(status_code=404, detail="email submission not found")
     return removed.public()

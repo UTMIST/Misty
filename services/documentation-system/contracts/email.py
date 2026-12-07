@@ -144,6 +144,7 @@ class EmailSubmission(StrictModel):
     persistence_attempts: int = 0
     next_reconcile_at: AwareDatetime | None = None
     index_pending: bool = False
+    sharing_sync_pending: bool = False
     submitter_share_active: bool = True
     audience_team_ids: list[UUID] = Field(default_factory=list)
     audience_team_labels: list[str] = Field(default_factory=list)
@@ -192,7 +193,7 @@ class EmailSubmission(StrictModel):
         if self.status == "failed" or self.persistence_status in {"failed", "inaccessible"}:
             return "failed"
         if self.persistence_status == "saved":
-            return "delayed" if self.index_pending else "indexed"
+            return "delayed" if (self.index_pending or self.sharing_sync_pending) else "indexed"
         if (
             self.persistence_status == "create_uncertain"
             or self.persistence_attempts >= 1

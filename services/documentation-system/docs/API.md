@@ -992,7 +992,7 @@ responses and audit logs omit message bodies, `untrusted_claimed_headers`,
 | `DELETE /email-submissions/poll-runs/{run_id}` | `emails:write` | Release matching poller guard (`200` released, `409` mismatch/absent) |
 | `GET /email-submissions` | `emails:read` + `act-as-user` + `X-On-Behalf-Of` (or `emails:admin`) | List sanitized submissions (`?status=&receipt_status=`), including `search_status` and `confirmed_audience` |
 | `GET /email-submissions/{submission_id}` | `emails:read` + `act-as-user` + `X-On-Behalf-Of` (or `emails:admin`) | Inspect one sanitized submission (`404` when absent or owned by another person) |
-| `PUT /email-submissions/{submission_id}/sharing` | `emails:write` + `act-as-user` + `X-On-Behalf-Of` | `{team_ids: [UUID]}` replaces team sharing on Google Drive (`[]` revokes all team access back to private-to-submitter), verifies synced Google Group ACL read-back, and updates catalog `google_drive` grants |
+| `PUT /email-submissions/{submission_id}/sharing` | `emails:write` + `act-as-user` + `X-On-Behalf-Of` | `{team_ids: [UUID]}` or `{add_team_ids?: [UUID], remove_team_ids?: [UUID]}` (with optional `expected_version`) updates team sharing on Google Drive (`team_ids: []` revokes all team access back to private-to-submitter), fences revoked catalog grants before Drive mutation, verifies synced Google Group ACL read-back, and updates catalog `google_drive` grants |
 | `POST /email-submissions/{submission_id}/remove` | `emails:write` + `act-as-user` + `X-On-Behalf-Of` (or `emails:admin`) | Tombstone submission, fence Google IDs against replay/re-ingest, purge catalog Doc/content/chunks/grants, and permanently delete Google Doc(s) |
 | `POST /email-submissions/{submission_id}/fail` | `emails:admin` | `{error_code}` marks an accepted submission failed and queues one terminal failure notice |
 | `POST /email-submissions/{submission_id}/retry-notifications` | `emails:admin` | `?kind=receipt\|failure_notice` reconciles or retries a due/failed notification |
@@ -1043,11 +1043,14 @@ responses and audit logs omit message bodies, `untrusted_claimed_headers`,
      without fetching embedded links. Ambiguous creates (`uncertain: true`) reconcile via
      `POST /google/email-docs/search` before retrying and never overwrite an adopted canonical ID.
    - By default, only the verified active submitter receives a `user` `reader` Drive share.
-     `PUT /email-submissions/{id}/sharing` resolves explicitly chosen active teams and requires
-     each team to have a healthy `synced` Google Group (`409` otherwise), updates the Google Doc
-     ACL, and owner-reads the resulting permissions into `google_drive` `SourceGrant`s so
-     shared-channel search (`POST /search` with `act-as-channel`) and DM search reflect
-     sharing and revocations immediately.
+     `PUT /email-submissions/{id}/sharing` accepts either a full `team_ids` list or atomic
+     `add_team_ids`/`remove_team_ids` deltas (plus optional optimistic `expected_version`,
+     returning `409` on concurrent edits), resolves newly added active teams and requires each
+     to have a healthy `synced` Google Group (`409` otherwise), records desired audience and
+     fences revoked catalog grants before Drive mutation, updates the Google Doc ACL, and
+     owner-reads the resulting permissions into `google_drive` `SourceGrant`s bounded by the
+     recorded audience ceiling. Ordinary catalog refreshes enforce the same recorded ceiling,
+     withholding indexing and scheduling Drive reconciliation if unexpected Drive grants appear.
    - `search_status` reports `received`, `indexed`, `delayed`, `failed`, `removed`, or
      `not_applicable`. Incomplete indexing (`index_pending=true`) retries against the same
      `submission_id` and deterministic catalog `doc_id` without creating another Google Doc.

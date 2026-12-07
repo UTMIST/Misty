@@ -1068,3 +1068,84 @@ def test_email_submission_storage_error_omits_private_mail_parameters(adapter):
     finally:
         timed.dispose()
         blocker.dispose()
+
+
+def test_catalog_email_submission_storage_error_omits_private_content_parameters(adapter):
+    import traceback
+
+    from contracts.email import EmailStorageError, EmailSubmission
+    from contracts.fetcher import FetchResult
+
+    now = datetime.now(timezone.utc)
+    person_id = uuid4()
+    stored, _ = adapter.put_email_submission(
+        EmailSubmission(
+            submission_id=uuid4(),
+            mailbox_identity="misty@utmist.ca",
+            gmail_message_id="msg_cat_lock",
+            gmail_thread_id="thr_cat_lock",
+            outer_message_id="<cat-lock@utoronto.ca>",
+            submitter_person_id=person_id,
+            submitter_label="Private Member",
+            verified_sender_email="secret-catalog@utoronto.ca",
+            auth_mechanism="dmarc_pass",
+            received_at=now,
+            subject="Confidential Catalog Subject",
+            google_document_id="gdoc_cat_lock_1",
+            doc_url="https://docs.google.com/document/d/gdoc_cat_lock_1/edit",
+            pending_payload={"forwarded_body": "TOP-SECRET-PENDING-PAYLOAD-999"},
+            created_at=now,
+            updated_at=now,
+            created_by="email-poller",
+            updated_by="email-poller",
+        )
+    )
+    grant = SourceGrant(
+        grantee_type="person",
+        grantee_id=person_id,
+        source_permission_id="user:secret",
+        source_principal="secret-catalog@utoronto.ca",
+        source_role="reader",
+    )
+    fetch_res = FetchResult(
+        title="Confidential Catalog Title",
+        content="TOP-SECRET-EMAIL-ARCHIVE-BODY-999",
+        content_snapshot="TOP-SECRET-EMAIL-ARCHIVE-BODY-999",
+    )
+
+    blocker = create_engine(get_settings().database_url, future=True)
+    timed = create_engine(
+        get_settings().database_url,
+        future=True,
+        connect_args={"options": "-c lock_timeout=50ms"},
+    )
+    try:
+        with blocker.begin() as conn:
+            # Lock doc_content so catalog_email_submission fails specifically while
+            # binding content_text into INSERT INTO doc_content ...
+            conn.execute(text("LOCK TABLE doc_content IN EXCLUSIVE MODE"))
+            timed_adapter = PostgresStorageAdapter(timed)
+            try:
+                timed_adapter.catalog_email_submission(
+                    stored,
+                    fetch_res,
+                    [grant],
+                    expires_at=now + timedelta(hours=48),
+                    actor="email-records",
+                )
+                pytest.fail("expected EmailStorageError on doc_content lock timeout")
+            except EmailStorageError as exc:
+                tb = traceback.format_exc()
+                assert exc.__cause__ is None
+                assert exc.__suppress_context__ is True
+                for secret in (
+                    "TOP-SECRET-EMAIL-ARCHIVE-BODY-999",
+                    "TOP-SECRET-PENDING-PAYLOAD-999",
+                    "Confidential Catalog Subject",
+                    "secret-catalog@utoronto.ca",
+                ):
+                    assert secret not in str(exc)
+                    assert secret not in tb
+    finally:
+        timed.dispose()
+        blocker.dispose()

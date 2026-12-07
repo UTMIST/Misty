@@ -73,6 +73,15 @@ def upgrade() -> None:
     op.add_column(
         "email_submissions",
         sa.Column(
+            "sharing_sync_pending",
+            sa.Boolean(),
+            nullable=False,
+            server_default=sa.text("false"),
+        ),
+    )
+    op.add_column(
+        "email_submissions",
+        sa.Column(
             "submitter_share_active",
             sa.Boolean(),
             nullable=False,
@@ -141,6 +150,17 @@ def upgrade() -> None:
         "email_submissions",
         ["next_attempt_at", "next_reconcile_at"],
     )
+    # Schedule accepted pre-023 rows whose receipt already finished (leaving
+    # next_attempt_at NULL) so retry_due() archives them immediately after upgrade.
+    op.execute(
+        sa.text(
+            "UPDATE email_submissions "
+            "SET next_attempt_at = COALESCE(next_attempt_at, created_at) "
+            "WHERE status = 'accepted' "
+            "AND persistence_status = 'pending' "
+            "AND next_attempt_at IS NULL"
+        )
+    )
 
 
 def downgrade() -> None:
@@ -167,6 +187,7 @@ def downgrade() -> None:
     op.drop_column("email_submissions", "audience_team_labels")
     op.drop_column("email_submissions", "audience_team_ids")
     op.drop_column("email_submissions", "submitter_share_active")
+    op.drop_column("email_submissions", "sharing_sync_pending")
     op.drop_column("email_submissions", "index_pending")
     op.drop_column("email_submissions", "next_reconcile_at")
     op.drop_column("email_submissions", "persistence_attempts")

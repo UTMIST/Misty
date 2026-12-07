@@ -19,9 +19,15 @@ from contracts.email import (
     GmailInspectResult,
 )
 from contracts.embedder import Embedder
+from contracts.fetcher import SourcePermission
 from contracts.storage import StorageAdapter
+from contracts.types import SourceGrant
 from src.indexing import index_doc
-from src.source_access import resolve_google_permissions, source_grant_expiry
+from src.source_access import (
+    SourceIdentityCache,
+    resolve_google_permissions,
+    source_grant_expiry,
+)
 
 logger = logging.getLogger("documentation_system.audit")
 
@@ -42,6 +48,89 @@ class EmailForbidden(Exception):
 
 class EmailConflict(Exception):
     """State or team-sync precondition prevents applying the requested mutation (maps to 409)."""
+
+
+def check_email_doc_fetch_permissions(
+    sub: EmailSubmission,
+    permissions: list[SourcePermission],
+    *,
+    directory: DirectoryClient | None,
+    identity_cache: SourceIdentityCache | None = None,
+) -> tuple[list[SourceGrant], bool, list[SourcePermission]]:
+    """Verify fetched Drive permissions against the member's recorded audience ceiling.
+
+    Returns `(allowed_grants, has_unexpected, filtered_permissions)` so both
+    initial archival and ordinary catalog refreshes enforce the recorded ceiling
+    and flag any Drive-side audience drift for reconciliation.
+    """
+    allowed_person_id = sub.submitter_person_id if sub.submitter_share_active else None
+    allowed_team_ids = set(sub.audience_team_ids)
+    allowed_group_emails = {e.strip().lower() for e in sub.audience_group_emails if e.strip()}
+    submitter_email = sub.verified_sender_email.strip().lower()
+
+    resolved = (
+        resolve_google_permissions(permissions, directory, identity_cache=identity_cache)
+        if directory is not None
+        else None
+    )
+    grant_by_perm_id: dict[str, SourceGrant] = {
+        g.source_permission_id: g for g in (resolved.grants if resolved is not None else ())
+    }
+
+    has_unexpected = False
+    filtered_permissions: list[SourcePermission] = []
+    for p in permissions:
+        if p.principal_type in {"domain", "anyone"}:
+            has_unexpected = True
+            continue
+        if p.role == "owner" or p.inherited:
+            g = grant_by_perm_id.get(p.permission_id)
+            if (
+                g is not None
+                and g.grantee_type == "person"
+                and allowed_person_id is not None
+                and g.grantee_id == allowed_person_id
+            ):
+                filtered_permissions.append(p)
+            elif g is not None and g.grantee_type == "team" and g.grantee_id in allowed_team_ids:
+                filtered_permissions.append(p)
+            continue
+        if p.role != "reader":
+            has_unexpected = True
+            continue
+        addr = (p.principal or "").strip().lower()
+        g = grant_by_perm_id.get(p.permission_id)
+        if p.principal_type == "group":
+            allowed_group = addr in allowed_group_emails or (
+                g is not None and g.grantee_type == "team" and g.grantee_id in allowed_team_ids
+            )
+            if not allowed_group:
+                has_unexpected = True
+                continue
+            filtered_permissions.append(p)
+        elif p.principal_type == "user":
+            allowed_user = allowed_person_id is not None and (
+                (g is not None and g.grantee_type == "person" and g.grantee_id == allowed_person_id)
+                or (directory is None and addr == submitter_email)
+            )
+            if not allowed_user:
+                has_unexpected = True
+                continue
+            filtered_permissions.append(p)
+        else:
+            has_unexpected = True
+
+    allowed_grants = [
+        g
+        for g in (resolved.grants if resolved is not None else ())
+        if (
+            g.grantee_type == "person"
+            and allowed_person_id is not None
+            and g.grantee_id == allowed_person_id
+        )
+        or (g.grantee_type == "team" and g.grantee_id in allowed_team_ids)
+    ]
+    return allowed_grants, has_unexpected, filtered_permissions
 
 
 def _reply_subject(subject: str | None) -> str:
@@ -272,23 +361,7 @@ class EmailSubmissions:
             raise GmailError("gmail_not_configured")
 
         now = self.now()
-        # Expire >retention_days archived Google Docs cleanly before pruning DB rows.
-        if self.writer is not None:
-            retention_cutoff = now - timedelta(days=self.settings.email_submission_retention_days)
-            for sub in self.storage.list_email_submissions():
-                if (
-                    sub.created_at <= retention_cutoff
-                    and not sub.removed_at
-                    and (sub.google_document_id is not None or sub.doc_id is not None)
-                ):
-                    self.remove(sub.submission_id, actor="retention")
-
-        cleaned = self.storage.prune_expired_email_records(
-            now=now,
-            failed_payload_days=self.settings.email_failed_payload_days,
-            retention_days=self.settings.email_submission_retention_days,
-            actor=actor,
-        )
+        cleaned = 0
 
         expected_mb = self._expected_mailbox()
         if expected_mb:
@@ -525,6 +598,12 @@ class EmailSubmissions:
 
         if self.writer is not None:
             self.retry_due(limit=limit, actor=actor)
+        counts["expired_cleaned"] = self.storage.prune_expired_email_records(
+            now=self.now(),
+            failed_payload_days=self.settings.email_failed_payload_days,
+            retention_days=self.settings.email_submission_retention_days,
+            actor=actor,
+        )
         self.retry_due_notifications(limit=limit, actor=actor, counts=counts)
         return EmailPollResult(
             **counts,
@@ -793,6 +872,24 @@ class EmailSubmissions:
         if pending:
             logger.warning("email.index_pending submission_id=%s", sub.submission_id)
 
+    def _mark_attempt_limit_failed(
+        self, sub: EmailSubmission, *, now: datetime, error_code: str = "attempt_limit"
+    ) -> None:
+        updated = self._change(
+            sub,
+            status="failed",
+            persistence_status="failed",
+            last_error=error_code,
+            failed_at=now,
+            create_lease_until=None,
+            failure_notice_status=(
+                "pending" if sub.failure_notice_status == "none" else sub.failure_notice_status
+            ),
+            next_attempt_at=now,
+        )
+        if updated is not None and self.gmail is not None:
+            self._advance_slot(updated.submission_id, kind="failure_notice", actor="email-records")
+
     def advance_persistence(self, submission_id: UUID, *, explicit: bool = False) -> None:
         if self.writer is None or self.directory is None:
             return
@@ -814,34 +911,34 @@ class EmailSubmissions:
         if sub.persistence_status == "saved":
             self._index(sub)
             return
-        if (
+
+        over_attempt_limit = (
             sub.persistence_attempts >= self.settings.email_persistence_max_attempts
             and sub.persistence_status != "create_uncertain"
             and not explicit
-        ):
-            updated = self._change(
-                sub,
-                status="failed",
-                persistence_status="failed",
-                last_error="attempt_limit",
-                failed_at=now,
-                failure_notice_status=(
-                    "pending" if sub.failure_notice_status == "none" else sub.failure_notice_status
-                ),
-                next_attempt_at=now,
-            )
-            if updated is not None and self.gmail is not None:
-                self._advance_slot(
-                    updated.submission_id, kind="failure_notice", actor="email-records"
-                )
+        )
+        if over_attempt_limit and (sub.google_document_id or sub.create_attempt_id is None):
+            self._mark_attempt_limit_failed(sub, now=now)
             return
+
+        # When persistence_attempts already reached the limit after an unrecorded
+        # remote create (e.g. worker stopped before persisting google_document_id),
+        # search and adopt any completed tagged Doc before declaring failure,
+        # without permitting another remote create call.
+        search_only_recovery = over_attempt_limit and not sub.google_document_id
 
         leased = self._change(
             sub,
             create_attempt_id=uuid4(),
             create_lease_until=now + timedelta(seconds=self.settings.email_doc_create_lease_s),
-            persistence_status="creating" if not sub.google_document_id else "doc_created",
-            persistence_attempts=sub.persistence_attempts + 1,
+            persistence_status=(
+                "create_uncertain"
+                if search_only_recovery
+                else ("creating" if not sub.google_document_id else "doc_created")
+            ),
+            persistence_attempts=(
+                sub.persistence_attempts if search_only_recovery else sub.persistence_attempts + 1
+            ),
             next_reconcile_at=now + timedelta(hours=1),
         )
         if leased is None:
@@ -866,7 +963,15 @@ class EmailSubmissions:
                 if candidates:
                     sub = self._adopt_doc(sub, candidates[0].document_id)
                 elif matches:
+                    if search_only_recovery:
+                        self._mark_attempt_limit_failed(
+                            sub, now=self.now(), error_code="trashed_matches_require_admin"
+                        )
+                        return
                     raise EmailDocWriteError("trashed_matches_require_admin")
+                elif search_only_recovery:
+                    self._mark_attempt_limit_failed(sub, now=self.now())
+                    return
                 elif not sub.pending_payload:
                     raise EmailDocWriteError("payload_unavailable")
                 else:
@@ -903,11 +1008,37 @@ class EmailSubmissions:
                 return
             if result.permissions is None:
                 raise EmailDocWriteError("missing_acl")
-            resolved = resolve_google_permissions(result.permissions, self.directory)
+            allowed_grants, has_unexpected, _ = check_email_doc_fetch_permissions(
+                sub, result.permissions, directory=self.directory
+            )
+            if has_unexpected:
+                self.storage.fence_email_submission_grants(
+                    sub.submission_id,
+                    allowed_person_id=(
+                        sub.submitter_person_id if sub.submitter_share_active else None
+                    ),
+                    allowed_team_ids=set(sub.audience_team_ids),
+                    actor="email-records",
+                )
+                self._change(
+                    sub,
+                    live_at=self.now(),
+                    sharing_sync_pending=True,
+                    next_reconcile_at=self.now(),
+                )
+                raise EmailDocWriteError("sharing_incomplete")
+            granted_teams = {g.grantee_id for g in allowed_grants if g.grantee_type == "team"}
+            if not set(sub.audience_team_ids).issubset(granted_teams):
+                raise EmailDocWriteError("sharing_incomplete")
+            if sub.submitter_share_active and not any(
+                g.grantee_type == "person" and g.grantee_id == sub.submitter_person_id
+                for g in allowed_grants
+            ):
+                raise EmailDocWriteError("sharing_incomplete")
             cataloged = self.storage.catalog_email_submission(
                 sub,
                 result,
-                resolved.grants,
+                allowed_grants,
                 expires_at=source_grant_expiry(
                     self.now(), self.settings.source_access_max_age_hours
                 ),
@@ -916,11 +1047,33 @@ class EmailSubmissions:
             if cataloged:
                 self._index(self.storage.get_email_submission(submission_id))
         except EmailDocWriteError as exc:
+            if search_only_recovery and creating:
+                # Search failed transiently during final-attempt recovery: keep
+                # create_uncertain so we retry search later without deleting a Doc.
+                self._change(
+                    sub,
+                    live_at=self.now(),
+                    persistence_status="create_uncertain",
+                    last_error=exc.code,
+                    create_lease_until=None,
+                    next_attempt_at=self.now() + timedelta(seconds=60),
+                )
+                return
             if exc.code == "unexpected_acl" and sub and sub.google_document_id:
                 self.remove(sub.submission_id, actor="security:unexpected_acl")
             elif sub is not None:
                 self._persistence_failure(sub, exc, creating=creating)
         except Exception:
+            if search_only_recovery and creating and sub is not None:
+                self._change(
+                    sub,
+                    live_at=self.now(),
+                    persistence_status="create_uncertain",
+                    last_error="persistence_unavailable",
+                    create_lease_until=None,
+                    next_attempt_at=self.now() + timedelta(seconds=60),
+                )
+                return
             if sub is not None:
                 self._persistence_failure(
                     sub, EmailDocWriteError("persistence_unavailable"), creating=creating
@@ -945,7 +1098,10 @@ class EmailSubmissions:
         submission_id: UUID,
         *,
         caller_person_id: UUID,
-        team_ids: list[UUID],
+        team_ids: list[UUID] | None = None,
+        add_team_ids: list[UUID] | None = None,
+        remove_team_ids: list[UUID] | None = None,
+        expected_version: int | None = None,
         actor: str,
     ) -> EmailSubmission:
         if self.directory is None:
@@ -956,6 +1112,8 @@ class EmailSubmissions:
         sub = self.storage.get_email_submission(submission_id)
         if sub is None or sub.submitter_person_id != caller_person_id:
             raise EmailNotFound("email submission not found")
+        if expected_version is not None and sub.version != expected_version:
+            raise EmailConflict("email submission was modified concurrently; retry")
         if (
             sub.removed_at is not None
             or sub.status in {"rejected_oversize", "failed", "removed"}
@@ -969,26 +1127,11 @@ class EmailSubmissions:
             self._reconcile_departure(sub.submission_id, actor="departure-check")
             raise EmailForbidden("submitter account is no longer active")
 
-        ordered_ids = list(dict.fromkeys(team_ids))
-        resolved_teams = self.directory.resolve_teams_for_sharing(ordered_ids)
-        for tid in ordered_ids:
-            target = resolved_teams.get(tid)
-            if target is None or not target.active:
-                raise EmailBadTeam(f"team not found or inactive: {tid}")
-            if not target.synced_group_email:
-                raise EmailConflict(
-                    f"team '{target.label}' does not have a healthy synced Google Group"
-                )
-
-        sorted_targets = sorted(
-            (resolved_teams[tid] for tid in ordered_ids),
-            key=lambda item: (item.slug, str(item.team_id)),
-        )
-        new_team_ids = [t.team_id for t in sorted_targets]
-        new_team_labels = [t.label for t in sorted_targets]
-        new_group_emails = [t.synced_group_email for t in sorted_targets if t.synced_group_email]
-
         if not sub.google_document_id:
+            if expected_version is not None:
+                raise EmailConflict(
+                    "email archive Google Doc is still being created; retry shortly"
+                )
             self.advance_persistence(submission_id, explicit=True)
             sub = self.storage.get_email_submission(submission_id)
             if sub is None or sub.removed_at:
@@ -998,18 +1141,88 @@ class EmailSubmissions:
                     "email archive Google Doc is still being created; retry shortly"
                 )
 
+        if team_ids is not None:
+            ordered_ids = list(dict.fromkeys(team_ids))
+        else:
+            remove_set = set(remove_team_ids or ())
+            merged = [tid for tid in sub.audience_team_ids if tid not in remove_set]
+            for tid in add_team_ids or ():
+                if tid not in remove_set and tid not in merged:
+                    merged.append(tid)
+            if len(merged) > 25:
+                raise EmailBadTeam("cannot share with more than 25 teams")
+            ordered_ids = merged
+
+        # Teams already on the recorded audience keep their recorded label and
+        # group so a team retired after sharing can still be revoked (or kept)
+        # without re-resolving it. Only newly added teams must be active+synced.
+        recorded: dict[UUID, tuple[str, str]] = {}
+        if (
+            len(sub.audience_team_ids)
+            == len(sub.audience_team_labels)
+            == len(sub.audience_group_emails)
+        ):
+            recorded = {
+                tid: (label, group)
+                for tid, label, group in zip(
+                    sub.audience_team_ids,
+                    sub.audience_team_labels,
+                    sub.audience_group_emails,
+                    strict=True,
+                )
+            }
+        new_ids = [tid for tid in ordered_ids if tid not in recorded]
+        resolved_teams = self.directory.resolve_teams_for_sharing(new_ids) if new_ids else {}
+        for tid in new_ids:
+            target = resolved_teams.get(tid)
+            if target is None or not target.active:
+                raise EmailBadTeam(f"team not found or inactive: {tid}")
+            if not target.synced_group_email:
+                raise EmailConflict(
+                    f"team '{target.label}' does not have a healthy synced Google Group"
+                )
+
+        audience = [
+            (tid, *recorded[tid])
+            if tid in recorded
+            else (tid, resolved_teams[tid].label, resolved_teams[tid].synced_group_email)
+            for tid in ordered_ids
+        ]
+        audience.sort(key=lambda item: (item[1].lower(), str(item[0])))
+        new_team_ids = [tid for tid, _, _ in audience]
+        new_team_labels = [label for _, label, _ in audience]
+        new_group_emails = [group for _, _, group in audience]
+
         now = self.now()
         if sub.create_lease_until and sub.create_lease_until > now:
             raise EmailConflict("another persistence operation is in progress")
+        if expected_version is not None and sub.version != expected_version:
+            raise EmailConflict("email submission was modified concurrently; retry")
 
+        # Persist desired audience & sharing_sync_pending BEFORE mutating Drive,
+        # and immediately fence any revoked team grants from the catalog so a
+        # subsequent Drive/fetch failure cannot leave old grants searchable.
         leased = self._change(
             sub,
             actor=actor,
+            submitter_share_active=True,
+            audience_team_ids=new_team_ids,
+            audience_team_labels=new_team_labels,
+            audience_group_emails=new_group_emails,
+            sharing_sync_pending=True,
+            next_reconcile_at=now,
             create_attempt_id=uuid4(),
             create_lease_until=now + timedelta(seconds=self.settings.email_doc_create_lease_s),
         )
         if leased is None:
             raise EmailConflict("email submission was modified concurrently; retry")
+
+        self.storage.fence_email_submission_grants(
+            submission_id,
+            allowed_person_id=leased.submitter_person_id,
+            allowed_team_ids=set(new_team_ids),
+            actor=actor,
+        )
 
         try:
             self.writer.share(
@@ -1020,19 +1233,24 @@ class EmailSubmissions:
             result = self.writer.fetch(leased.google_document_id)
             if result.permissions is None:
                 raise EmailDocWriteError("missing_acl")
-            resolved = resolve_google_permissions(result.permissions, self.directory)
-            granted_team_ids = {g.grantee_id for g in resolved.grants if g.grantee_type == "team"}
+            allowed_grants, has_unexpected, _ = check_email_doc_fetch_permissions(
+                leased, result.permissions, directory=self.directory
+            )
+            if has_unexpected:
+                raise EmailDocWriteError("sharing_incomplete")
+            granted_team_ids = {g.grantee_id for g in allowed_grants if g.grantee_type == "team"}
             if not set(new_team_ids).issubset(granted_team_ids):
+                raise EmailDocWriteError("sharing_incomplete")
+            if not any(
+                g.grantee_type == "person" and g.grantee_id == leased.submitter_person_id
+                for g in allowed_grants
+            ):
                 raise EmailDocWriteError("sharing_incomplete")
 
             updated = self._change(
                 leased,
                 actor=actor,
                 live_at=self.now(),
-                submitter_share_active=True,
-                audience_team_ids=new_team_ids,
-                audience_team_labels=new_team_labels,
-                audience_group_emails=new_group_emails,
                 next_reconcile_at=self.now() + timedelta(hours=1),
             )
             if updated is None:
@@ -1041,7 +1259,7 @@ class EmailSubmissions:
             cataloged = self.storage.catalog_email_submission(
                 updated,
                 result,
-                resolved.grants,
+                allowed_grants,
                 expires_at=source_grant_expiry(
                     self.now(), self.settings.source_access_max_age_hours
                 ),
@@ -1055,7 +1273,12 @@ class EmailSubmissions:
             else:
                 cur = self.storage.get_email_submission(submission_id)
                 if cur and not cur.removed_at:
-                    self._change(cur, actor=actor, next_reconcile_at=self.now())
+                    self._change(
+                        cur,
+                        actor=actor,
+                        sharing_sync_pending=True,
+                        next_reconcile_at=self.now(),
+                    )
             raise
         finally:
             cur = self.storage.get_email_submission(submission_id)
@@ -1073,26 +1296,53 @@ class EmailSubmissions:
         sub = self.storage.get_email_submission(submission_id)
         if sub is None or sub.removed_at or not sub.submitter_share_active:
             return
-        if not sub.google_document_id:
-            self._change(sub, actor=actor, submitter_share_active=False)
+        now = self.now()
+        updated = self._change(
+            sub,
+            actor=actor,
+            submitter_share_active=False,
+            sharing_sync_pending=bool(sub.google_document_id),
+            next_reconcile_at=now if sub.google_document_id else sub.next_reconcile_at,
+        )
+        if updated is None:
             return
-        self.writer.share(sub.google_document_id, None, sub.audience_group_emails)
-        result = self.writer.fetch(sub.google_document_id)
-        if result.permissions is None:
-            raise EmailDocWriteError("missing_acl")
-        resolved = resolve_google_permissions(result.permissions, self.directory)
-        updated = self._change(sub, actor=actor, submitter_share_active=False)
-        if updated is not None:
+        self.storage.fence_email_submission_grants(
+            submission_id,
+            allowed_person_id=None,
+            allowed_team_ids=set(updated.audience_team_ids),
+            actor=actor,
+        )
+        if not updated.google_document_id:
+            return
+        try:
+            self.writer.share(updated.google_document_id, None, updated.audience_group_emails)
+            result = self.writer.fetch(updated.google_document_id)
+            if result.permissions is None:
+                raise EmailDocWriteError("missing_acl")
+            allowed_grants, has_unexpected, _ = check_email_doc_fetch_permissions(
+                updated, result.permissions, directory=self.directory
+            )
+            if has_unexpected:
+                raise EmailDocWriteError("sharing_incomplete")
             if self.storage.catalog_email_submission(
                 updated,
                 result,
-                resolved.grants,
+                allowed_grants,
                 expires_at=source_grant_expiry(
                     self.now(), self.settings.source_access_max_age_hours
                 ),
                 actor=actor,
             ):
                 self._index(self.storage.get_email_submission(submission_id))
+        except Exception:
+            cur = self.storage.get_email_submission(submission_id)
+            if cur and not cur.removed_at:
+                self._change(
+                    cur,
+                    actor=actor,
+                    sharing_sync_pending=True,
+                    next_reconcile_at=self.now(),
+                )
 
     def _delete_doc(
         self, submission_id: UUID, document_id: str, *, cleanup_attempt: UUID | None = None
@@ -1290,37 +1540,71 @@ class EmailSubmissions:
                         )
                     self._delete_doc(submission_id, doc_id, cleanup_attempt=sub.create_attempt_id)
 
-            # Reconcile active-member departure for saved Docs without redundant Drive/embed work.
+            # Reconcile pending audience/revocation intents and active-member departure.
             current = self.storage.get_email_submission(submission_id)
             if (
                 current is not None
                 and not current.removed_at
                 and current.google_document_id
-                and current.persistence_status == "saved"
+                and current.persistence_status in {"saved", "shared", "inaccessible"}
                 and self.directory is not None
             ):
                 is_active = self.directory.is_person_active(current.submitter_person_id)
+                needs_sync = current.sharing_sync_pending or (
+                    is_active != current.submitter_share_active
+                )
                 if is_active != current.submitter_share_active:
-                    target_submitter = current.verified_sender_email if is_active else None
+                    current = (
+                        self._change(
+                            current,
+                            submitter_share_active=is_active,
+                            sharing_sync_pending=True,
+                        )
+                        or current
+                    )
+                    self.storage.fence_email_submission_grants(
+                        submission_id,
+                        allowed_person_id=(current.submitter_person_id if is_active else None),
+                        allowed_team_ids=set(current.audience_team_ids),
+                        actor="email-reconcile",
+                    )
+                if needs_sync:
+                    target_submitter = (
+                        current.verified_sender_email if current.submitter_share_active else None
+                    )
                     self.writer.share(
                         current.google_document_id,
                         target_submitter,
                         current.audience_group_emails,
                     )
                     fetched = self.writer.fetch(current.google_document_id)
-                    if fetched.permissions is not None:
-                        resolved = resolve_google_permissions(fetched.permissions, self.directory)
-                        current = self._change(current, submitter_share_active=is_active) or current
-                        if self.storage.catalog_email_submission(
-                            current,
-                            fetched,
-                            resolved.grants,
-                            expires_at=source_grant_expiry(
-                                self.now(), self.settings.source_access_max_age_hours
-                            ),
-                            actor="email-reconcile",
-                        ):
-                            self._index(self.storage.get_email_submission(submission_id))
+                    if fetched.permissions is None:
+                        raise EmailDocWriteError("missing_acl")
+                    allowed_grants, has_unexpected, _ = check_email_doc_fetch_permissions(
+                        current, fetched.permissions, directory=self.directory
+                    )
+                    if has_unexpected:
+                        raise EmailDocWriteError("sharing_incomplete")
+                    granted_teams = {
+                        g.grantee_id for g in allowed_grants if g.grantee_type == "team"
+                    }
+                    if not set(current.audience_team_ids).issubset(granted_teams):
+                        raise EmailDocWriteError("sharing_incomplete")
+                    if current.submitter_share_active and not any(
+                        g.grantee_type == "person" and g.grantee_id == current.submitter_person_id
+                        for g in allowed_grants
+                    ):
+                        raise EmailDocWriteError("sharing_incomplete")
+                    if self.storage.catalog_email_submission(
+                        current,
+                        fetched,
+                        allowed_grants,
+                        expires_at=source_grant_expiry(
+                            self.now(), self.settings.source_access_max_age_hours
+                        ),
+                        actor="email-reconcile",
+                    ):
+                        self._index(self.storage.get_email_submission(submission_id))
         except EmailDocWriteError as exc:
             if exc.code == "unexpected_acl":
                 self.remove(submission_id, actor="security:unexpected_acl")
@@ -1336,7 +1620,8 @@ class EmailSubmissions:
                 self._change(
                     current,
                     create_lease_until=None,
-                    next_reconcile_at=self.now() + timedelta(hours=1),
+                    next_reconcile_at=self.now()
+                    + (timedelta(seconds=60) if error else timedelta(hours=1)),
                     last_error=error
                     or (None if current.last_error == "reconcile_failed" else current.last_error),
                 )
@@ -1345,40 +1630,15 @@ class EmailSubmissions:
         if self.writer is None:
             return EmailRetryResult()
         now = self.now()
-        due: list[tuple[datetime, UUID]] = []
-        for sub in self.storage.list_email_submissions():
-            if sub.status == "rejected_oversize":
-                continue
-            times = [
-                t
-                for t in (
-                    sub.next_attempt_at
-                    if sub.persistence_status not in TERMINAL_PERSISTENCE
-                    or (sub.persistence_status == "saved" and sub.index_pending)
-                    else None,
-                    sub.next_reconcile_at,
-                    sub.received_at + timedelta(days=self.settings.email_submission_retention_days)
-                    if not sub.removed_at
-                    else None,
-                )
-                if t is not None
-            ]
-            if sub.persistence_status == "removing":
-                times.append(sub.next_reconcile_at or now)
-            if sub.persistence_status == "failed" and sub.pending_payload is not None:
-                times.append(
-                    (sub.failed_at or sub.created_at)
-                    + timedelta(days=self.settings.email_failed_payload_days)
-                )
-            if (
-                times
-                and min(times) <= now
-                and not (sub.create_lease_until and sub.create_lease_until > now)
-            ):
-                due.append((min(times), sub.submission_id))
+        due_ids = self.storage.list_due_email_pipeline_ids(
+            now=now,
+            failed_payload_days=self.settings.email_failed_payload_days,
+            retention_days=self.settings.email_submission_retention_days,
+            limit=limit,
+        )
 
         result = EmailRetryResult()
-        for _, submission_id in sorted(due)[:limit]:
+        for submission_id in due_ids:
             sub = self.storage.get_email_submission(submission_id)
             if sub is None:
                 continue
@@ -1424,7 +1684,7 @@ class EmailSubmissions:
                 ):
                     errors.add("cleanup")
                 if not current.removed_at:
-                    if current.persistence_status != "saved":
+                    if current.persistence_status != "saved" or current.sharing_sync_pending:
                         errors.add("persistence")
                     elif current.index_pending:
                         errors.add("index")

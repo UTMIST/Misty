@@ -161,6 +161,8 @@ class FakeEmailDocWriter:
         self.create_calls = 0
         self.fail_create: EmailDocWriteError | None = None
         self.commit_before_create_error = False
+        self.crash_after_create: Exception | None = None
+        self.fail_search: EmailDocWriteError | None = None
         self.fail_share: EmailDocWriteError | None = None
         self.fail_fetch: EmailDocWriteError | None = None
         self.fail_delete: EmailDocWriteError | None = None
@@ -192,11 +194,15 @@ class FakeEmailDocWriter:
                 )
             ],
         }
+        if self.crash_after_create is not None:
+            raise self.crash_after_create
         if self.fail_create is not None and self.commit_before_create_error:
             raise self.fail_create
         return doc_id
 
     def search(self, submission_id: UUID) -> list[TaggedEmailDoc]:
+        if self.fail_search is not None:
+            raise self.fail_search
         return [
             TaggedEmailDoc(
                 document_id=d["document_id"],
@@ -696,18 +702,413 @@ class EmailPipelineCases:
         fetchers.email_doc_writer = writer
         writer.docs[original_gdoc_id]["inaccessible"] = True
         with pytest.raises(Exception):
-            fetch_catalog_content("gdocs", indexed.doc_url, storage=svc.storage, fetchers=fetchers)
+            fetch_catalog_content(
+                "gdocs",
+                indexed.doc_url,
+                storage=svc.storage,
+                fetchers=fetchers,
+                directory=directory,
+            )
         inacc = svc.storage.get_email_submission(sub.submission_id)
         assert inacc.persistence_status == "inaccessible"
         assert inacc.search_status == "failed"
         assert svc.storage.get_doc(original_doc_id).purged_at is None
 
-        # 4. Confirmed Drive trash cascades to full catalog removal!
+        # 3b. Clean owner fetch clears 'inaccessible' back to 'saved' so sharing works again!
         writer.docs[original_gdoc_id]["inaccessible"] = False
+        recovered_fetch = fetch_catalog_content(
+            "gdocs",
+            indexed.doc_url,
+            storage=svc.storage,
+            fetchers=fetchers,
+            directory=directory,
+        )
+        assert recovered_fetch.content is not None
+        restored = svc.storage.get_email_submission(sub.submission_id)
+        assert restored.persistence_status == "saved"
+        assert restored.last_error is None
+        shared = svc.update_sharing(
+            sub.submission_id,
+            caller_person_id=ALICE_ID,
+            team_ids=[SPONSOR_TEAM_ID],
+            actor="discord-bot",
+        )
+        assert shared.audience_team_ids == [SPONSOR_TEAM_ID]
+
+        # 4. Confirmed Drive trash cascades to full catalog removal!
         writer.docs[original_gdoc_id]["trashed"] = True
         with pytest.raises(Exception):
-            fetch_catalog_content("gdocs", indexed.doc_url, storage=svc.storage, fetchers=fetchers)
+            fetch_catalog_content(
+                "gdocs",
+                indexed.doc_url,
+                storage=svc.storage,
+                fetchers=fetchers,
+                directory=directory,
+            )
         removed = svc.storage.get_email_submission(sub.submission_id)
         assert removed.persistence_status == "removed"
         assert removed.search_status == "removed"
         assert svc.storage.get_doc(original_doc_id).purged_at is not None
+
+    def test_final_attempt_unrecorded_create_recovers_without_extra_create_or_deletion(
+        self, pipeline
+    ):
+        from uuid import uuid4
+
+        svc, gmail, _, writer, _, clock = pipeline
+        max_attempts = svc.settings.email_persistence_max_attempts
+
+        # Accept two submissions without a writer so neither is archived inline.
+        real_writer, svc.writer = svc.writer, None
+        for mid in ("msg_final_recover", "msg_final_no_doc"):
+            gmail.add(
+                make_synthetic_forward(
+                    mid, thread_id=f"thr_{mid}", outer_message_id=f"<{mid}@utoronto.ca>"
+                )
+            )
+        svc.poll(actor="email-poller")
+        svc.writer = real_writer
+        subs = {
+            s.gmail_message_id: s
+            for s in svc.storage.list_email_submissions(submitter_person_id=ALICE_ID)
+        }
+
+        def crash_state(sub, attempt_id):
+            # What a worker killed mid-flight on its final allowed attempt leaves behind.
+            return svc.storage.change_email_submission(
+                sub,
+                {
+                    "persistence_status": "creating",
+                    "persistence_attempts": max_attempts,
+                    "create_attempt_id": attempt_id,
+                    "create_lease_until": clock() - timedelta(seconds=1),
+                    "next_attempt_at": clock(),
+                    "next_reconcile_at": clock(),
+                    "google_document_id": None,
+                },
+                actor="crash-sim",
+            )
+
+        # Remote create succeeded, then the worker died before saving google_document_id.
+        recovering = subs["msg_final_recover"]
+        attempt_id = uuid4()
+        remote_id = writer.create(
+            submission_id=recovering.submission_id,
+            attempt_id=attempt_id,
+            title="t",
+            html="<p>CPSIF hardware prizes</p>",
+        )
+        crash_state(recovering, attempt_id)
+        no_doc = crash_state(subs["msg_final_no_doc"], uuid4())
+        creates_before = writer.create_calls
+
+        svc.retry_due(actor="email-poller")
+        # Search-only recovery never issues another remote create.
+        assert writer.create_calls == creates_before
+
+        adopted = svc.storage.get_email_submission(recovering.submission_id)
+        assert adopted.persistence_status == "saved"
+        assert adopted.google_document_id == remote_id
+        assert adopted.persistence_attempts == max_attempts
+        assert writer.docs[remote_id]["deleted"] is False
+
+        clock.advance(hours=2)
+        svc.reconcile(recovering.submission_id)
+        assert writer.docs[remote_id]["deleted"] is False
+        assert svc.storage.get_email_submission(recovering.submission_id).status != "failed"
+
+        # Without a remote Doc, the attempt limit still fails terminally, create stays bounded.
+        terminal = svc.storage.get_email_submission(no_doc.submission_id)
+        assert terminal.status == "failed"
+        assert terminal.persistence_status == "failed"
+        assert terminal.last_error == "attempt_limit"
+        assert writer.create_calls == creates_before
+
+    def test_revocation_intent_persists_and_fences_grants_when_readback_fails_plus_optimistic_concurrency(
+        self, pipeline
+    ):
+        svc, gmail, directory, writer, _, _ = pipeline
+        gmail.add(make_synthetic_forward("msg_revoke_fence"))
+        svc.poll(actor="email-poller")
+        sub = svc.storage.list_email_submissions(submitter_person_id=ALICE_ID)[0]
+
+        shared = svc.update_sharing(
+            sub.submission_id,
+            caller_person_id=ALICE_ID,
+            team_ids=[SPONSOR_TEAM_ID, ML_TEAM_ID],
+            actor="discord-bot",
+        )
+        assert shared.audience_team_ids == [ML_TEAM_ID, SPONSOR_TEAM_ID]
+
+        # Optimistic concurrency rejects stale expected_version before touching Drive.
+        with pytest.raises(EmailConflict, match="modified concurrently"):
+            svc.update_sharing(
+                sub.submission_id,
+                caller_person_id=ALICE_ID,
+                add_team_ids=[SPONSOR_TEAM_ID],
+                expected_version=shared.version - 1,
+                actor="discord-bot",
+            )
+
+        # Simulate share succeeding on Drive while fetch readback fails transiently!
+        writer.fail_fetch = EmailDocWriteError("google_503", uncertain=True)
+        with pytest.raises(EmailDocWriteError):
+            svc.update_sharing(
+                sub.submission_id,
+                caller_person_id=ALICE_ID,
+                remove_team_ids=[ML_TEAM_ID],
+                expected_version=shared.version,
+                actor="discord-bot",
+            )
+
+        # Desired audience is already recorded, ML catalog grant is immediately fenced,
+        # and sharing_sync_pending schedules reconciliation!
+        pending_sub = svc.storage.get_email_submission(sub.submission_id)
+        assert pending_sub.audience_team_ids == [SPONSOR_TEAM_ID]
+        assert pending_sub.sharing_sync_pending is True
+        assert pending_sub.search_status == "delayed"
+        assert (
+            svc.storage.search_chunks(
+                query="CPSIF hardware prizes",
+                embedding=query_embedding("CPSIF hardware prizes"),
+                visibility=Channel(frozenset({ML_TEAM_ID})),
+                k=5,
+                min_cosine=0.3,
+            )
+            == []
+        )
+        assert (
+            len(
+                svc.storage.search_chunks(
+                    query="CPSIF hardware prizes",
+                    embedding=query_embedding("CPSIF hardware prizes"),
+                    visibility=Channel(frozenset({SPONSOR_TEAM_ID})),
+                    k=5,
+                    min_cosine=0.3,
+                )
+            )
+            >= 1
+        )
+
+        # Once readback recovers, retry_due reconciles Drive and clears sharing_sync_pending.
+        writer.fail_fetch = None
+        retry = svc.retry_due(actor="email-poller")
+        assert retry.succeeded == 1 and retry.failed == 0
+        synced_sub = svc.storage.get_email_submission(sub.submission_id)
+        assert synced_sub.sharing_sync_pending is False
+        assert synced_sub.search_status == "indexed"
+        assert synced_sub.audience_team_ids == [SPONSOR_TEAM_ID]
+
+        # Even if Sponsorship is deactivated AFTER sharing, Alice can still unshare it via remove_team_ids!
+        from dataclasses import replace
+
+        directory.teams[SPONSOR_TEAM_ID] = replace(directory.teams[SPONSOR_TEAM_ID], active=False)
+        unshared_retired = svc.update_sharing(
+            sub.submission_id,
+            caller_person_id=ALICE_ID,
+            remove_team_ids=[SPONSOR_TEAM_ID],
+            expected_version=synced_sub.version,
+            actor="discord-bot",
+        )
+        assert unshared_retired.audience_team_ids == []
+        assert unshared_retired.public()["confirmed_audience"]["private_to_submitter"] is True
+
+    def test_refresh_enforces_recorded_audience_ceiling_and_reconciles_drive_drift(self, pipeline):
+        from contracts.fetcher import FetchError
+        from src.meeting_fetch import fetch_catalog_content
+
+        svc, gmail, directory, writer, _, clock = pipeline
+        gmail.add(make_synthetic_forward("msg_ceiling_1"))
+        svc.poll(actor="email-poller")
+        sub = svc.storage.list_email_submissions(submitter_person_id=ALICE_ID)[0]
+        gdoc_id = sub.google_document_id
+
+        # Simulate an unauthorized group added directly in Google Drive plus unapproved body edit.
+        writer.docs[gdoc_id]["permissions"].append(
+            SourcePermission(
+                permission_id="group:ml@utmist.ca",
+                principal_type="group",
+                principal="ml@utmist.ca",
+                role="reader",
+            )
+        )
+        writer.docs[gdoc_id]["text"] += "\nUNAPPROVED DRIVE DRIFT CONTENT"
+
+        fetchers = FetcherRegistry({})
+        fetchers.email_doc_writer = writer
+
+        # Ordinary catalog refresh withholds content/grants and schedules Drive reconciliation!
+        with pytest.raises(FetchError, match="exceeds recorded audience"):
+            fetch_catalog_content(
+                "gdocs",
+                sub.doc_url,
+                storage=svc.storage,
+                fetchers=fetchers,
+                directory=directory,
+            )
+
+        drifted = svc.storage.get_email_submission(sub.submission_id)
+        assert drifted.sharing_sync_pending is True
+        assert drifted.last_error == "unexpected_drive_acl"
+        assert "UNAPPROVED DRIVE DRIFT CONTENT" not in (
+            svc.storage.get_doc_content(sub.doc_id) or ""
+        )
+        assert (
+            svc.storage.search_chunks(
+                query="CPSIF hardware prizes",
+                embedding=query_embedding("CPSIF hardware prizes"),
+                visibility=Channel(frozenset({ML_TEAM_ID})),
+                k=5,
+                min_cosine=0.3,
+            )
+            == []
+        )
+
+        # Reconciliation strips the unapproved Drive group and restores clean state.
+        # (fetch_catalog_content stamps wall-clock time; move the test clock past it.)
+        clock.advance(minutes=1)
+        retry = svc.retry_due(actor="email-poller")
+        assert retry.succeeded == 1 and retry.failed == 0
+        reconciled = svc.storage.get_email_submission(sub.submission_id)
+        assert reconciled.sharing_sync_pending is False
+        assert reconciled.last_error is None
+        drive_principals = {p.principal for p in writer.docs[gdoc_id]["permissions"]}
+        assert "ml@utmist.ca" not in drive_principals
+
+    def test_unfinished_removal_survives_retention_cutoff_and_confirmed_tombstone_scrubs_pii(
+        self, pipeline
+    ):
+        svc, gmail, directory, writer, _, clock = pipeline
+        # Simulate uncertain create where Drive created a tagged Doc before timeout,
+        # leaving google_document_id=None and google_deletions={}.
+        gmail.add(make_synthetic_forward("msg_ret_remove"))
+        writer.fail_create = EmailDocWriteError("google_503", uncertain=True)
+        writer.commit_before_create_error = True
+        svc.poll(actor="email-poller")
+
+        sub = svc.storage.list_email_submissions(submitter_person_id=ALICE_ID)[0]
+        assert sub.google_document_id is None
+        assert sub.google_deletions == {}
+        orphan_gdoc_id = "gdoc_email_1"
+        orphan_url = f"https://docs.google.com/document/d/{orphan_gdoc_id}/edit"
+
+        # Member removes while writer.search is unavailable -> persistence_status stays 'removing'.
+        writer.fail_search = EmailDocWriteError("google_503", uncertain=True)
+        removing = svc.remove(sub.submission_id, caller_person_id=ALICE_ID, actor="discord-bot")
+        assert removing.persistence_status == "removing"
+        assert removing.google_document_id is None
+        assert removing.google_deletions == {}
+
+        # Advance past retention cutoff: prune_expired_email_records MUST NOT drop unfinished removal!
+        clock.advance(days=svc.settings.email_submission_retention_days + 5)
+        svc.storage.prune_expired_email_records(
+            now=clock(),
+            failed_payload_days=svc.settings.email_failed_payload_days,
+            retention_days=svc.settings.email_submission_retention_days,
+            actor="retention",
+        )
+        still_removing = svc.storage.get_email_submission(sub.submission_id)
+        assert still_removing is not None
+        assert still_removing.persistence_status == "removing"
+
+        # Search recovers -> retry_due deletes the orphan Drive Doc and fences its ID!
+        writer.fail_create = None
+        writer.commit_before_create_error = False
+        writer.fail_search = None
+        retry = svc.retry_due(actor="email-poller")
+        assert retry.cleanup_failed == 0
+        confirmed = svc.storage.get_email_submission(sub.submission_id)
+        assert confirmed.persistence_status == "removed"
+        assert orphan_gdoc_id in confirmed.removed_google_document_ids
+        assert writer.docs[orphan_gdoc_id]["deleted"] is True
+
+        # Now retention pruning scrubs private fields while preserving the Google ID fence!
+        svc.storage.prune_expired_email_records(
+            now=clock(),
+            failed_payload_days=svc.settings.email_failed_payload_days,
+            retention_days=svc.settings.email_submission_retention_days,
+            actor="retention",
+        )
+        tombstone = svc.storage.get_email_submission(sub.submission_id)
+        assert tombstone is not None
+        assert tombstone.verified_sender_email == "redacted@invalid"
+        assert tombstone.outer_message_id is None
+        assert tombstone.subject is None
+        assert tombstone.pending_payload is None
+        assert orphan_gdoc_id in tombstone.removed_google_document_ids
+
+        fetchers = FetcherRegistry({})
+        fetchers.email_doc_writer = writer
+        with pytest.raises(BadReference, match="permanently purged"):
+            ingest_doc(
+                DocIngest(url=orphan_url),
+                storage=svc.storage,
+                fetchers=fetchers,
+                directory=directory,
+                actor="manual-replay",
+            )
+
+    def test_legacy_pending_row_without_next_attempt_at_and_bounded_due_query(self, pipeline):
+        svc, gmail, _, writer, _, clock = pipeline
+        # Seed 3 already-saved submissions with future reconcile times.
+        for i in range(3):
+            gmail.add(
+                make_synthetic_forward(
+                    f"msg_saved_{i}",
+                    thread_id=f"thr_saved_{i}",
+                    outer_message_id=f"<saved-{i}@utoronto.ca>",
+                )
+            )
+        svc.poll(actor="email-poller")
+
+        # Simulate two pre-023 accepted rows whose receipts were already delivered
+        # (status='accepted', persistence_status='pending', next_attempt_at=None, next_reconcile_at=None).
+        writer.fail_create = EmailDocWriteError("google_503", uncertain=False)
+        for i in range(2):
+            gmail.add(
+                make_synthetic_forward(
+                    f"msg_legacy_{i}",
+                    thread_id=f"thr_legacy_{i}",
+                    outer_message_id=f"<legacy-{i}@utoronto.ca>",
+                )
+            )
+        svc.poll(actor="email-poller")
+        legacy_subs = [
+            s
+            for s in svc.storage.list_email_submissions(submitter_person_id=ALICE_ID)
+            if s.gmail_message_id.startswith("msg_legacy_")
+        ]
+        assert len(legacy_subs) == 2
+        for s in legacy_subs:
+            svc.storage.change_email_submission(
+                s,
+                {
+                    "persistence_status": "pending",
+                    "persistence_attempts": 0,
+                    "next_attempt_at": None,
+                    "next_reconcile_at": None,
+                    "create_attempt_id": None,
+                    "create_lease_until": None,
+                },
+                actor="migration-sim",
+            )
+
+        writer.fail_create = None
+        due_one = svc.storage.list_due_email_pipeline_ids(
+            now=clock(),
+            failed_payload_days=svc.settings.email_failed_payload_days,
+            retention_days=svc.settings.email_submission_retention_days,
+            limit=1,
+        )
+        assert len(due_one) == 1
+        assert due_one[0] in {s.submission_id for s in legacy_subs}
+
+        r1 = svc.retry_due(limit=1, actor="email-poller")
+        assert r1.attempted == 1 and r1.succeeded == 1
+        r2 = svc.retry_due(limit=5, actor="email-poller")
+        assert r2.attempted == 1 and r2.succeeded == 1
+
+        for s in legacy_subs:
+            archived = svc.storage.get_email_submission(s.submission_id)
+            assert archived.persistence_status == "saved"
+            assert archived.search_status == "indexed"
