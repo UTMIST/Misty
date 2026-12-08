@@ -6,11 +6,13 @@ from uuid import UUID
 
 from contracts.email_docs import (
     CreateEmailDoc,
+    EmailDocFetchResponse,
+    EmailDocPermission,
     EmailDocWriteError,
     GoogleEmailDoc,
     TaggedEmailDoc,
 )
-from contracts.fetch import FetchResponse, SourcePermission
+from contracts.fetch import SourcePermission
 from src.sources.google import GOOGLE_DOC
 
 FOLDER = "application/vnd.google-apps.folder"
@@ -204,6 +206,31 @@ class GoogleEmailDocWriter:
                 return True
         return False
 
+    def _is_infra_permission(self, p: SourcePermission) -> bool:
+        return bool(
+            p.principal
+            and p.principal.lower() in self.admins
+            and (p.role == "owner" or p.inherited or p.role != "reader")
+        )
+
+    def _annotate_permissions(
+        self,
+        permissions: list[SourcePermission],
+        *,
+        verified_by_id: dict[str, str] | None = None,
+    ) -> list[EmailDocPermission]:
+        verified = verified_by_id or {}
+        out: list[EmailDocPermission] = []
+        for p in permissions:
+            out.append(
+                EmailDocPermission(
+                    **p.model_dump(),
+                    allowlisted_admin=self._is_infra_permission(p),
+                    verified_principal=verified.get(p.permission_id),
+                )
+            )
+        return out
+
     def _exact_acl(
         self,
         permissions: list[SourcePermission],
@@ -213,14 +240,20 @@ class GoogleEmailDocWriter:
         submitter_perm_ids: set[str],
         groups: set[str],
         group_perm_ids: set[str],
+        revoked_perm_ids: set[str] = frozenset(),
     ) -> bool:
         if published_ids or not permissions:
             return False
         for p in permissions:
+            if p.permission_id in revoked_perm_ids:
+                return False
             if p.principal_type not in {"user", "group"} or not p.principal:
                 return False
             email = p.principal.lower()
-            if email in self.admins:
+            # Intended infrastructure permissions (owner, inherited folder access,
+            # or elevated admin editor) stay permitted; direct reader grants to
+            # allowlisted addresses must still match the requested audience.
+            if self._is_infra_permission(p):
                 continue
             if p.inherited or p.role != "reader":
                 return False
@@ -367,7 +400,7 @@ class GoogleEmailDocWriter:
         document_id: str,
         submitter_email: str | None,
         reader_groups: list[str],
-    ) -> list[SourcePermission]:
+    ) -> list[EmailDocPermission]:
         submitter = submitter_email.strip().lower() if submitter_email is not None else None
         if submitter is not None and not _valid_email(submitter):
             raise EmailDocWriteError("invalid_principal")
@@ -390,6 +423,8 @@ class GoogleEmailDocWriter:
             # (even when submitter is in self.admins without an existing grant),
             # preserving Drive's returned permissionId before revoking stale grants
             # so canonicalized aliases never suffer a momentary access gap.
+            grant_error: EmailDocWriteError | None = None
+            submitter_create_failed = False
             submitter_perm_ids: set[str] = set()
             if submitter is not None:
                 submitter_perm_ids = {
@@ -400,26 +435,31 @@ class GoogleEmailDocWriter:
                     and ((p.role == "reader" and not p.inherited) or submitter in self.admins)
                 }
                 if not submitter_perm_ids:
-                    created = _execute(
-                        drive.permissions().create(
-                            fileId=document_id,
-                            supportsAllDrives=True,
-                            body={
-                                "type": "user",
-                                "role": "reader",
-                                "emailAddress": submitter,
-                            },
-                            sendNotificationEmail=False,
-                            fields="id",
+                    try:
+                        created = _execute(
+                            drive.permissions().create(
+                                fileId=document_id,
+                                supportsAllDrives=True,
+                                body={
+                                    "type": "user",
+                                    "role": "reader",
+                                    "emailAddress": submitter,
+                                },
+                                sendNotificationEmail=False,
+                                fields="id",
+                            )
                         )
-                    )
-                    perm_id = created.get("id") if isinstance(created, dict) else None
-                    if not perm_id or not isinstance(perm_id, str):
-                        raise EmailDocWriteError("sharing_incomplete")
-                    submitter_perm_ids.add(perm_id)
+                        perm_id = created.get("id") if isinstance(created, dict) else None
+                        if not perm_id or not isinstance(perm_id, str):
+                            raise EmailDocWriteError("sharing_incomplete")
+                        submitter_perm_ids.add(perm_id)
+                    except EmailDocWriteError as exc:
+                        submitter_create_failed = True
+                        grant_error = grant_error or exc
 
             # 2. Check effective permissions and grant missing team Google Group reader shares
             # (even when a requested group is in self.admins without an existing grant).
+            # Capture creation errors so requested revocations still execute below.
             group_perm_ids_by_email: dict[str, set[str]] = {}
             for email in sorted(groups):
                 existing_group_ids = {
@@ -430,23 +470,26 @@ class GoogleEmailDocWriter:
                     and ((p.role == "reader" and not p.inherited) or email in self.admins)
                 }
                 if not existing_group_ids:
-                    created = _execute(
-                        drive.permissions().create(
-                            fileId=document_id,
-                            supportsAllDrives=True,
-                            body={
-                                "type": "group",
-                                "role": "reader",
-                                "emailAddress": email,
-                            },
-                            sendNotificationEmail=False,
-                            fields="id",
+                    try:
+                        created = _execute(
+                            drive.permissions().create(
+                                fileId=document_id,
+                                supportsAllDrives=True,
+                                body={
+                                    "type": "group",
+                                    "role": "reader",
+                                    "emailAddress": email,
+                                },
+                                sendNotificationEmail=False,
+                                fields="id",
+                            )
                         )
-                    )
-                    perm_id = created.get("id") if isinstance(created, dict) else None
-                    if not perm_id or not isinstance(perm_id, str):
-                        raise EmailDocWriteError("sharing_incomplete")
-                    existing_group_ids.add(perm_id)
+                        perm_id = created.get("id") if isinstance(created, dict) else None
+                        if not perm_id or not isinstance(perm_id, str):
+                            raise EmailDocWriteError("sharing_incomplete")
+                        existing_group_ids.add(perm_id)
+                    except EmailDocWriteError as exc:
+                        grant_error = grant_error or exc
                 group_perm_ids_by_email[email] = existing_group_ids
 
             all_group_perm_ids = (
@@ -455,13 +498,18 @@ class GoogleEmailDocWriter:
             keep_perm_ids = submitter_perm_ids | all_group_perm_ids
 
             # 3. Revoke any prior direct reader shares no longer in target set.
-            # Elevated/owner/inherited admin access stays intact, while direct
-            # reader shares to allowlisted users/groups can still be revoked.
+            # Runs even if an unrelated grant creation failed above, so departed
+            # members and obsolete groups are never left with Drive access.
+            revoked_perm_ids: set[str] = set()
             for p in permissions:
                 if p.role == "owner" or p.inherited:
                     continue
-                email = (p.principal or "").lower()
-                if email in self.admins and p.role != "reader":
+                if self._is_infra_permission(p):
+                    continue
+                # If an active submitter's grant lookup/create failed transiently,
+                # avoid revoking an existing user permission that may be their
+                # canonicalized alias; departed members (submitter is None) are always revoked.
+                if p.principal_type == "user" and submitter is not None and submitter_create_failed:
                     continue
                 if p.permission_id not in keep_perm_ids:
                     _execute(
@@ -471,10 +519,14 @@ class GoogleEmailDocWriter:
                             supportsAllDrives=True,
                         )
                     )
+                    revoked_perm_ids.add(p.permission_id)
+
+            if grant_error is not None:
+                raise grant_error
 
             # 4. Authoritative read-back check before returning ACL evidence.
             # Recognizes Drive-canonicalized primary addresses via preserved permission IDs
-            # while continuing to reject any unrelated or published grant.
+            # while continuing to reject any unrelated, revoked, or published grant.
             final_permissions, final_published_ids = self._permissions(drive, document_id)
             if not self._exact_acl(
                 final_permissions,
@@ -483,6 +535,7 @@ class GoogleEmailDocWriter:
                 submitter_perm_ids=submitter_perm_ids,
                 groups=groups,
                 group_perm_ids=all_group_perm_ids,
+                revoked_perm_ids=revoked_perm_ids,
             ):
                 try:
                     self._revoke_all_direct(
@@ -520,19 +573,28 @@ class GoogleEmailDocWriter:
                 if not has_effective_group:
                     raise EmailDocWriteError("sharing_incomplete")
 
-            return final_permissions
+            verified_by_id: dict[str, str] = {}
+            if submitter is not None:
+                for pid in submitter_perm_ids:
+                    verified_by_id[pid] = submitter
+            for email, expected_ids in group_perm_ids_by_email.items():
+                for pid in expected_ids:
+                    verified_by_id[pid] = email
+            return self._annotate_permissions(final_permissions, verified_by_id=verified_by_id)
 
-    def fetch(self, document_id: str) -> FetchResponse:
+    def fetch(self, document_id: str) -> EmailDocFetchResponse:
         with self._client() as drive:
             meta = self._tagged(drive, document_id)
             if meta.get("trashed"):
                 raise EmailDocWriteError("google_404")
             permissions, published_ids = self._permissions(drive, document_id)
-            if published_ids:
+            if self._has_unsafe_permission(permissions, published_ids):
                 raise EmailDocWriteError("unexpected_acl")
             content = _execute(drive.files().export(fileId=document_id, mimeType="text/plain"))
-            return FetchResponse(
-                title=meta.get("name"), content=content.decode("utf-8"), permissions=permissions
+            return EmailDocFetchResponse(
+                title=meta.get("name"),
+                content=content.decode("utf-8"),
+                permissions=self._annotate_permissions(permissions),
             )
 
     def status(self, document_id: str) -> str:

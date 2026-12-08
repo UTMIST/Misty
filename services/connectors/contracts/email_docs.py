@@ -41,6 +41,17 @@ class TaggedEmailDoc(StrictModel):
     trashed: bool
 
 
+class EmailDocPermission(SourcePermission):
+    """SourcePermission plus writer-attested identity evidence for email archives."""
+
+    allowlisted_admin: bool = False
+    verified_principal: str | None = None
+
+
+class EmailDocFetchResponse(FetchResponse):
+    permissions: list[EmailDocPermission] | None = None
+
+
 class EmailDocWriteError(Exception):
     """Content-free code; uncertain=True forbids blind create retries."""
 
@@ -58,7 +69,7 @@ class EmailDocWriter(Protocol):
         document_id: str,
         submitter_email: str | None,
         reader_groups: list[str],
-    ) -> list[SourcePermission]: ...
-    def fetch(self, document_id: str) -> FetchResponse: ...
+    ) -> list[EmailDocPermission]: ...
+    def fetch(self, document_id: str) -> EmailDocFetchResponse: ...
     def status(self, document_id: str) -> str: ...
     def delete(self, document_id: str) -> None: ...

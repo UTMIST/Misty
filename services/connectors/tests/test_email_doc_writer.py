@@ -135,10 +135,10 @@ class Permissions:
         return Request({})
 
 
-def make_writer(drive):
+def make_writer(drive, *, admins=()):
     return GoogleEmailDocWriter(
         root_folder_id="email-root",
-        admin_emails=["infra@utmist.ca"],
+        admin_emails=["infra@utmist.ca", *admins],
         drive=drive,
     )
 
@@ -495,3 +495,113 @@ def test_published_view_permissions_are_requested_and_rejected_on_share_and_fetc
     with pytest.raises(EmailDocWriteError, match="unexpected_acl"):
         w.share("doc", "alice@utmist.ca", [])
     assert "pub-rendition" in drive.revoked
+
+
+def test_owner_fetch_rejects_inherited_non_admin_permission_added_after_share():
+    drive = Drive()
+    drive.perms["doc"].append(
+        {
+            "id": "p_infra_editor",
+            "type": "user",
+            "role": "writer",
+            "emailAddress": "ops@utmist.ca",
+        }
+    )
+    w = make_writer(drive, admins=["ops@utmist.ca"])
+
+    # Initial share & fetch succeed, annotating the allowlisted infrastructure editor.
+    shared = w.share("doc", "alice@utmist.ca", [])
+    infra = next(p for p in shared if p.principal == "ops@utmist.ca")
+    assert infra.allowlisted_admin is True
+    alice = next(p for p in shared if p.principal == "alice@utmist.ca")
+    assert alice.allowlisted_admin is False
+    assert alice.verified_principal == "alice@utmist.ca"
+
+    fetched = w.fetch("doc")
+    assert fetched.content == "Archived forwarded email body"
+    assert any(p.principal == "ops@utmist.ca" and p.allowlisted_admin for p in fetched.permissions)
+
+    # Post-share, the Doc gains an inherited non-admin group reader -> fetch MUST reject before export!
+    drive.perms["doc"].append(
+        {
+            "id": "p_inh_group",
+            "type": "group",
+            "role": "reader",
+            "emailAddress": "everyone-else@utmist.ca",
+            "permissionDetails": [{"inherited": True, "inheritedFrom": "root"}],
+        }
+    )
+    exports_before = drive.exported
+    with pytest.raises(EmailDocWriteError, match="unexpected_acl"):
+        w.fetch("doc")
+    assert drive.exported == exports_before
+
+
+def test_failed_new_group_grant_still_revokes_departed_member_and_obsolete_group():
+    drive = Drive()
+    w = make_writer(drive)
+    # Initial share with Alice + old-team@utmist.ca
+    w.share("doc", "alice@utmist.ca", ["old-team@utmist.ca"])
+    alice_pid = next(
+        p["id"] for p in drive.perms["doc"] if p.get("emailAddress") == "alice@utmist.ca"
+    )
+    old_group_pid = next(
+        p["id"] for p in drive.perms["doc"] if p.get("emailAddress") == "old-team@utmist.ca"
+    )
+
+    # Now Drive rejects creating new-bad-group@utmist.ca while Alice departed (submitter=None)
+    # and old-team@utmist.ca was removed!
+    orig_create = drive.permissions().create
+
+    def failing_create(**kwargs):
+        if kwargs.get("body", {}).get("emailAddress") == "new-bad-group@utmist.ca":
+            import httplib2
+            from googleapiclient.errors import HttpError
+
+            def _raise_400():
+                raise HttpError(httplib2.Response({"status": "400"}), b"bad group")
+
+            return Request(_raise_400)
+        return orig_create(**kwargs)
+
+    perms_api = drive.permissions()
+    perms_api.create = failing_create
+    drive.permissions = lambda: perms_api
+
+    with pytest.raises(EmailDocWriteError, match="google_400"):
+        w.share("doc", None, ["new-bad-group@utmist.ca"])
+
+    # Even though adding new-bad-group failed, BOTH departed Alice and obsolete old-team were revoked!
+    assert alice_pid in drive.revoked
+    assert old_group_pid in drive.revoked
+    remaining_emails = {p.get("emailAddress") for p in drive.perms["doc"]}
+    assert "alice@utmist.ca" not in remaining_emails
+    assert "old-team@utmist.ca" not in remaining_emails
+
+
+def test_allowlisted_direct_reader_must_be_absent_on_readback_after_revocation():
+    drive = Drive()
+    w = make_writer(drive, admins=["president@utmist.ca"])
+
+    # Grant allowlisted president a direct reader share.
+    w.share("doc", "president@utmist.ca", [])
+    pres_pid = next(
+        p["id"] for p in drive.perms["doc"] if p.get("emailAddress") == "president@utmist.ca"
+    )
+
+    # Simulate Drive ignoring the delete so president's direct reader grant still appears on readback!
+    perms_api = drive.permissions()
+    orig_delete = perms_api.delete
+
+    def sticky_delete(**kwargs):
+        if kwargs.get("permissionId") == pres_pid:
+            drive.revoked.append(pres_pid)
+            return Request({})  # Pretends to delete, leaves grant in drive.perms["doc"]!
+        return orig_delete(**kwargs)
+
+    perms_api.delete = sticky_delete
+    drive.permissions = lambda: perms_api
+
+    with pytest.raises(EmailDocWriteError, match="unexpected_acl"):
+        w.share("doc", None, [])
+    assert pres_pid in drive.revoked
