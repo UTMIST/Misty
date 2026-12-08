@@ -342,5 +342,6 @@ private verification service. Enabling and connecting compute requires the
 team-tracking matches identifiers. See "Two things to know about this endpoint"
 above — the fix belongs upstream, not here.
 
-The shared telemetry pilot is opt-in through process environment variables.
+Set `TELEMETRY_ENABLED=true`, select `TELEMETRY_ENV`, and supply
+`OTEL_EXPORTER_OTLP_ENDPOINT` to export workflow telemetry.
 [Producer settings and collection runbook](../../docs/OBSERVABILITY-COLLECTION.md)

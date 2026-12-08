@@ -154,7 +154,7 @@ one-minute count and latency histograms, catalog job and mark summaries, and
 resource samples. For a period boundary inside a minute or an attempt that
 crosses minutes, the reader uses the projected start and terminal times. The
 health request reads the raw store for current source collection status.
-File imports have a separate row. Live collection requires a physical Railway source with a clean window covering its latest checkpoint. Overlapping losses appear as a partial read, and a migrated checkpoint without window evidence appears as unverified. A file import can contribute observed events while live coverage is unknown.
+OTLP archive replay supplies observations without certifying whole time windows. The following coverage rules describe historical polling stores. File imports have a separate row. Verified historical collection requires a physical Railway source with a clean window covering its latest checkpoint. Overlapping losses appear as a partial read, and a migrated checkpoint without window evidence appears as unverified. A file import can contribute observed events while live coverage is unknown.
 The activity table reports coverage independently for the current and previous
 periods at the displayed snapshot build time. Counts include receipts available to
 that build. Later arrivals enter the counts on the next rebuild. Complete means
@@ -243,13 +243,9 @@ see [search outcomes](../services/documentation-system/docs/API.md#search-outcom
 
 ### Running the health view
 
-The collector, snapshot builder and loopback dashboard use Python's standard
-library. Store each environment in its own operator-owned directory with mode
-0700. Import a completed JSONL transport window (one Railway-style row per
-line with a UTC `timestamp` and a JSON log `message`) per source, or schedule
-the Railway reader. It requires a project-scoped read credential in
-`RAILWAY_VIEWER_TOKEN`, plus the Railway environment and service UUIDs.
-Run `python3 scripts/telemetry/collect.py railway --help` for polling options.
+Use the [Grafana workflow dashboard and OTLP archive importer](OBSERVABILITY-COLLECTION.md)
+for current observations. To inspect historical Railway transport fixtures, import
+their saved JSONL rows into a private report database using the example below.
 Bind the environment at every step.
 
 ```sh

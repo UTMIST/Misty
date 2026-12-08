@@ -289,6 +289,10 @@ jobs:
         working-directory: .
         run: uv run --frozen --all-packages python scripts/telemetry/verify_login.py
 
+      - name: Verify catalog jobs exit with a stalled metrics receiver
+        working-directory: .
+        run: uv run --frozen --all-packages python scripts/telemetry/verify_jobs.py
+
   node-test:
     runs-on: ubuntu-latest
     defaults:
@@ -305,6 +309,10 @@ jobs:
         run: npm ci
       - name: Run tests
         run: npm test
+      - uses: astral-sh/setup-uv@v5
+      - name: Verify Node OTLP export and workflow report replay
+        working-directory: .
+        run: uv run --frozen --package platform-auth python scripts/telemetry/verify_otel.py
       - name: Offline telemetry collector, replay and operator regressions
         working-directory: .
         run: python3 -m unittest discover -s scripts/telemetry -p 'test_*.py'
@@ -366,3 +374,35 @@ jobs:
         run: docker build -f services/connectors/Dockerfile -t connectors:ci .
       - name: Smoke-test connectors image (imports resolve at boot)
         run: docker run --rm connectors:ci python -c "import src.api.app"
+      - name: Verify Grafana provisioning and OTLP ingestion
+        run: |
+          stack=observability/compose.yaml
+          trap 'docker compose -f "$stack" down -v' EXIT
+          docker compose -f "$stack" up -d --wait --wait-timeout 240
+          curl --fail --silent http://localhost:3000/api/dashboards/uid/misty-workflows | jq -e '.dashboard.uid == "misty-workflows"'
+          docker run --rm --network host -e TELEMETRY_ENABLED=true -e TELEMETRY_ENV=local \
+            -e TELEMETRY_TRAFFIC=synthetic -e OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 \
+            discord-bot:ci node --input-type=module -e "
+            import {withSpan} from './src/telemetry.js';
+            import {flushTelemetry} from './src/otel.js';
+            await withSpan('answer', async span => span.outcome('partial'));
+            await flushTelemetry();"
+          outcome_query=$(jq -r '.panels[] | select(.title == "Answer delivery outcomes") | .targets[0].query' observability/workflows.json | sed 's/\$environment/local/g;s/\$traffic/synthetic/g')
+          scrape_query=$(jq -r '.panels[] | select(.title == "Collector scrape availability") | .targets[0].expr' observability/workflows.json)
+          for attempt in {1..30}; do
+            if curl --fail --silent --get http://localhost:3000/api/datasources/proxy/uid/prometheus/api/v1/query \
+                --data-urlencode "query=$scrape_query" | jq -e 'any(.data.result[]?; .value[1] == "1")' &&
+               curl --fail --silent --get http://localhost:3000/api/datasources/proxy/uid/loki/loki/api/v1/query_range \
+                --data-urlencode 'query={service_name="discord-bot",deployment_environment_name="local"} | traffic="synthetic" | operation="answer" | result="partial"' \
+                | jq -e '.data.result | length > 0' &&
+               curl --fail --silent --get http://localhost:3000/api/datasources/proxy/uid/prometheus/api/v1/query \
+                --data-urlencode 'query=misty_workflow_completions_total{operation="answer",result="partial"}' \
+                | jq -e '.data.result | length > 0' &&
+               curl --fail --silent --get http://localhost:3000/api/datasources/proxy/uid/tempo/api/metrics/query_range \
+                --data-urlencode "q=$outcome_query" --data-urlencode 'since=5m' --data-urlencode 'step=10s' \
+                | jq -e 'any(.series[]?.samples[]?; .value == 1)'; then
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1

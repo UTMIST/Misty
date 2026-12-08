@@ -1,17 +1,13 @@
-"""Import or poll one trusted service. Never print provider bodies or credentials."""
+"""Inspect historical stores and import archived Railway fixtures."""
 
 import argparse
 from collections import Counter
 from datetime import datetime, timedelta, timezone
-from http.client import HTTPException
 import json
-import os
 from pathlib import Path
 import re
 import sqlite3
 import sys
-from urllib.error import URLError
-from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from source_store import observe_sequence, record_window
 from store import (
@@ -33,13 +29,7 @@ from store import (
     validate,
 )
 
-LIMIT = 200
 MAX_BYTES = 8 * 1024 * 1024
-QUERY = """query PilotLogs($env:String!,$filter:String!,$start:String!,$end:String!,$limit:Int!){
- environmentLogs(environmentId:$env,filter:$filter,anchorDate:$end,beforeDate:$start,
-                 beforeLimit:$limit,afterLimit:0){
- timestamp message attributes {key value} tags {serviceId environmentId deploymentId}
- }}"""
 
 
 class ReadFailure(Exception):
@@ -50,11 +40,6 @@ class InvalidAttributes(ValueError):
     """A row identifies itself as telemetry but its attributes cannot be decoded."""
 
 
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
 def transport_object(pairs):
     obj = dict(pairs)
     if len(obj) != len(pairs):
@@ -63,82 +48,8 @@ def transport_object(pairs):
 
 
 def railway_rows(args, start, end):
-    token = os.getenv("RAILWAY_VIEWER_TOKEN")
-    if not token:
-        raise ReadFailure("read_failed")
-    body = json.dumps(
-        {
-            "query": QUERY,
-            "variables": {
-                "env": args.environment_id,
-                "filter": "@service:" + args.service_id,
-                "start": iso(start),
-                "end": iso(end),
-                "limit": LIMIT,
-            },
-        }
-    ).encode()
-    request = Request(
-        "https://backboard.railway.com/graphql/v2",
-        data=body,
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": "Bearer " + token,
-        },
-    )
-    try:
-        with build_opener(NoRedirect()).open(request, timeout=10) as response:
-            if response.status != 200:
-                raise ReadFailure("read_failed")
-            length = response.headers.get("Content-Length")
-            data = response.read(MAX_BYTES + 1)
-        if len(data) > MAX_BYTES:
-            raise ReadFailure("saturated")
-        # HTTPResponse.read(limit) can return early at EOF without raising.
-        if length is not None and (
-            not re.fullmatch(r"[0-9]+", length) or len(data) != int(length)
-        ):
-            raise ReadFailure("read_failed")
-        document = json.loads(data, object_pairs_hook=transport_object)
-        if document.get("errors"):
-            raise ReadFailure("read_failed")
-        rows = document["data"]["environmentLogs"]
-        if not isinstance(rows, list):
-            raise ReadFailure("read_failed")
-        if len(rows) >= LIMIT:
-            raise ReadFailure("saturated")
-        for row in rows:
-            # A missing selected field can conceal the entire event. Retry this
-            # window before treating the row as an ordinary application log.
-            attributes = row["attributes"]
-            if not isinstance(row["message"], str) or not isinstance(attributes, list):
-                raise ReadFailure("read_failed")
-            if any(
-                not isinstance(attr, dict)
-                or not isinstance(attr.get("key"), str)
-                or "value" not in attr
-                for attr in attributes
-            ):
-                raise ReadFailure("read_failed")
-            tags = row["tags"]
-            if (
-                tags["serviceId"] != args.service_id
-                or tags["environmentId"] != args.environment_id
-            ):
-                raise ReadFailure("read_failed")
-        return rows
-    except (
-        HTTPException,
-        KeyError,
-        RecursionError,
-        ValueError,
-        TypeError,
-        AttributeError,
-        TimeoutError,
-        OSError,
-        URLError,
-    ) as exc:
-        raise ReadFailure("read_failed") from exc
+    # Historical replay tests inject saved windows to exercise old checkpoints.
+    raise ReadFailure("Railway polling retired. Configure OTLP on the producer.")
 
 
 def imported(path):
@@ -488,7 +399,7 @@ def status(db, now):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("import", "railway", "prune", "summary", "status"):
+    for name in ("import", "prune", "summary", "status"):
         p = commands.add_parser(name)
         p.add_argument("--db", type=Path, required=True)
         p.add_argument("--environment", choices=ENVIRONMENTS, required=True)
@@ -505,25 +416,12 @@ def main():
         p.add_argument(
             "--available-since", help="Earliest Railway log time retained by the source"
         )
-        if name == "import":
-            p.add_argument("--input", type=Path, required=True)
-        else:
-            p.add_argument("--environment-id", required=True)
-            p.add_argument("--service-id", required=True)
-            p.add_argument("--window-seconds", type=int, default=60)
-            p.add_argument("--overlap-seconds", type=int, default=5)
+        p.add_argument("--input", type=Path, required=True)
     args = parser.parse_args()
-    if args.command == "railway" and (
-        not re.fullmatch(UUID, args.environment_id)
-        or not re.fullmatch(UUID, args.service_id)
-        or not 1 <= args.window_seconds <= 3600
-        or not 0 <= args.overlap_seconds <= 300
-    ):
-        parser.error("invalid source identifiers or window size")
     db = connect(args.db, args.environment)
     try:
         now = datetime.now(timezone.utc)
-        if args.command in ("railway", "import"):
+        if args.command == "import":
             print(json.dumps(pull(db, args, now), sort_keys=True))
         else:
             prune(db, now)

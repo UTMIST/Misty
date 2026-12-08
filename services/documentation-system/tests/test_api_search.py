@@ -451,7 +451,16 @@ def test_search_ends_after_framework_serialization(ctx, monkeypatch, capsys):
     assert "private returned excerpt" not in str(events)
 
 
-def test_search_invalid_field_name_is_private_in_http_and_trace(ctx, capsys, monkeypatch):
+@pytest.fixture
+def captured_receipts(monkeypatch):
+    from platform_auth import telemetry
+
+    monkeypatch.setattr(telemetry._emitter, "offer", lambda row: print(json.dumps(row)))
+
+
+def test_search_invalid_field_name_is_private_in_http_and_trace(
+    ctx, captured_receipts, capsys, monkeypatch
+):
     from platform_auth import telemetry
 
     client, _, _, directory, embeddings, keys = ctx
@@ -477,7 +486,9 @@ def test_search_invalid_field_name_is_private_in_http_and_trace(ctx, capsys, mon
 
 @pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("stage", ["body", "embed", "response"])
-def test_search_cancellation_emits_one_cancelled_outcome(ctx, capsys, monkeypatch, stage, enabled):
+def test_search_cancellation_emits_one_cancelled_outcome(
+    ctx, captured_receipts, capsys, monkeypatch, stage, enabled
+):
     import asyncio
     from threading import Event
 
@@ -559,7 +570,7 @@ def test_search_cancellation_emits_one_cancelled_outcome(ctx, capsys, monkeypatc
 
 
 def test_collector_replay_counts_each_search_and_isolates_untrusted_trace(
-    ctx, tmp_path, capsys, monkeypatch
+    ctx, tmp_path, captured_receipts, capsys, monkeypatch
 ):
     import sqlite3
     import subprocess
@@ -652,7 +663,7 @@ def test_collector_replay_counts_each_search_and_isolates_untrusted_trace(
 
 
 def test_search_upload_disconnect_uses_network_event_not_task_cancellation(
-    ctx, capsys, monkeypatch
+    ctx, captured_receipts, capsys, monkeypatch
 ):
     import asyncio
     from platform_auth import telemetry
@@ -696,7 +707,7 @@ def test_search_upload_disconnect_uses_network_event_not_task_cancellation(
 
 
 def test_coverage_partitions_hits_and_empty_searches_without_disclosing_docs(
-    ctx, monkeypatch, capsys
+    ctx, captured_receipts, monkeypatch, capsys
 ):
     from platform_auth import telemetry
 
