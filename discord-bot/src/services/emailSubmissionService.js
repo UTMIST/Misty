@@ -26,24 +26,37 @@ function slugifyLabel(value) {
     .replace(/^-+|-+$/g, '');
 }
 
-function matchRecordedTeam(existing, query) {
+function recordedTeams(existing) {
+  const fromConfirmed = Array.isArray(existing?.confirmed_audience?.teams)
+    ? existing.confirmed_audience.teams
+    : null;
+  const fromRequested = Array.isArray(existing?.requested_audience?.teams)
+    ? existing.requested_audience.teams
+    : null;
+  const list = fromConfirmed ?? fromRequested;
+  if (list) {
+    return list
+      .filter((t) => typeof t?.team_id === 'string' && t.team_id)
+      .map((t) => ({
+        id: t.team_id,
+        label: typeof t.label === 'string' && t.label.trim() ? t.label.trim() : t.team_id,
+      }));
+  }
+  const ids = Array.isArray(existing?.audience_team_ids) ? existing.audience_team_ids : [];
+  const labels = Array.isArray(existing?.audience_team_labels) ? existing.audience_team_labels : [];
+  return ids.map((tid, idx) => ({
+    id: tid,
+    label: typeof labels[idx] === 'string' && labels[idx].trim() ? labels[idx].trim() : tid,
+  }));
+}
+
+function matchRecordedTeamsByLabel(teams, query) {
   const needle = query.trim().toLowerCase();
   const needleSlug = slugifyLabel(needle);
-  const confirmedTeams = Array.isArray(existing?.confirmed_audience?.teams)
-    ? existing.confirmed_audience.teams
-    : [];
-  for (const team of confirmedTeams) {
-    const tid = typeof team?.team_id === 'string' ? team.team_id.toLowerCase() : '';
-    const label = typeof team?.label === 'string' ? team.label.trim() : '';
-    if (
-      tid === needle ||
-      (label && label.toLowerCase() === needle) ||
-      (needleSlug && label && slugifyLabel(label) === needleSlug)
-    ) {
-      return { id: team.team_id, label: label || team.team_id };
-    }
-  }
-  return null;
+  return teams.filter((team) => {
+    const label = team.label.toLowerCase();
+    return label === needle || (needleSlug && slugifyLabel(label) === needleSlug);
+  });
 }
 
 /**
@@ -158,14 +171,31 @@ export function createEmailSubmissionService({ docClient, directory }) {
 
       if (typeof teamSlug === 'string' && teamSlug.trim()) {
         const needle = teamSlug.trim();
-        let target = matchRecordedTeam(existing, needle);
-        if (!target) {
+        const recorded = recordedTeams(existing);
+        const priorIds = Array.isArray(existing.audience_team_ids)
+          ? existing.audience_team_ids
+          : recorded.map((t) => t.id);
+        let target = null;
+
+        // 1. Exact team UUID match against recorded audience.
+        if (UUID_RE.test(needle)) {
+          const lowerId = needle.toLowerCase();
+          target = recorded.find((t) => t.id.toLowerCase() === lowerId) ?? null;
+        } else {
+          // 2. Prefer exact directory slug so a slug never collides with another team's label.
           const fromDir = await directory.getTeamBySlug(needle.toLowerCase());
-          const priorIds = Array.isArray(existing.audience_team_ids)
-            ? existing.audience_team_ids
-            : [];
           if (fromDir && (fromDir.active !== false || priorIds.includes(fromDir.id))) {
             target = { id: fromDir.id, label: fromDir.label || fromDir.slug || fromDir.id };
+          } else {
+            // 3. Retired/deleted team fallback: accept an unambiguous recorded label,
+            // or ask for the exact team UUID when multiple recorded labels collide.
+            const matches = matchRecordedTeamsByLabel(recorded, needle);
+            if (matches.length > 1) {
+              return { outcome: 'AMBIGUOUS_TEAM', query: needle, matches };
+            }
+            if (matches.length === 1) {
+              target = matches[0];
+            }
           }
         }
         if (!target) {

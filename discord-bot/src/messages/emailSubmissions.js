@@ -3,16 +3,33 @@ import { DIRECTORY_DOWN_MSG, FALLBACK, escapeInline } from './common.js';
 const DOC_DOWN_MSG =
   'The documentation service is temporarily unavailable. Please try again shortly.';
 
-function formatAudience(submission) {
-  const confirmed = submission?.confirmed_audience;
-  const teams = Array.isArray(confirmed?.teams) ? confirmed.teams : [];
+function formatAudienceSummary(audience) {
+  const teams = Array.isArray(audience?.teams) ? audience.teams : [];
   if (teams.length === 0) {
-    return confirmed?.submitter_active === false
-      ? 'No active member/team access'
-      : 'Private to you';
+    return audience?.submitter_active === false ? 'No active member/team access' : 'Private to you';
   }
   const labels = teams.map((t) => `**${escapeInline(t.label || t.team_id)}**`).join(', ');
-  return confirmed?.submitter_active === false ? `Teams: ${labels}` : `You + teams: ${labels}`;
+  return audience?.submitter_active === false ? `Teams: ${labels}` : `You + teams: ${labels}`;
+}
+
+function isAudiencePending(submission) {
+  return submission?.sharing_sync_pending === true || submission?.confirmed_audience == null;
+}
+
+function formatAudience(submission) {
+  if (isAudiencePending(submission)) {
+    const requested = submission?.requested_audience ?? {
+      submitter_active: submission?.submitter_share_active !== false,
+      teams: (Array.isArray(submission?.audience_team_ids) ? submission.audience_team_ids : []).map(
+        (tid, idx) => ({
+          team_id: tid,
+          label: submission?.audience_team_labels?.[idx] || tid,
+        }),
+      ),
+    };
+    return `Pending Drive confirmation (requested: ${formatAudienceSummary(requested)})`;
+  }
+  return formatAudienceSummary(submission.confirmed_audience);
 }
 
 function formatSearchState(submission) {
@@ -88,13 +105,21 @@ export function renderEmailStatusResult(result) {
       case 'FOUND': {
         const s = result.submission;
         const subj = escapeInline(s.subject || '(No subject)');
+        const pendingAudience = isAudiencePending(s);
         const lines = [
           `**${subj}**`,
           `Submission ID: \`${s.submission_id}\``,
           `Received (UTC): ${escapeInline(s.received_at || 'unknown')}`,
           `Search status: **${formatSearchState(s)}**`,
-          `Confirmed audience: ${formatAudience(s)}`,
+          pendingAudience
+            ? `Audience: ${formatAudience(s)}`
+            : `Confirmed audience: ${formatAudience(s)}`,
         ];
+        if (pendingAudience) {
+          lines.push(
+            '⚠️ Google Drive permissions have not yet been confirmed for the latest sharing change; reconciliation will retry automatically.',
+          );
+        }
         if (s.doc_url) lines.push(`Source Google Doc: <${s.doc_url}>`);
         if (s.persistence_status === 'removing') {
           lines.push(
@@ -155,6 +180,12 @@ export function renderEmailSharingResult(result) {
         return 'No forwarded email submission with that ID was found on your account.';
       case 'TEAM_NOT_FOUND':
         return `There's no active team with slug \`${escapeInline(result.slug)}\`.`;
+      case 'AMBIGUOUS_TEAM': {
+        const choices = (result.matches ?? [])
+          .map((m) => `**${escapeInline(m.label)}** (\`${m.id}\`)`)
+          .join(', ');
+        return `Multiple shared teams match \`${escapeInline(result.query)}\`: ${choices}. Re-run \`/email unshare\` with the exact team UUID.`;
+      }
       case 'CONFLICT':
         if (typeof result.detail === 'string' && result.detail.includes('synced Google Group')) {
           return `Cannot share with that team yet: ${escapeInline(result.detail)}. Ask an admin to run \`/team google-sync\` first so channel retrieval stays authorized.`;

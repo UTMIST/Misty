@@ -760,3 +760,139 @@ test('/email list paginates past 10 submissions, registers integer page option, 
   });
   assert.match(listWithRemoved.content, /Google Drive deletion still in progress/);
 });
+
+test('/email unshare prefers exact directory slug over colliding label, rejects colliding retired labels, and /email status/list show pending Drive confirmation', async () => {
+  const LABEL_ML_ID = '77777777-6666-5555-4444-333333333333';
+  const RETIRED_A_ID = '88888888-1111-2222-3333-444444444444';
+  const RETIRED_B_ID = '88888888-5555-6666-7777-888888888888';
+
+  let current = sampleSubmission({
+    version: 1,
+    audience_team_ids: [LABEL_ML_ID, ML_TEAM_ID],
+    audience_team_labels: ['ML', 'Machine Learning'],
+    confirmed_audience: {
+      private_to_submitter: false,
+      submitter_active: true,
+      teams: [
+        { team_id: LABEL_ML_ID, label: 'ML' },
+        { team_id: ML_TEAM_ID, label: 'Machine Learning' },
+      ],
+    },
+  });
+
+  const updates = [];
+  const docClient = {
+    listEmailSubmissions: async () => [current],
+    getEmailSubmission: async () => current,
+    updateEmailSubmissionSharing: async (id, req) => {
+      updates.push(req);
+      const rem = new Set(req.removeTeamIds ?? []);
+      const nextTeams = (current.confirmed_audience?.teams ?? []).filter(
+        (t) => !rem.has(t.team_id),
+      );
+      current = sampleSubmission({
+        version: current.version + 1,
+        audience_team_ids: nextTeams.map((t) => t.team_id),
+        audience_team_labels: nextTeams.map((t) => t.label),
+        confirmed_audience: {
+          private_to_submitter: nextTeams.length === 0,
+          submitter_active: true,
+          teams: nextTeams,
+        },
+      });
+      return current;
+    },
+  };
+  const directory = {
+    getTeamBySlug: async (slug) => {
+      if (slug === 'ml') {
+        return { id: ML_TEAM_ID, slug: 'ml', label: 'Machine Learning', active: true };
+      }
+      if (slug === 'legacy-ml') {
+        return { id: LABEL_ML_ID, slug: 'legacy-ml', label: 'ML', active: true };
+      }
+      return null;
+    },
+  };
+  const ctx = {
+    emailSubmissionService: createEmailSubmissionService({ docClient, directory }),
+  };
+  const principal = { person: { id: PERSON_ID, display_name: 'Alice' } };
+
+  // 1. Selecting slug `ml` removes `Machine Learning` (ML_TEAM_ID), NOT the team labeled `ML`!
+  const unshareSlug = await emailCmd.handler({
+    subcommand: 'unshare',
+    options: { id: SUB_ID, team: 'ml' },
+    principal,
+    ctx,
+  });
+  assert.match(unshareSlug.content, /Revoked sharing for \*\*Machine Learning\*\*/);
+  assert.deepEqual(updates[0].removeTeamIds, [ML_TEAM_ID]);
+  assert.deepEqual(current.audience_team_ids, [LABEL_ML_ID]);
+
+  // 2. Two retired teams with colliding labels -> refuses to guess and asks for exact UUID.
+  current = sampleSubmission({
+    version: 5,
+    audience_team_ids: [RETIRED_A_ID, RETIRED_B_ID],
+    audience_team_labels: ['Archive', 'Archive'],
+    confirmed_audience: {
+      private_to_submitter: false,
+      submitter_active: true,
+      teams: [
+        { team_id: RETIRED_A_ID, label: 'Archive' },
+        { team_id: RETIRED_B_ID, label: 'Archive' },
+      ],
+    },
+  });
+  const ambiguous = await emailCmd.handler({
+    subcommand: 'unshare',
+    options: { id: SUB_ID, team: 'Archive' },
+    principal,
+    ctx,
+  });
+  assert.match(ambiguous.content, /Multiple shared teams match/);
+  assert.ok(ambiguous.content.includes(RETIRED_A_ID));
+  assert.ok(ambiguous.content.includes(RETIRED_B_ID));
+  assert.equal(updates.length, 1);
+
+  // Passing the exact UUID disambiguates and revokes only RETIRED_A_ID.
+  const byUuid = await emailCmd.handler({
+    subcommand: 'unshare',
+    options: { id: SUB_ID, team: RETIRED_A_ID },
+    principal,
+    ctx,
+  });
+  assert.match(byUuid.content, /Revoked sharing for \*\*Archive\*\*/);
+  assert.deepEqual(updates[1].removeTeamIds, [RETIRED_A_ID]);
+  assert.deepEqual(current.audience_team_ids, [RETIRED_B_ID]);
+
+  // 3. When sharing_sync_pending is true (confirmed_audience is null), status and list
+  // must NOT claim `Confirmed audience: Private to you`.
+  current = sampleSubmission({
+    sharing_sync_pending: true,
+    search_status: 'delayed',
+    confirmed_audience: null,
+    requested_audience: {
+      private_to_submitter: true,
+      submitter_active: true,
+      teams: [],
+    },
+  });
+  const pendingStatus = await emailCmd.handler({
+    subcommand: 'status',
+    options: { id: SUB_ID },
+    principal,
+    ctx,
+  });
+  assert.equal(pendingStatus.content.includes('Confirmed audience:'), false);
+  assert.match(pendingStatus.content, /Pending Drive confirmation \(requested: Private to you\)/);
+  assert.match(pendingStatus.content, /have not yet been confirmed/i);
+
+  const pendingList = await emailCmd.handler({
+    subcommand: 'list',
+    options: {},
+    principal,
+    ctx,
+  });
+  assert.match(pendingList.content, /Pending Drive confirmation \(requested: Private to you\)/);
+});
