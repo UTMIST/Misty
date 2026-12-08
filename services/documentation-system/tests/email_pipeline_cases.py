@@ -167,6 +167,10 @@ class FakeEmailDocWriter:
         self.fail_fetch: EmailDocWriteError | None = None
         self.fail_delete: EmailDocWriteError | None = None
         self.inject_unexpected_acl = False
+        self.canonical_emails: dict[str, str] = {}
+        self.infra_editors: list[str] = []
+        self.canonical_emails: dict[str, str] = {}
+        self.extra_infra_editor: str | None = None
 
     def create(self, *, submission_id: UUID, attempt_id: UUID, title: str, html: str) -> str:
         self.create_calls += 1
@@ -230,28 +234,43 @@ class FakeEmailDocWriter:
                 principal_type="user",
                 principal="infra@utmist.ca",
                 role="owner",
+                allowlisted_admin=True,
             )
         ]
-        if submitter_email:
+        if self.extra_infra_editor:
             perms.append(
                 SourcePermission(
-                    permission_id=f"user:{submitter_email}",
+                    permission_id="infra_editor",
                     principal_type="user",
-                    principal=submitter_email,
-                    role="reader",
+                    principal=self.extra_infra_editor,
+                    role="writer",
+                    allowlisted_admin=True,
                 )
+            )
+        share_return = list(perms)
+        if submitter_email:
+            canon = self.canonical_emails.get(submitter_email.lower(), submitter_email)
+            stored_perm = SourcePermission(
+                permission_id=f"user:{submitter_email}",
+                principal_type="user",
+                principal=canon,
+                role="reader",
+            )
+            perms.append(stored_perm)
+            share_return.append(
+                stored_perm.model_copy(update={"verified_principal": submitter_email.lower()})
             )
         for grp in sorted(set(reader_groups)):
-            perms.append(
-                SourcePermission(
-                    permission_id=f"group:{grp}",
-                    principal_type="group",
-                    principal=grp,
-                    role="reader",
-                )
+            grp_perm = SourcePermission(
+                permission_id=f"group:{grp}",
+                principal_type="group",
+                principal=grp,
+                role="reader",
             )
+            perms.append(grp_perm)
+            share_return.append(grp_perm.model_copy(update={"verified_principal": grp.lower()}))
         doc["permissions"] = perms
-        return list(perms)
+        return share_return
 
     def fetch(self, document_id: str) -> FetchResult:
         if self.fail_fetch is not None:
@@ -1112,3 +1131,289 @@ class EmailPipelineCases:
             archived = svc.storage.get_email_submission(s.submission_id)
             assert archived.persistence_status == "saved"
             assert archived.search_status == "indexed"
+
+    def test_interleaved_unshare_blocks_stale_refresh_and_ingest_grant_restore(self, pipeline):
+        from contracts.fetcher import FetchError
+        from src.api.routers.docs import _refetch_doc_source
+
+        svc, gmail, directory, writer, _, _ = pipeline
+        gmail.add(make_synthetic_forward("msg_interleave_1"))
+        svc.poll(actor="email-poller")
+        sub = svc.storage.list_email_submissions(submitter_person_id=ALICE_ID)[0]
+        svc.update_sharing(
+            sub.submission_id,
+            caller_person_id=ALICE_ID,
+            team_ids=[SPONSOR_TEAM_ID],
+            actor="discord-bot",
+        )
+
+        # Wrap writer.fetch so that DURING the ordinary refresh fetch, Alice unshares
+        # Sponsorship completely (removing its catalog grant and bumping submission.version)!
+        orig_fetch = writer.fetch
+        unshared_once = False
+
+        def interleaving_fetch(doc_id: str):
+            nonlocal unshared_once
+            res = orig_fetch(doc_id)
+            if not unshared_once:
+                unshared_once = True
+                # Temporarily restore orig_fetch so update_sharing's own fetch completes cleanly.
+                writer.fetch = orig_fetch
+                svc.update_sharing(
+                    sub.submission_id,
+                    caller_person_id=ALICE_ID,
+                    team_ids=[],
+                    actor="discord-bot",
+                )
+            return res
+
+        writer.fetch = interleaving_fetch
+        fetchers = FetcherRegistry({})
+        fetchers.email_doc_writer = writer
+
+        doc = svc.storage.get_doc(sub.doc_id)
+        with pytest.raises(FetchError, match="changed during refresh"):
+            _refetch_doc_source(
+                doc,
+                storage=svc.storage,
+                fetchers=fetchers,
+                directory=directory,
+                actor="refresher",
+                source_access_max_age_hours=48,
+            )
+
+        # Sponsorship grant MUST NOT be restored!
+        assert (
+            svc.storage.search_chunks(
+                query="CPSIF hardware prizes",
+                embedding=query_embedding("CPSIF hardware prizes"),
+                visibility=Channel(frozenset({SPONSOR_TEAM_ID})),
+                k=5,
+                min_cosine=0.3,
+            )
+            == []
+        )
+
+        # Same guarantee on repeated ingest_doc (_refresh_existing_source_access):
+        svc.update_sharing(
+            sub.submission_id,
+            caller_person_id=ALICE_ID,
+            team_ids=[SPONSOR_TEAM_ID],
+            actor="discord-bot",
+        )
+        unshared_once = False
+        writer.fetch = interleaving_fetch
+        res = ingest_doc(
+            DocIngest(url=sub.doc_url),
+            storage=svc.storage,
+            fetchers=fetchers,
+            directory=directory,
+            actor="re-ingester",
+        )
+        assert any("changed during refresh" in w for w in res.warnings)
+        assert (
+            svc.storage.search_chunks(
+                query="CPSIF hardware prizes",
+                embedding=query_embedding("CPSIF hardware prizes"),
+                visibility=Channel(frozenset({SPONSOR_TEAM_ID})),
+                k=5,
+                min_cosine=0.3,
+            )
+            == []
+        )
+
+    def test_reassigned_verified_email_alias_never_gets_or_keeps_personal_drive_grant(
+        self, pipeline
+    ):
+        svc, gmail, directory, writer, _, clock = pipeline
+        # Delay initial archival so alias moves from Alice to Bob while archival is pending!
+        writer.fail_create = EmailDocWriteError("google_503", uncertain=False)
+        gmail.add(make_synthetic_forward("msg_alias_move"))
+        svc.poll(actor="email-poller")
+        sub = svc.storage.list_email_submissions(submitter_person_id=ALICE_ID)[0]
+
+        # Alice is still active, but her alias moved to Bob!
+        directory.email_to_person["alice.alias@mail.utoronto.ca"] = BOB_ID
+        writer.fail_create = None
+        clock.advance(minutes=3)
+        svc.retry_due(actor="email-poller")
+
+        archived = svc.storage.get_email_submission(sub.submission_id)
+        assert archived.persistence_status == "saved"
+        assert archived.submitter_share_active is False
+        drive_users = [
+            p.principal
+            for p in writer.docs[archived.google_document_id]["permissions"]
+            if p.principal_type == "user" and not p.allowlisted_admin
+        ]
+        assert drive_users == []
+
+        # Sharing with a team while alias belongs to Bob still MUST NOT grant personal access!
+        shared = svc.update_sharing(
+            sub.submission_id,
+            caller_person_id=ALICE_ID,
+            team_ids=[SPONSOR_TEAM_ID],
+            actor="discord-bot",
+        )
+        assert shared.submitter_share_active is False
+        drive_users = [
+            p.principal
+            for p in writer.docs[archived.google_document_id]["permissions"]
+            if p.principal_type == "user" and not p.allowlisted_admin
+        ]
+        assert drive_users == []
+
+    def test_reassigned_group_email_is_rejected_and_infra_editor_plus_canonical_alias_succeed(
+        self, pipeline
+    ):
+        from contracts.fetcher import FetchError
+        from src.meeting_fetch import fetch_catalog_content
+
+        svc, gmail, directory, writer, _, _ = pipeline
+        writer.extra_infra_editor = "ops@utmist.ca"
+        writer.canonical_emails["alice.alias@mail.utoronto.ca"] = "alice.personal@gmail.com"
+
+        gmail.add(make_synthetic_forward("msg_infra_canon"))
+        svc.poll(actor="email-poller")
+        sub = svc.storage.list_email_submissions(submitter_person_id=ALICE_ID)[0]
+        assert sub.persistence_status == "saved"
+        assert sub.search_status == "indexed"
+        # Infrastructure editor is allowed without becoming a member search grant;
+        # Alice's canonicalized personal alias IS searchable by Alice!
+        grants = svc.storage.list_grants(sub.doc_id)
+        assert [(g.grantee_type, g.grantee_id) for g in grants] == [("person", ALICE_ID)]
+
+        # Ordinary catalog refresh also succeeds with allowlisted infra editor + canonicalized alias!
+        fetchers = FetcherRegistry({})
+        fetchers.email_doc_writer = writer
+        refreshed = fetch_catalog_content(
+            "gdocs",
+            sub.doc_url,
+            storage=svc.storage,
+            fetchers=fetchers,
+            directory=directory,
+        )
+        assert refreshed.email_submission_id == sub.submission_id
+        assert refreshed.email_submission_version == sub.version
+
+        # Share with Sponsorship, then reassign sponsorship@utmist.ca in directory to ML_TEAM_ID!
+        svc.update_sharing(
+            sub.submission_id,
+            caller_person_id=ALICE_ID,
+            team_ids=[SPONSOR_TEAM_ID],
+            actor="discord-bot",
+        )
+        from dataclasses import replace
+
+        directory.teams[SPONSOR_TEAM_ID] = replace(
+            directory.teams[SPONSOR_TEAM_ID], synced_group_email=None
+        )
+        directory.teams[ML_TEAM_ID] = replace(
+            directory.teams[ML_TEAM_ID], synced_group_email="sponsorship@utmist.ca"
+        )
+        with pytest.raises(FetchError, match="exceeds recorded audience"):
+            fetch_catalog_content(
+                "gdocs",
+                sub.doc_url,
+                storage=svc.storage,
+                fetchers=fetchers,
+                directory=directory,
+            )
+        assert (
+            svc.storage.search_chunks(
+                query="CPSIF hardware prizes",
+                embedding=query_embedding("CPSIF hardware prizes"),
+                visibility=Channel(frozenset({ML_TEAM_ID})),
+                k=5,
+                min_cosine=0.3,
+            )
+            == []
+        )
+
+    def test_failed_revoke_exposes_unconfirmed_public_audience_and_reconcile_refences_before_drive(
+        self, pipeline
+    ):
+        svc, gmail, _, writer, _, _ = pipeline
+        gmail.add(make_synthetic_forward("msg_unconfirmed_pub"))
+        svc.poll(actor="email-poller")
+        sub = svc.storage.list_email_submissions(submitter_person_id=ALICE_ID)[0]
+        shared = svc.update_sharing(
+            sub.submission_id,
+            caller_person_id=ALICE_ID,
+            team_ids=[SPONSOR_TEAM_ID],
+            actor="discord-bot",
+        )
+
+        # Drive rejects revoke -> sharing_sync_pending is True, confirmed_audience is None!
+        writer.fail_share = EmailDocWriteError("google_503", uncertain=True)
+        with pytest.raises(EmailDocWriteError):
+            svc.update_sharing(
+                sub.submission_id,
+                caller_person_id=ALICE_ID,
+                team_ids=[],
+                expected_version=shared.version,
+                actor="discord-bot",
+            )
+        pending = svc.storage.get_email_submission(sub.submission_id)
+        pub = pending.public()
+        assert pub["sharing_sync_pending"] is True
+        assert pub["confirmed_audience"] is None
+        assert pub["requested_audience"]["private_to_submitter"] is True
+
+        # Even if a stale grant somehow existed while submitter active status stayed unchanged,
+        # reconcile() reapplies the catalog fence BEFORE calling writer.share (even if share fails)!
+        svc.storage.replace_source_grants(
+            pending.doc_id,
+            origin="google_drive",
+            grants=[
+                svc.storage.list_grants(pending.doc_id)[0].model_copy(
+                    update={
+                        "grantee_type": "team",
+                        "grantee_id": SPONSOR_TEAM_ID,
+                        "source_permission_id": "group:sponsorship@utmist.ca",
+                        "source_principal": "sponsorship@utmist.ca",
+                    }
+                )
+            ],
+            synced_at=svc.now(),
+            expires_at=svc.now() + timedelta(hours=24),
+            actor="stale-sim",
+        )
+        svc.reconcile(sub.submission_id)
+        assert [g.grantee_id for g in svc.storage.list_grants(pending.doc_id)] == []
+
+    def test_final_attempt_recovery_stays_lookup_only_across_transient_search_failure(
+        self, pipeline
+    ):
+        svc, gmail, _, writer, _, clock = pipeline
+        svc.settings.email_persistence_max_attempts = 3
+        gmail.add(make_synthetic_forward("msg_search_only_limit"))
+        writer.fail_create = EmailDocWriteError("google_500", uncertain=False)
+        svc.poll(actor="email-poller")
+        sub = svc.storage.list_email_submissions(submitter_person_id=ALICE_ID)[0]
+
+        for attempt in range(2):
+            if attempt == 1:
+                writer.fail_create = EmailDocWriteError("google_503", uncertain=True)
+            clock.advance(minutes=15)
+            svc.retry_due(actor="email-poller")
+        assert writer.create_calls == 3
+
+        # Attempt limit reached (3). First recovery search fails transiently -> stays create_uncertain.
+        writer.fail_create = None
+        writer.fail_search = EmailDocWriteError("google_503", uncertain=True)
+        clock.advance(minutes=15)
+        svc.retry_due(actor="email-poller")
+        mid = svc.storage.get_email_submission(sub.submission_id)
+        assert mid.persistence_status == "create_uncertain"
+        assert writer.create_calls == 3
+
+        # Next recovery search succeeds with no match -> MUST NOT issue a 4th create!
+        writer.fail_search = None
+        clock.advance(minutes=5)
+        svc.retry_due(actor="email-poller")
+        assert writer.create_calls == 3
+        terminal = svc.storage.get_email_submission(sub.submission_id)
+        assert terminal.status == "failed"
+        assert terminal.persistence_status == "failed"
+        assert terminal.last_error == "attempt_limit"

@@ -5,7 +5,14 @@ from datetime import datetime, timezone
 
 from contracts.directory import DirectoryClient, DirectoryUnavailable
 from contracts.fetcher import FetchError, SourceGone
-from contracts.storage import DuplicateActiveUrl, ExistingGoogleDoc, StorageAdapter, PurgedDocument
+from contracts.storage import (
+    ContentStorageError,
+    DuplicateActiveUrl,
+    ExistingGoogleDoc,
+    PurgedDocument,
+    StaleEmailSubmission,
+    StorageAdapter,
+)
 from contracts.types import DocIngest, IngestResult
 from src.content import clamp_content, content_hash
 from src.google_identity import google_file_id
@@ -112,14 +119,20 @@ def _refresh_existing_source_access(
     warnings.extend(result.warnings)
     warnings.extend(resolved.warnings)
     synced_at = _now()
-    storage.replace_source_grants(
-        existing.id,
-        origin=GOOGLE_ACCESS_ORIGIN,
-        grants=resolved.grants,
-        synced_at=synced_at,
-        expires_at=source_grant_expiry(synced_at, max_age_hours),
-        actor=actor,
-    )
+    try:
+        storage.replace_source_grants(
+            existing.id,
+            origin=GOOGLE_ACCESS_ORIGIN,
+            grants=resolved.grants,
+            synced_at=synced_at,
+            expires_at=source_grant_expiry(synced_at, max_age_hours),
+            actor=actor,
+            email_submission_id=result.email_submission_id,
+            expected_email_version=result.email_submission_version,
+        )
+    except StaleEmailSubmission:
+        warnings.append("email submission changed during refresh; stale source grants skipped")
+        return warnings
     if not resolved.grants:
         warnings.append("source ACL has no mapped audience; fetched content was not stored")
         return warnings
@@ -128,21 +141,28 @@ def _refresh_existing_source_access(
         text, truncated = clamp_content(result.content)
         if truncated:
             warnings.append("content truncated to size cap; stored text is incomplete")
-        storage.upsert_doc_content(
+        try:
+            storage.upsert_doc_content(
+                existing.id,
+                content_text=text,
+                content_hash=content_hash(text),
+                fetched_at=synced_at,
+            )
+        except ContentStorageError:
+            warnings.append("content storage unavailable; refreshed text was not stored")
+            return warnings
+    try:
+        storage.update_doc(
             existing.id,
-            content_text=text,
-            content_hash=content_hash(text),
-            fetched_at=synced_at,
+            {
+                "title": result.title or existing.title,
+                "content_snapshot": result.content_snapshot or existing.content_snapshot,
+                "fetched_at": synced_at,
+            },
+            actor=actor,
         )
-    storage.update_doc(
-        existing.id,
-        {
-            "title": result.title or existing.title,
-            "content_snapshot": result.content_snapshot or existing.content_snapshot,
-            "fetched_at": synced_at,
-        },
-        actor=actor,
-    )
+    except ContentStorageError:
+        warnings.append("content storage unavailable; refreshed snapshot was not stored")
     return warnings
 
 
@@ -210,6 +230,8 @@ def ingest_doc(
     source_grants = None
     source_access_synced_at = None
     source_access_attempted_at = None
+    email_submission_id = None
+    email_submission_version = None
     if source is not None and source.content_fetch_enabled:
         try:
             if source_id in GOOGLE_SOURCE_IDS:
@@ -221,6 +243,8 @@ def ingest_doc(
                 fetchers=fetchers,
                 directory=directory,
             )
+            email_submission_id = result.email_submission_id
+            email_submission_version = result.email_submission_version
             warnings.extend(result.warnings)
             if source_id in GOOGLE_SOURCE_IDS:
                 if result.permissions is None:
@@ -294,15 +318,25 @@ def ingest_doc(
             return _merge_into_existing(storage, existing, payload, actor=actor)
         raise
     _apply_grants(storage, doc.id, payload.grants, actor=actor)
+    stale_email = False
     if source_grants is not None and source_access_synced_at is not None:
-        storage.replace_source_grants(
-            doc.id,
-            origin=GOOGLE_ACCESS_ORIGIN,
-            grants=source_grants,
-            synced_at=source_access_synced_at,
-            expires_at=source_grant_expiry(source_access_synced_at, source_access_max_age_hours),
-            actor=actor,
-        )
+        try:
+            storage.replace_source_grants(
+                doc.id,
+                origin=GOOGLE_ACCESS_ORIGIN,
+                grants=source_grants,
+                synced_at=source_access_synced_at,
+                expires_at=source_grant_expiry(
+                    source_access_synced_at, source_access_max_age_hours
+                ),
+                actor=actor,
+                email_submission_id=email_submission_id,
+                expected_email_version=email_submission_version,
+            )
+        except StaleEmailSubmission:
+            stale_email = True
+            storage.update_doc(doc.id, {"content_snapshot": None}, actor=actor)
+            warnings.append("email submission changed during ingest; stale source grants skipped")
     elif source_access_attempted_at is not None:
         storage.update_doc(
             doc.id,
@@ -312,16 +346,19 @@ def ingest_doc(
     # Truthiness, not `is not None`: an empty extraction is None per
     # FetchResult's contract, but a connector returning "" must not create a
     # doc_content row holding nothing.
-    if content:
+    if content and not stale_email:
         content, truncated = clamp_content(content)
         if truncated:
             warnings.append("content truncated to size cap; stored text is incomplete")
-        storage.upsert_doc_content(
-            doc.id,
-            content_text=content,
-            content_hash=content_hash(content),
-            fetched_at=fetched_at,
-        )
+        try:
+            storage.upsert_doc_content(
+                doc.id,
+                content_text=content,
+                content_hash=content_hash(content),
+                fetched_at=fetched_at,
+            )
+        except ContentStorageError:
+            warnings.append("content storage unavailable; fetched text was not stored")
     doc = storage.get_doc(doc.id)  # re-hydrate with grants for the response
     return IngestResult(doc=doc, created=True, warnings=warnings)
 

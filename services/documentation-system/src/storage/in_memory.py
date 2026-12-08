@@ -1,11 +1,16 @@
 from collections.abc import Sequence
 from datetime import date, datetime, timedelta, timezone
 from math import sqrt
-from threading import Lock
+from threading import Lock, RLock
 from uuid import UUID, uuid4
 
 from contracts.retrieval import ChunkCitation, QueryEmbedding, SearchHit
-from contracts.storage import DuplicateDocId, ExistingGoogleDoc, PurgedDocument
+from contracts.storage import (
+    DuplicateDocId,
+    ExistingGoogleDoc,
+    PurgedDocument,
+    StaleEmailSubmission,
+)
 from contracts.types import (
     ApiKey,
     Doc,
@@ -48,7 +53,7 @@ class InMemoryStorageAdapter:
         return True
 
     def __init__(self, seed_sources: list[Source] | None = None) -> None:
-        self._doc_creation_lock = Lock()
+        self._doc_creation_lock = RLock()
         self._docs: dict[UUID, Doc] = {}
         self._tags: dict[UUID, set[str]] = {}
         self._sources: dict[str, Source] = {s.id: s for s in (seed_sources or [])}
@@ -63,7 +68,7 @@ class InMemoryStorageAdapter:
         self._source_refresh_run: UUID | None = None
         self._email_poll_lock = Lock()
         self._email_poll_run: UUID | None = None
-        self._email_lock = Lock()
+        self._email_lock = RLock()
         self._email_inbox_states: dict[str, EmailInboxState] = {}
         self._email_processed: dict[tuple[str, str], tuple[str, datetime, UUID | None]] = {}
         self._email_submissions: dict[UUID, EmailSubmission] = {}
@@ -457,6 +462,48 @@ class InMemoryStorageAdapter:
         due_rows.sort(key=lambda pair: (pair[0], pair[1]))
         return [sid for _, sid in due_rows[:limit]]
 
+    def _fence_email_grants_locked(
+        self,
+        sub: EmailSubmission,
+        *,
+        allowed_person_id: UUID | None,
+        allowed_team_ids: set[UUID],
+        actor: str,
+    ) -> None:
+        target_doc_ids: set[UUID] = set()
+        if sub.doc_id is not None and sub.doc_id in self._docs:
+            target_doc_ids.add(sub.doc_id)
+        if sub.google_document_id:
+            found = self.get_doc_by_google_file_id(sub.google_document_id)
+            if found is not None:
+                target_doc_ids.add(found.id)
+        for doc_id in target_doc_ids:
+            current_grants = self._grants.get(doc_id, [])
+            kept = [
+                g
+                for g in current_grants
+                if g.origin != "google_drive"
+                or (
+                    g.grantee_type == "person"
+                    and allowed_person_id is not None
+                    and g.grantee_id == allowed_person_id
+                )
+                or (g.grantee_type == "team" and g.grantee_id in allowed_team_ids)
+            ]
+            self._grants[doc_id] = kept
+            if not any(g.origin == "google_drive" for g in kept):
+                doc = self._docs.get(doc_id)
+                if doc is not None and doc.content_snapshot is not None:
+                    self._docs[doc_id] = doc.model_copy(
+                        update={
+                            "content_snapshot": None,
+                            "updated_at": _now(),
+                            "updated_by": actor,
+                        }
+                    )
+                self._content.pop(doc_id, None)
+                self._chunks.pop(doc_id, None)
+
     def fence_email_submission_grants(
         self,
         submission_id: UUID,
@@ -469,39 +516,36 @@ class InMemoryStorageAdapter:
             sub = self._email_submissions.get(submission_id)
             if sub is None:
                 return
-            target_doc_ids: set[UUID] = set()
-            if sub.doc_id is not None and sub.doc_id in self._docs:
-                target_doc_ids.add(sub.doc_id)
-            if sub.google_document_id:
-                found = self.get_doc_by_google_file_id(sub.google_document_id)
-                if found is not None:
-                    target_doc_ids.add(found.id)
-            for doc_id in target_doc_ids:
-                current_grants = self._grants.get(doc_id, [])
-                kept = [
-                    g
-                    for g in current_grants
-                    if g.origin != "google_drive"
-                    or (
-                        g.grantee_type == "person"
-                        and allowed_person_id is not None
-                        and g.grantee_id == allowed_person_id
-                    )
-                    or (g.grantee_type == "team" and g.grantee_id in allowed_team_ids)
-                ]
-                self._grants[doc_id] = kept
-                if not any(g.origin == "google_drive" for g in kept):
-                    doc = self._docs.get(doc_id)
-                    if doc is not None and doc.content_snapshot is not None:
-                        self._docs[doc_id] = doc.model_copy(
-                            update={
-                                "content_snapshot": None,
-                                "updated_at": _now(),
-                                "updated_by": actor,
-                            }
-                        )
-                    self._content.pop(doc_id, None)
-                    self._chunks.pop(doc_id, None)
+            self._fence_email_grants_locked(
+                sub,
+                allowed_person_id=allowed_person_id,
+                allowed_team_ids=allowed_team_ids,
+                actor=actor,
+            )
+
+    def stage_email_sharing_update(
+        self,
+        submission: EmailSubmission,
+        values: dict,
+        *,
+        allowed_person_id: UUID | None,
+        allowed_team_ids: set[UUID],
+        actor: str,
+        now: datetime | None = None,
+    ) -> EmailSubmission | None:
+        with self._doc_creation_lock, self._email_lock:
+            current = self._email_submissions.get(submission.submission_id)
+            if current is None or current.version != submission.version or current.removed_at:
+                return None
+            updated = changed_email_submission(current, values, actor, now=now)
+            self._email_submissions[submission.submission_id] = updated
+            self._fence_email_grants_locked(
+                updated,
+                allowed_person_id=allowed_person_id,
+                allowed_team_ids=allowed_team_ids,
+                actor=actor,
+            )
+            return updated.model_copy(deep=True)
 
     def change_email_submission(
         self,
@@ -1023,43 +1067,54 @@ class InMemoryStorageAdapter:
         synced_at: datetime,
         expires_at: datetime,
         actor: str,
+        email_submission_id: UUID | None = None,
+        expected_email_version: int | None = None,
     ) -> bool:
-        existing = self._docs.get(doc_id)
-        if existing is None or existing.purged_at:
-            return False
-        rows = [grant for grant in self._grants.get(doc_id, []) if grant.origin != origin]
-        rows.extend(
-            DocGrant(
-                grantee_type=grant.grantee_type,
-                grantee_id=grant.grantee_id,
-                grantee_label=None,
-                created_at=synced_at,
-                created_by=actor,
-                origin=origin,
-                source_permission_id=grant.source_permission_id,
-                source_principal=grant.source_principal,
-                source_role=grant.source_role,
-                source_inherited=grant.source_inherited,
-                source_inherited_from=grant.source_inherited_from,
-                source_expires_at=grant.source_expires_at,
-                expires_at=min(expires_at, grant.source_expires_at)
-                if grant.source_expires_at is not None
-                else expires_at,
+        with self._doc_creation_lock, self._email_lock:
+            if email_submission_id is not None and expected_email_version is not None:
+                sub = self._email_submissions.get(email_submission_id)
+                if (
+                    sub is None
+                    or sub.removed_at is not None
+                    or sub.version != expected_email_version
+                ):
+                    raise StaleEmailSubmission("email submission changed during refresh")
+            existing = self._docs.get(doc_id)
+            if existing is None or existing.purged_at:
+                return False
+            rows = [grant for grant in self._grants.get(doc_id, []) if grant.origin != origin]
+            rows.extend(
+                DocGrant(
+                    grantee_type=grant.grantee_type,
+                    grantee_id=grant.grantee_id,
+                    grantee_label=None,
+                    created_at=synced_at,
+                    created_by=actor,
+                    origin=origin,
+                    source_permission_id=grant.source_permission_id,
+                    source_principal=grant.source_principal,
+                    source_role=grant.source_role,
+                    source_inherited=grant.source_inherited,
+                    source_inherited_from=grant.source_inherited_from,
+                    source_expires_at=grant.source_expires_at,
+                    expires_at=min(expires_at, grant.source_expires_at)
+                    if grant.source_expires_at is not None
+                    else expires_at,
+                )
+                for grant in grants
             )
-            for grant in grants
-        )
-        self._grants[doc_id] = rows
-        data = existing.model_dump()
-        data.update(
-            source_access_synced_at=synced_at,
-            source_access_attempted_at=synced_at,
-            updated_at=synced_at,
-            updated_by=actor,
-            tags=[],
-            grants=[],
-        )
-        self._docs[doc_id] = Doc(**data)
-        return True
+            self._grants[doc_id] = rows
+            data = existing.model_dump()
+            data.update(
+                source_access_synced_at=synced_at,
+                source_access_attempted_at=synced_at,
+                updated_at=synced_at,
+                updated_by=actor,
+                tags=[],
+                grants=[],
+            )
+            self._docs[doc_id] = Doc(**data)
+            return True
 
     def upsert_doc_content(
         self, doc_id: UUID, *, content_text: str, content_hash: str, fetched_at: datetime | None

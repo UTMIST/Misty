@@ -221,11 +221,13 @@ class EmailSubmission(StrictModel):
             for idx, tid in enumerate(self.audience_team_ids)
         ]
         base["search_status"] = self.search_status
-        base["confirmed_audience"] = {
+        requested = {
             "private_to_submitter": self.submitter_share_active and len(teams) == 0,
             "submitter_active": self.submitter_share_active,
             "teams": teams,
         }
+        base["requested_audience"] = requested
+        base["confirmed_audience"] = None if self.sharing_sync_pending else requested
         return base
 
 

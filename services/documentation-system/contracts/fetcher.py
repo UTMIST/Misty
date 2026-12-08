@@ -1,5 +1,6 @@
 from datetime import datetime
 from typing import Literal, Protocol
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
 
@@ -16,6 +17,8 @@ class SourcePermission(BaseModel):
     inherited_from: list[str] = []
     allow_file_discovery: bool | None = None
     expiration_time: datetime | None = None
+    allowlisted_admin: bool = False
+    verified_principal: str | None = None
 
 
 class FetchResult(BaseModel):
@@ -40,6 +43,10 @@ class FetchResult(BaseModel):
     # None means this fetcher has no source-ACL contract. Google fetches must
     # return a complete list, including [] when the file has no permissions.
     permissions: list[SourcePermission] | None = None
+    # Set by owner fetch for archived email Docs so grant writes bind to the
+    # exact submission version used to authorize the fetch.
+    email_submission_id: UUID | None = None
+    email_submission_version: int | None = None
 
 
 class FetchError(Exception):

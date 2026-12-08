@@ -56,14 +56,17 @@ def resolve_google_permissions(
                 warnings.append("expired source permission ignored")
                 continue
             if permission.principal_type == "user":
-                if not principal:
+                lookup_principal = (
+                    (permission.verified_principal or permission.principal or "").strip().lower()
+                )
+                if not lookup_principal:
                     raise SourceAccessUnavailable("source user permission omitted its email")
-                if identity_cache is not None and principal in identity_cache.people:
-                    grantee_id = identity_cache.people[principal]
+                if identity_cache is not None and lookup_principal in identity_cache.people:
+                    grantee_id = identity_cache.people[lookup_principal]
                 else:
-                    grantee_id = directory.get_person_id_by_verified_email(principal)
+                    grantee_id = directory.get_person_id_by_verified_email(lookup_principal)
                     if identity_cache is not None:
-                        identity_cache.people[principal] = grantee_id
+                        identity_cache.people[lookup_principal] = grantee_id
                 if grantee_id is None:
                     warnings.append("unmapped source user ignored")
                     continue

@@ -56,6 +56,7 @@ def check_email_doc_fetch_permissions(
     *,
     directory: DirectoryClient | None,
     identity_cache: SourceIdentityCache | None = None,
+    verified_perm_principals: dict[str, str] | None = None,
 ) -> tuple[list[SourceGrant], bool, list[SourcePermission]]:
     """Verify fetched Drive permissions against the member's recorded audience ceiling.
 
@@ -67,9 +68,18 @@ def check_email_doc_fetch_permissions(
     allowed_team_ids = set(sub.audience_team_ids)
     allowed_group_emails = {e.strip().lower() for e in sub.audience_group_emails if e.strip()}
     submitter_email = sub.verified_sender_email.strip().lower()
+    verified_map = verified_perm_principals or {}
+
+    enriched_permissions: list[SourcePermission] = []
+    for p in permissions:
+        vp = p.verified_principal or verified_map.get(p.permission_id)
+        if vp and vp != p.verified_principal:
+            enriched_permissions.append(p.model_copy(update={"verified_principal": vp}))
+        else:
+            enriched_permissions.append(p)
 
     resolved = (
-        resolve_google_permissions(permissions, directory, identity_cache=identity_cache)
+        resolve_google_permissions(enriched_permissions, directory, identity_cache=identity_cache)
         if directory is not None
         else None
     )
@@ -79,11 +89,13 @@ def check_email_doc_fetch_permissions(
 
     has_unexpected = False
     filtered_permissions: list[SourcePermission] = []
-    for p in permissions:
+    for p in enriched_permissions:
         if p.principal_type in {"domain", "anyone"}:
             has_unexpected = True
             continue
-        if p.role == "owner" or p.inherited:
+        if p.allowlisted_admin or p.role == "owner" or p.inherited:
+            # Permitted infrastructure access never becomes a member search grant
+            # unless the same principal also belongs to the recorded audience.
             g = grant_by_perm_id.get(p.permission_id)
             if (
                 g is not None
@@ -98,12 +110,14 @@ def check_email_doc_fetch_permissions(
         if p.role != "reader":
             has_unexpected = True
             continue
-        addr = (p.principal or "").strip().lower()
+        addr = (p.verified_principal or p.principal or "").strip().lower()
         g = grant_by_perm_id.get(p.permission_id)
         if p.principal_type == "group":
-            allowed_group = addr in allowed_group_emails or (
+            # Require the resolved directory team UUID to be in the recorded audience
+            # so a group email reassigned to a different team never gains access.
+            allowed_group = (
                 g is not None and g.grantee_type == "team" and g.grantee_id in allowed_team_ids
-            )
+            ) or (directory is None and addr in allowed_group_emails)
             if not allowed_group:
                 has_unexpected = True
                 continue
@@ -872,6 +886,30 @@ class EmailSubmissions:
         if pending:
             logger.warning("email.index_pending submission_id=%s", sub.submission_id)
 
+    def _submitter_can_receive_personal_share(self, sub: EmailSubmission) -> bool:
+        """Confirm the submitter is active AND still owns the submission's verified email."""
+        if self.directory is None:
+            return False
+        if not self.directory.is_person_active(sub.submitter_person_id):
+            return False
+        owner_id = self.directory.get_person_id_by_verified_email(sub.verified_sender_email)
+        return owner_id == sub.submitter_person_id
+
+    def _submitter_can_receive_personal_share(self, sub: EmailSubmission) -> bool:
+        """Confirm submitter is active AND still owns the submission's verified email."""
+        if self.directory is None:
+            return False
+        if not self.directory.is_person_active(sub.submitter_person_id):
+            return False
+        owner = self.directory.get_person_id_by_verified_email(sub.verified_sender_email)
+        return owner == sub.submitter_person_id
+
+    @staticmethod
+    def _verified_perm_map(shared_perms: list[SourcePermission] | None) -> dict[str, str]:
+        if not shared_perms:
+            return {}
+        return {p.permission_id: p.verified_principal for p in shared_perms if p.verified_principal}
+
     def _mark_attempt_limit_failed(
         self, sub: EmailSubmission, *, now: datetime, error_code: str = "attempt_limit"
     ) -> None:
@@ -914,7 +952,6 @@ class EmailSubmissions:
 
         over_attempt_limit = (
             sub.persistence_attempts >= self.settings.email_persistence_max_attempts
-            and sub.persistence_status != "create_uncertain"
             and not explicit
         )
         if over_attempt_limit and (sub.google_document_id or sub.create_attempt_id is None):
@@ -989,15 +1026,22 @@ class EmailSubmissions:
             if not self._owns_lease(sub):
                 return
 
-            # Confirm whether submitter is still active before granting personal Drive access.
-            is_active = self.directory.is_person_active(sub.submitter_person_id)
-            if is_active != sub.submitter_share_active:
-                sub = self._change(sub, live_at=self.now(), submitter_share_active=is_active)
+            # Confirm submitter is still active AND still owns this verified email before sharing.
+            can_personal = self._submitter_can_receive_personal_share(sub)
+            if can_personal != sub.submitter_share_active:
+                sub = self._change(sub, live_at=self.now(), submitter_share_active=can_personal)
                 if sub is None:
                     return
 
             target_submitter = sub.verified_sender_email if sub.submitter_share_active else None
-            self.writer.share(sub.google_document_id, target_submitter, sub.audience_group_emails)
+            shared_perms = self.writer.share(
+                sub.google_document_id, target_submitter, sub.audience_group_emails
+            )
+            verified_perm_principals = {
+                p.permission_id: p.verified_principal
+                for p in (shared_perms or ())
+                if p.verified_principal
+            }
             if not self._owns_lease(sub):
                 return
             sub = self._change(sub, live_at=self.now(), persistence_status="shared")
@@ -1009,7 +1053,10 @@ class EmailSubmissions:
             if result.permissions is None:
                 raise EmailDocWriteError("missing_acl")
             allowed_grants, has_unexpected, _ = check_email_doc_fetch_permissions(
-                sub, result.permissions, directory=self.directory
+                sub,
+                result.permissions,
+                directory=self.directory,
+                verified_perm_principals=verified_perm_principals,
             )
             if has_unexpected:
                 self.storage.fence_email_submission_grants(
@@ -1199,49 +1246,60 @@ class EmailSubmissions:
         if expected_version is not None and sub.version != expected_version:
             raise EmailConflict("email submission was modified concurrently; retry")
 
-        # Persist desired audience & sharing_sync_pending BEFORE mutating Drive,
-        # and immediately fence any revoked team grants from the catalog so a
-        # subsequent Drive/fetch failure cannot leave old grants searchable.
-        leased = self._change(
+        can_personal = self._submitter_can_receive_personal_share(sub)
+
+        # Atomically persist desired audience & sharing_sync_pending AND fence
+        # revoked catalog grants in ONE transaction before mutating Drive.
+        leased = self.storage.stage_email_sharing_update(
             sub,
+            {
+                "submitter_share_active": can_personal,
+                "audience_team_ids": new_team_ids,
+                "audience_team_labels": new_team_labels,
+                "audience_group_emails": new_group_emails,
+                "sharing_sync_pending": True,
+                "next_reconcile_at": now,
+                "create_attempt_id": uuid4(),
+                "create_lease_until": now
+                + timedelta(seconds=self.settings.email_doc_create_lease_s),
+            },
+            allowed_person_id=(sub.submitter_person_id if can_personal else None),
+            allowed_team_ids=set(new_team_ids),
             actor=actor,
-            submitter_share_active=True,
-            audience_team_ids=new_team_ids,
-            audience_team_labels=new_team_labels,
-            audience_group_emails=new_group_emails,
-            sharing_sync_pending=True,
-            next_reconcile_at=now,
-            create_attempt_id=uuid4(),
-            create_lease_until=now + timedelta(seconds=self.settings.email_doc_create_lease_s),
+            now=now,
         )
         if leased is None:
             raise EmailConflict("email submission was modified concurrently; retry")
 
-        self.storage.fence_email_submission_grants(
-            submission_id,
-            allowed_person_id=leased.submitter_person_id,
-            allowed_team_ids=set(new_team_ids),
-            actor=actor,
-        )
-
         try:
-            self.writer.share(
+            target_submitter = (
+                leased.verified_sender_email if leased.submitter_share_active else None
+            )
+            shared_perms = self.writer.share(
                 leased.google_document_id,
-                leased.verified_sender_email,
+                target_submitter,
                 new_group_emails,
             )
+            verified_perm_principals = {
+                p.permission_id: p.verified_principal
+                for p in (shared_perms or ())
+                if p.verified_principal
+            }
             result = self.writer.fetch(leased.google_document_id)
             if result.permissions is None:
                 raise EmailDocWriteError("missing_acl")
             allowed_grants, has_unexpected, _ = check_email_doc_fetch_permissions(
-                leased, result.permissions, directory=self.directory
+                leased,
+                result.permissions,
+                directory=self.directory,
+                verified_perm_principals=verified_perm_principals,
             )
             if has_unexpected:
                 raise EmailDocWriteError("sharing_incomplete")
             granted_team_ids = {g.grantee_id for g in allowed_grants if g.grantee_type == "team"}
             if not set(new_team_ids).issubset(granted_team_ids):
                 raise EmailDocWriteError("sharing_incomplete")
-            if not any(
+            if leased.submitter_share_active and not any(
                 g.grantee_type == "person" and g.grantee_id == leased.submitter_person_id
                 for g in allowed_grants
             ):
@@ -1297,30 +1355,39 @@ class EmailSubmissions:
         if sub is None or sub.removed_at or not sub.submitter_share_active:
             return
         now = self.now()
-        updated = self._change(
+        updated = self.storage.stage_email_sharing_update(
             sub,
+            {
+                "submitter_share_active": False,
+                "sharing_sync_pending": bool(sub.google_document_id),
+                "next_reconcile_at": now if sub.google_document_id else sub.next_reconcile_at,
+            },
+            allowed_person_id=None,
+            allowed_team_ids=set(sub.audience_team_ids),
             actor=actor,
-            submitter_share_active=False,
-            sharing_sync_pending=bool(sub.google_document_id),
-            next_reconcile_at=now if sub.google_document_id else sub.next_reconcile_at,
+            now=now,
         )
         if updated is None:
             return
-        self.storage.fence_email_submission_grants(
-            submission_id,
-            allowed_person_id=None,
-            allowed_team_ids=set(updated.audience_team_ids),
-            actor=actor,
-        )
         if not updated.google_document_id:
             return
         try:
-            self.writer.share(updated.google_document_id, None, updated.audience_group_emails)
+            shared_perms = self.writer.share(
+                updated.google_document_id, None, updated.audience_group_emails
+            )
+            verified_perm_principals = {
+                p.permission_id: p.verified_principal
+                for p in (shared_perms or ())
+                if p.verified_principal
+            }
             result = self.writer.fetch(updated.google_document_id)
             if result.permissions is None:
                 raise EmailDocWriteError("missing_acl")
             allowed_grants, has_unexpected, _ = check_email_doc_fetch_permissions(
-                updated, result.permissions, directory=self.directory
+                updated,
+                result.permissions,
+                directory=self.directory,
+                verified_perm_principals=verified_perm_principals,
             )
             if has_unexpected:
                 raise EmailDocWriteError("sharing_incomplete")
@@ -1549,22 +1616,35 @@ class EmailSubmissions:
                 and current.persistence_status in {"saved", "shared", "inaccessible"}
                 and self.directory is not None
             ):
-                is_active = self.directory.is_person_active(current.submitter_person_id)
+                can_personal = self._submitter_can_receive_personal_share(current)
                 needs_sync = current.sharing_sync_pending or (
-                    is_active != current.submitter_share_active
+                    can_personal != current.submitter_share_active
                 )
-                if is_active != current.submitter_share_active:
+                if can_personal != current.submitter_share_active:
                     current = (
-                        self._change(
+                        self.storage.stage_email_sharing_update(
                             current,
-                            submitter_share_active=is_active,
-                            sharing_sync_pending=True,
+                            {
+                                "submitter_share_active": can_personal,
+                                "sharing_sync_pending": True,
+                            },
+                            allowed_person_id=(
+                                current.submitter_person_id if can_personal else None
+                            ),
+                            allowed_team_ids=set(current.audience_team_ids),
+                            actor="email-reconcile",
+                            now=self.now(),
                         )
                         or current
                     )
+                elif needs_sync:
+                    # Reapply catalog grant fence before contacting Drive even when
+                    # submitter active status has not changed.
                     self.storage.fence_email_submission_grants(
                         submission_id,
-                        allowed_person_id=(current.submitter_person_id if is_active else None),
+                        allowed_person_id=(
+                            current.submitter_person_id if current.submitter_share_active else None
+                        ),
                         allowed_team_ids=set(current.audience_team_ids),
                         actor="email-reconcile",
                     )
@@ -1572,16 +1652,24 @@ class EmailSubmissions:
                     target_submitter = (
                         current.verified_sender_email if current.submitter_share_active else None
                     )
-                    self.writer.share(
+                    shared_perms = self.writer.share(
                         current.google_document_id,
                         target_submitter,
                         current.audience_group_emails,
                     )
+                    verified_perm_principals = {
+                        p.permission_id: p.verified_principal
+                        for p in (shared_perms or ())
+                        if p.verified_principal
+                    }
                     fetched = self.writer.fetch(current.google_document_id)
                     if fetched.permissions is None:
                         raise EmailDocWriteError("missing_acl")
                     allowed_grants, has_unexpected, _ = check_email_doc_fetch_permissions(
-                        current, fetched.permissions, directory=self.directory
+                        current,
+                        fetched.permissions,
+                        directory=self.directory,
+                        verified_perm_principals=verified_perm_principals,
                     )
                     if has_unexpected:
                         raise EmailDocWriteError("sharing_incomplete")
@@ -1974,6 +2062,8 @@ class EmailSubmissions:
             return now
         if not sub.removed_at and sub.status == "accepted":
             if sub.persistence_status not in {"saved", "failed", "inaccessible"}:
+                if sub.next_attempt_at is not None and sub.next_attempt_at > now:
+                    return sub.next_attempt_at
                 return now
             if sub.persistence_status == "saved" and sub.index_pending:
                 return now + timedelta(minutes=5)

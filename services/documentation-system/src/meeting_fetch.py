@@ -107,45 +107,81 @@ def fetch_catalog_content(
         raise FetchError("connector omitted Google source ACL")
     from src.email_submissions import check_email_doc_fetch_permissions
 
+    # Revalidate that the verified personal email still belongs to the submitter.
+    effective_sub = email_sub
+    if directory is not None and email_sub.submitter_share_active:
+        still_owns_email = (
+            directory.is_person_active(email_sub.submitter_person_id)
+            and directory.get_person_id_by_verified_email(email_sub.verified_sender_email)
+            == email_sub.submitter_person_id
+        )
+        if not still_owns_email:
+            effective_sub = email_sub.model_copy(update={"submitter_share_active": False})
+
+    verified_perm_principals: dict[str, str] = {}
+    if effective_sub.submitter_share_active and effective_sub.doc_id is not None:
+        for grant in storage.list_grants(effective_sub.doc_id):
+            if (
+                grant.origin == "google_drive"
+                and grant.grantee_type == "person"
+                and grant.grantee_id == effective_sub.submitter_person_id
+                and grant.source_permission_id
+            ):
+                verified_perm_principals[grant.source_permission_id] = (
+                    effective_sub.verified_sender_email
+                )
+
     _, has_unexpected, filtered_permissions = check_email_doc_fetch_permissions(
-        email_sub,
+        effective_sub,
         result.permissions,
         directory=directory,
         identity_cache=identity_cache,
+        verified_perm_principals=verified_perm_principals,
     )
     now = datetime.now(timezone.utc)
     if has_unexpected:
         storage.fence_email_submission_grants(
             email_sub.submission_id,
             allowed_person_id=(
-                email_sub.submitter_person_id if email_sub.submitter_share_active else None
+                effective_sub.submitter_person_id if effective_sub.submitter_share_active else None
             ),
-            allowed_team_ids=set(email_sub.audience_team_ids),
+            allowed_team_ids=set(effective_sub.audience_team_ids),
             actor="email-owner-fetch",
         )
         latest = storage.get_email_submission(email_sub.submission_id) or email_sub
         if not latest.removed_at:
+            patch_drift: dict[str, object] = {
+                "sharing_sync_pending": True,
+                "next_reconcile_at": now,
+                "last_error": "unexpected_drive_acl",
+            }
+            if effective_sub.submitter_share_active != latest.submitter_share_active:
+                patch_drift["submitter_share_active"] = effective_sub.submitter_share_active
             storage.change_email_submission(
                 latest,
-                {
-                    "sharing_sync_pending": True,
-                    "next_reconcile_at": now,
-                    "last_error": "unexpected_drive_acl",
-                },
+                patch_drift,
                 actor="email-owner-fetch",
                 now=now,
             )
         raise FetchError("email submission Drive ACL exceeds recorded audience")
 
-    latest = storage.get_email_submission(email_sub.submission_id) or email_sub
-    if not latest.removed_at and latest.persistence_status == "inaccessible":
+    authorized_version = email_sub.version
+    if not email_sub.removed_at and email_sub.persistence_status == "inaccessible":
         patch: dict[str, object] = {"persistence_status": "saved"}
-        if latest.last_error == "owner_inaccessible":
+        if email_sub.last_error == "owner_inaccessible":
             patch["last_error"] = None
-        storage.change_email_submission(
-            latest,
+        updated = storage.change_email_submission(
+            email_sub,
             patch,
             actor="email-owner-fetch",
             now=now,
         )
-    return result.model_copy(update={"permissions": filtered_permissions})
+        if updated is not None:
+            authorized_version = updated.version
+    return result.model_copy(
+        update={
+            "permissions": filtered_permissions,
+            "email_submission_id": email_sub.submission_id,
+            "email_submission_version": authorized_version,
+        }
+    )

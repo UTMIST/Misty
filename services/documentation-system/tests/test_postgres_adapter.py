@@ -1149,3 +1149,90 @@ def test_catalog_email_submission_storage_error_omits_private_content_parameters
     finally:
         timed.dispose()
         blocker.dispose()
+
+
+def test_refetch_and_reingest_content_storage_error_omits_private_body(adapter):
+    import traceback
+
+    from contracts.fetcher import FetchResult, SourcePermission
+    from contracts.storage import ContentStorageError
+    from src.api.routers.docs import _refetch_doc_source
+    from src.fetch.registry import FetcherRegistry
+    from tests.email_pipeline_cases import FakePipelineDirectory
+
+    url = "https://docs.google.com/document/d/gdoc_refetch_secret/edit"
+    doc = adapter.create_doc(
+        url=url,
+        url_normalized=url,
+        title="Private Forward",
+        description=None,
+        source_id="gdocs",
+        owning_team_id=None,
+        owning_team_label=None,
+        owning_person_id=None,
+        owning_person_label=None,
+        content_snapshot=None,
+        fetched_at=None,
+        tags=[],
+        actor="test",
+    )
+    secret_body = "TOP-SECRET-REFETCH-EMAIL-BODY-777"
+
+    class _FakeFetchers(FetcherRegistry):
+        def __init__(self):
+            super().__init__({})
+
+        def fetch_for(self, source_id, url):
+            return FetchResult(
+                title="Private Forward",
+                content=secret_body,
+                content_snapshot=secret_body,
+                permissions=[
+                    SourcePermission(
+                        permission_id="u1",
+                        principal_type="user",
+                        principal="alice@utmist.ca",
+                        role="reader",
+                    )
+                ],
+            )
+
+    blocker = create_engine(get_settings().database_url, future=True)
+    timed = create_engine(
+        get_settings().database_url,
+        future=True,
+        connect_args={"options": "-c lock_timeout=50ms"},
+    )
+    try:
+        with blocker.begin() as conn:
+            conn.execute(text("LOCK TABLE doc_content IN EXCLUSIVE MODE"))
+            timed_adapter = PostgresStorageAdapter(timed)
+            try:
+                _refetch_doc_source(
+                    doc,
+                    storage=timed_adapter,
+                    fetchers=_FakeFetchers(),
+                    directory=FakePipelineDirectory(),
+                    actor="refetch-test",
+                    source_access_max_age_hours=48,
+                )
+                pytest.fail("expected ContentStorageError on doc_content lock timeout")
+            except ContentStorageError as exc:
+                tb = traceback.format_exc()
+                assert exc.__cause__ is None
+                assert exc.__suppress_context__ is True
+                assert secret_body not in str(exc)
+                assert secret_body not in tb
+
+            res = ingest_doc(
+                DocIngest(url=doc.url),
+                storage=timed_adapter,
+                fetchers=_FakeFetchers(),
+                directory=FakePipelineDirectory(),
+                actor="reingest-test",
+            )
+            assert any("content storage unavailable" in w for w in res.warnings)
+            assert secret_body not in " ".join(res.warnings)
+    finally:
+        timed.dispose()
+        blocker.dispose()

@@ -49,6 +49,14 @@ class PurgedDocument(ValueError):
     """A permanent removal tombstone forbids creating another catalog copy."""
 
 
+class StaleEmailSubmission(Exception):
+    """Raised when an email submission changed between an owner fetch and catalog grant write."""
+
+
+class ContentStorageError(Exception):
+    """Content-free storage failure raised when writing private document content fails."""
+
+
 class ExistingGoogleDoc(Exception):
     """Discovery's insert found an existing Google identity, active or retired."""
 
@@ -250,6 +258,19 @@ class StorageAdapter(Protocol):
         """Immediately prune catalog google_drive grants outside the recorded audience ceiling."""
         ...
 
+    def stage_email_sharing_update(
+        self,
+        submission: EmailSubmission,
+        values: dict,
+        *,
+        allowed_person_id: UUID | None,
+        allowed_team_ids: set[UUID],
+        actor: str,
+        now: datetime | None = None,
+    ) -> EmailSubmission | None:
+        """Atomically persist sharing intent and fence revoked catalog grants in one transaction."""
+        ...
+
     def change_email_submission(
         self,
         submission: EmailSubmission,
@@ -442,10 +463,15 @@ class StorageAdapter(Protocol):
         synced_at: datetime,
         expires_at: datetime,
         actor: str,
+        email_submission_id: UUID | None = None,
+        expected_email_version: int | None = None,
     ) -> bool:
         """Atomically replace one source's derived grants and mark sync time.
 
         An empty list is a successful revocation. Manual grants are untouched.
+        When `email_submission_id` and `expected_email_version` are provided,
+        raises `StaleEmailSubmission` if that submission changed or was removed
+        before the grant write commits.
         Returns False only when the document does not exist.
         """
         ...

@@ -30,7 +30,14 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from contracts.retrieval import ChunkCitation, RetrievalUnavailable, SearchHit
-from contracts.storage import DuplicateActiveUrl, DuplicateDocId, ExistingGoogleDoc, PurgedDocument
+from contracts.storage import (
+    ContentStorageError,
+    DuplicateActiveUrl,
+    DuplicateDocId,
+    ExistingGoogleDoc,
+    PurgedDocument,
+    StaleEmailSubmission,
+)
 from contracts.types import (
     ApiKey,
     Doc,
@@ -906,6 +913,70 @@ class PostgresStorageAdapter:
         except SQLAlchemyError as exc:
             raise EmailStorageError(f"email due query failed ({type(exc).__name__})") from None
 
+    def _fence_email_grants_in_tx(
+        self,
+        conn,
+        *,
+        doc_id_value: UUID | None,
+        google_document_id: str | None,
+        allowed_person_id: UUID | None,
+        allowed_team_ids: set[UUID],
+        actor: str,
+    ) -> None:
+        target_doc_ids: set[UUID] = set()
+        if doc_id_value is not None:
+            target_doc_ids.add(doc_id_value)
+        if google_document_id:
+            existing = self._get_doc_by_google_file_id(conn, google_document_id)
+            if existing is not None:
+                target_doc_ids.add(existing.id)
+        if not target_doc_ids:
+            return
+        allowed_clauses = []
+        if allowed_person_id is not None:
+            allowed_clauses.append(
+                and_(
+                    doc_grants.c.grantee_type == "person",
+                    doc_grants.c.grantee_id == allowed_person_id,
+                )
+            )
+        if allowed_team_ids:
+            allowed_clauses.append(
+                and_(
+                    doc_grants.c.grantee_type == "team",
+                    doc_grants.c.grantee_id.in_(sorted(allowed_team_ids)),
+                )
+            )
+        disallow_pred = ~or_(*allowed_clauses) if allowed_clauses else true()
+        for doc_id in sorted(target_doc_ids):
+            conn.execute(
+                delete(doc_grants).where(
+                    doc_grants.c.doc_id == doc_id,
+                    doc_grants.c.origin == "google_drive",
+                    disallow_pred,
+                )
+            )
+            remaining = conn.execute(
+                select(func.count())
+                .select_from(doc_grants)
+                .where(
+                    doc_grants.c.doc_id == doc_id,
+                    doc_grants.c.origin == "google_drive",
+                )
+            ).scalar_one()
+            if remaining == 0:
+                conn.execute(
+                    update(docs)
+                    .where(docs.c.id == doc_id)
+                    .values(
+                        content_snapshot=None,
+                        updated_at=datetime.now(timezone.utc),
+                        updated_by=actor,
+                    )
+                )
+                for table in (doc_content, doc_chunks):
+                    conn.execute(delete(table).where(table.c.doc_id == doc_id))
+
     def fence_email_submission_grants(
         self,
         submission_id: UUID,
@@ -930,61 +1001,60 @@ class PostgresStorageAdapter:
                 )
                 if row is None:
                     return
-                target_doc_ids: set[UUID] = set()
-                if row["doc_id"] is not None:
-                    target_doc_ids.add(row["doc_id"])
-                if row["google_document_id"]:
-                    existing = self._get_doc_by_google_file_id(conn, row["google_document_id"])
-                    if existing is not None:
-                        target_doc_ids.add(existing.id)
-                if not target_doc_ids:
-                    return
-                allowed_clauses = []
-                if allowed_person_id is not None:
-                    allowed_clauses.append(
-                        and_(
-                            doc_grants.c.grantee_type == "person",
-                            doc_grants.c.grantee_id == allowed_person_id,
-                        )
-                    )
-                if allowed_team_ids:
-                    allowed_clauses.append(
-                        and_(
-                            doc_grants.c.grantee_type == "team",
-                            doc_grants.c.grantee_id.in_(sorted(allowed_team_ids)),
-                        )
-                    )
-                disallow_pred = ~or_(*allowed_clauses) if allowed_clauses else true()
-                for doc_id in sorted(target_doc_ids):
-                    conn.execute(
-                        delete(doc_grants).where(
-                            doc_grants.c.doc_id == doc_id,
-                            doc_grants.c.origin == "google_drive",
-                            disallow_pred,
-                        )
-                    )
-                    remaining = conn.execute(
-                        select(func.count())
-                        .select_from(doc_grants)
-                        .where(
-                            doc_grants.c.doc_id == doc_id,
-                            doc_grants.c.origin == "google_drive",
-                        )
-                    ).scalar_one()
-                    if remaining == 0:
-                        conn.execute(
-                            update(docs)
-                            .where(docs.c.id == doc_id)
-                            .values(
-                                content_snapshot=None,
-                                updated_at=datetime.now(timezone.utc),
-                                updated_by=actor,
-                            )
-                        )
-                        for table in (doc_content, doc_chunks):
-                            conn.execute(delete(table).where(table.c.doc_id == doc_id))
+                self._fence_email_grants_in_tx(
+                    conn,
+                    doc_id_value=row["doc_id"],
+                    google_document_id=row["google_document_id"],
+                    allowed_person_id=allowed_person_id,
+                    allowed_team_ids=allowed_team_ids,
+                    actor=actor,
+                )
         except SQLAlchemyError as exc:
             raise EmailStorageError(f"email grant fence failed ({type(exc).__name__})") from None
+
+    def stage_email_sharing_update(
+        self,
+        submission: EmailSubmission,
+        values: dict,
+        *,
+        allowed_person_id: UUID | None,
+        allowed_team_ids: set[UUID],
+        actor: str,
+        now: datetime | None = None,
+    ) -> EmailSubmission | None:
+        updated = changed_email_submission(submission, values, actor, now=now)
+        try:
+            with self._engine.begin() as conn:
+                row = (
+                    conn.execute(
+                        update(email_submissions)
+                        .where(
+                            email_submissions.c.submission_id == submission.submission_id,
+                            email_submissions.c.version == submission.version,
+                            email_submissions.c.removed_at.is_(None),
+                        )
+                        .values(
+                            **updated.model_dump(mode="python", exclude={"pending_payload"}),
+                            pending_payload=updated.pending_payload,
+                        )
+                        .returning(email_submissions)
+                    )
+                    .mappings()
+                    .one_or_none()
+                )
+                if row is None:
+                    return None
+                self._fence_email_grants_in_tx(
+                    conn,
+                    doc_id_value=row["doc_id"],
+                    google_document_id=row["google_document_id"],
+                    allowed_person_id=allowed_person_id,
+                    allowed_team_ids=allowed_team_ids,
+                    actor=actor,
+                )
+                return EmailSubmission.model_validate(dict(row))
+        except SQLAlchemyError as exc:
+            raise EmailStorageError(f"email sharing stage failed ({type(exc).__name__})") from None
 
     def change_email_submission(
         self,
@@ -1834,14 +1904,21 @@ class PostgresStorageAdapter:
         patch = dict(values)
         patch["updated_at"] = _now()
         patch["updated_by"] = actor
-        with self._engine.begin() as conn:
-            row = conn.execute(
-                update(docs)
-                .where(docs.c.id == doc_id, docs.c.purged_at.is_(None))
-                .values(**patch)
-                .returning(docs)
-            ).one_or_none()
-            return self._row_to_doc(conn, row) if row else None
+        try:
+            with self._engine.begin() as conn:
+                row = conn.execute(
+                    update(docs)
+                    .where(docs.c.id == doc_id, docs.c.purged_at.is_(None))
+                    .values(**patch)
+                    .returning(docs)
+                ).one_or_none()
+                return self._row_to_doc(conn, row) if row else None
+        except SQLAlchemyError as exc:
+            if "content_snapshot" in patch:
+                raise ContentStorageError(
+                    f"document metadata write failed ({type(exc).__name__})"
+                ) from None
+            raise
 
     def add_tag(self, doc_id: UUID, tag: str) -> bool:
         with self._engine.begin() as conn:
@@ -1933,8 +2010,26 @@ class PostgresStorageAdapter:
         synced_at: datetime,
         expires_at: datetime,
         actor: str,
+        email_submission_id: UUID | None = None,
+        expected_email_version: int | None = None,
     ) -> bool:
         with self._engine.begin() as conn:
+            if email_submission_id is not None and expected_email_version is not None:
+                sub_row = (
+                    conn.execute(
+                        select(email_submissions.c.version, email_submissions.c.removed_at)
+                        .where(email_submissions.c.submission_id == email_submission_id)
+                        .with_for_update()
+                    )
+                    .mappings()
+                    .one_or_none()
+                )
+                if (
+                    sub_row is None
+                    or sub_row["removed_at"] is not None
+                    or sub_row["version"] != expected_email_version
+                ):
+                    raise StaleEmailSubmission("email submission changed during refresh")
             # Serialize complete replacements even when no grant rows exist yet.
             exists = conn.execute(
                 select(docs.c.id)
@@ -1985,31 +2080,37 @@ class PostgresStorageAdapter:
         self, doc_id: UUID, *, content_text: str, content_hash: str, fetched_at: datetime | None
     ) -> None:
         now = _now()
-        with self._engine.begin() as conn:
-            current = conn.execute(
-                select(docs.c.purged_at).where(docs.c.id == doc_id).with_for_update()
-            ).one_or_none()
-            if current is not None and current.purged_at is not None:
-                return
-            conn.execute(
-                pg_insert(doc_content)
-                .values(
-                    doc_id=doc_id,
-                    content_text=content_text,
-                    content_hash=content_hash,
-                    fetched_at=fetched_at,
-                    updated_at=now,
+        try:
+            with self._engine.begin() as conn:
+                current = conn.execute(
+                    select(docs.c.purged_at).where(docs.c.id == doc_id).with_for_update()
+                ).one_or_none()
+                if current is not None and current.purged_at is not None:
+                    return
+                conn.execute(
+                    pg_insert(doc_content)
+                    .values(
+                        doc_id=doc_id,
+                        content_text=content_text,
+                        content_hash=content_hash,
+                        fetched_at=fetched_at,
+                        updated_at=now,
+                    )
+                    .on_conflict_do_update(
+                        index_elements=[doc_content.c.doc_id],
+                        set_={
+                            "content_text": content_text,
+                            "content_hash": content_hash,
+                            "fetched_at": fetched_at,
+                            "updated_at": now,
+                        },
+                    )
                 )
-                .on_conflict_do_update(
-                    index_elements=[doc_content.c.doc_id],
-                    set_={
-                        "content_text": content_text,
-                        "content_hash": content_hash,
-                        "fetched_at": fetched_at,
-                        "updated_at": now,
-                    },
-                )
-            )
+        except SQLAlchemyError as exc:
+            # Never propagate bound SQL parameters (which include content_text).
+            raise ContentStorageError(
+                f"document content write failed ({type(exc).__name__})"
+            ) from None
 
     def get_doc_content(self, doc_id: UUID, *, visibility: ActorContext = SEE_ALL) -> str | None:
         # Joined to `docs` because _visibility_clause builds its predicate from
