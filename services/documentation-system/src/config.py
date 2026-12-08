@@ -46,6 +46,8 @@ class Settings(BaseSettings):
     search_embed_model: Literal["openai-embed-3-small", "openai-embed-3-large"] = (
         "openai-embed-3-small"
     )
+    github_qa_daily_cents: int = Field(default=0, ge=0, le=1_000_000)
+    github_qa_reservation_cents: int = Field(default=100, gt=0, le=1_000_000)
     search_outcome_audit_enabled: bool = False
     search_min_cosine: float = Field(default=0.3, gt=0, le=1, allow_inf_nan=False)
     # A re-embed target (#209). Indexing always maintains the SEARCH_EMBED_MODEL

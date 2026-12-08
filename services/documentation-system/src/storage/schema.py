@@ -2,6 +2,7 @@
 
 from pgvector.sqlalchemy import VECTOR
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     Column,
@@ -296,6 +297,23 @@ meeting_records = Table(
     Column("created_by", Text, nullable=False),
     Column("updated_by", Text, nullable=False),
     Index("ix_meeting_records_due", "next_attempt_at", "next_reconcile_at"),
+)
+
+public_repositories = Table(
+    "public_repositories",
+    metadata,
+    Column("repository_id", BigInteger, primary_key=True, autoincrement=False),
+    Column("organization_id", BigInteger, nullable=False),
+    Column("name", Text, nullable=False, unique=True),
+    Column("generation", UUID(as_uuid=True), nullable=False),
+    Column("created_by", Text, nullable=False),
+)
+
+repository_daily_spend = Table(
+    "repository_daily_spend",
+    metadata,
+    Column("day", Date, primary_key=True),
+    Column("reserved_cents", BigInteger, nullable=False),
 )
 
 email_poll_run = Table(

@@ -142,19 +142,33 @@ class BedrockConverseProvider:
             raise ValueError(
                 f"unsupported default model {default_model!r}; expected one of {sorted(_MODEL_IDS)}"
             )
-        self._client = client or boto3.client(
-            "bedrock-runtime",
-            region_name=aws_region,
-            config=Config(read_timeout=timeout_s, connect_timeout=min(timeout_s, 10.0)),
-        )
         self._default_model = default_model
         self._timeout_s = timeout_s
-        if isinstance(self._client, BaseClient):
-            self._client.meta.events.register(
+        config = Config(read_timeout=timeout_s, connect_timeout=min(timeout_s, 10.0))
+        if client is None:
+            self._client = boto3.client("bedrock-runtime", region_name=aws_region, config=config)
+            # Botocore's retry policy belongs to the client. Keep a separate
+            # client so concurrent calls retain their own retry policy.
+            single_attempt = config.merge(Config(retries={"total_max_attempts": 1}))
+            self._single_attempt_client = boto3.client(
+                "bedrock-runtime", region_name=aws_region, config=single_attempt
+            )
+            self._register_tool_validation(self._single_attempt_client)
+        else:
+            self._client = self._single_attempt_client = client
+        self._register_tool_validation(self._client)
+
+    def _register_tool_validation(self, client):
+        if isinstance(client, BaseClient):
+            client.meta.events.register(
                 "before-parse.bedrock-runtime.Converse",
                 self._before_parse,
                 unique_id=f"llm-tool-response-{id(self)}",
             )
+
+    def _converse(self, request: LLMRequest, **kwargs):
+        client = self._single_attempt_client if request.single_attempt else self._client
+        return client.converse(**kwargs)
 
     def _before_parse(self, operation_model, response_dict, **kwargs) -> None:
         if _ACTIVE_TOOL_PROVIDER.get() is self:
@@ -190,7 +204,7 @@ class BedrockConverseProvider:
 
         token = _ACTIVE_TOOL_PROVIDER.set(None)
         try:
-            response = self._client.converse(**kwargs)
+            response = self._converse(request, **kwargs)
         except ClientError as exc:
             code = exc.response.get("Error", {}).get("Code", "")
             if code in _RATE_LIMIT_CODES:
@@ -257,7 +271,7 @@ class BedrockConverseProvider:
 
         token = _ACTIVE_TOOL_PROVIDER.set(self)
         try:
-            response = self._client.converse(**kwargs)
+            response = self._converse(request, **kwargs)
         except ClientError as exc:
             error = exc.response.get("Error")
             code = error.get("Code") if isinstance(error, dict) else None

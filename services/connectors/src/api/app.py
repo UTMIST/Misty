@@ -89,6 +89,7 @@ def create_app() -> FastAPI:
         github_teams,
         gmail,
         meeting,
+        public_repository,
     )
 
     app.include_router(fetch_router.router)
@@ -96,6 +97,7 @@ def create_app() -> FastAPI:
     app.include_router(meeting.router)
     app.include_router(gmail.router)
     app.include_router(github_oauth.router)
+    app.include_router(public_repository.router)
     app.include_router(github_teams.router)
 
     @app.get("/health")

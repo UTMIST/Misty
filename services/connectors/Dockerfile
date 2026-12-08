@@ -2,6 +2,8 @@ FROM python:3.11-slim
 
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
+COPY --from=ghcr.io/github/github-mcp-server:v1.10.1@sha256:1817b57d43916532dc002bdc5f344d639bd9fb54a9148d42168458f7c3280567 /server/github-mcp-server /usr/local/bin/github-mcp-server
+
 WORKDIR /app
 
 # Workspace root manifest + lockfile, the shared package(s), and this service.

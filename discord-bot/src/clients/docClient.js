@@ -74,6 +74,30 @@ export function createDocClient({ baseUrl, apiKey, fetchImpl = fetch }) {
   }
 
   return {
+    async publicRepository(name, operation, body, signal) {
+      if (!['admit', 'read', 'check'].includes(operation))
+        throw new DocUnavailable('unknown operation');
+      const query =
+        operation === 'check' ? '?' + new URLSearchParams({ generation: body.generation }) : '';
+      return send(
+        '/github/public/' + encodeURIComponent(name) + '/' + operation + query,
+        { method: 'POST', signal, ...(operation === 'read' && { body: JSON.stringify(body) }) },
+        async (resp, parseJson) => {
+          if (!resp.ok) {
+            const error = new DocUnavailable('public repository unavailable');
+            if (
+              operation === 'read' &&
+              resp.status === 404 &&
+              (await parseJson(resp).catch(() => ({}))).detail === 'branch_missing'
+            )
+              error.code = 'branch_missing';
+            throw error;
+          }
+          return operation === 'check' ? true : parseJson(resp);
+        },
+      );
+    },
+
     async ingestDoc({ url, sourceId, title, description, owningTeamId, owningPersonId, tags }) {
       const body = { url };
       if (sourceId !== undefined) body.source_id = sourceId;

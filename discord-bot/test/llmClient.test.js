@@ -31,6 +31,7 @@ test('chat omits tools for the text-only path (empty or absent)', async () => {
   await client.chat({ messages: [{ role: 'user', content: 'hi' }], tools: [] });
   const body = JSON.parse(fetchImpl.calls[0].opts.body);
   assert.equal('tools' in body, false);
+  assert.equal('single_attempt' in body, false);
 });
 
 test('chat forwards a non-empty tools list and returns stop_reason + content_blocks', async () => {
@@ -42,9 +43,11 @@ test('chat forwards a non-empty tools list and returns stop_reason + content_blo
   const res = await client.chat({
     messages: [{ role: 'user', content: 'hi' }],
     tools: [{ name: 'search_documents', input_schema: {} }],
+    singleAttempt: true,
   });
   const body = JSON.parse(fetchImpl.calls[0].opts.body);
   assert.equal(body.tools.length, 1);
+  assert.equal(body.single_attempt, true);
   assert.equal(res.stop_reason, 'tool_use');
   assert.deepEqual(res.content_blocks, blocks);
 });
