@@ -8,10 +8,7 @@
   },
   "scripts": {
     "start": "node --env-file=.env src/index.js",
-    "dev": "ENABLE_DISCORD=true ENABLE_WEB=true node --env-file=.env src/index.js",
-    "dev:web": "node scripts/dev-web.js",
-    "dev:web:plain": "ENABLE_DISCORD=false ENABLE_WEB=true node --env-file=.env src/index.js",
-    "dev:discord": "ENABLE_DISCORD=true ENABLE_WEB=false node --env-file=.env src/index.js",
+    "dev:discord": "ENABLE_DISCORD=true node --env-file=.env src/index.js",
     "register": "node --env-file=.env src/registerCommands.js",
     "register:staging": "railway run --service discord-bot --environment staging -- node src/registerCommands.js",
     "register:production": "railway run --service discord-bot --environment production -- node src/registerCommands.js",
@@ -25,7 +22,6 @@
   },
   "dependencies": {
     "@discordjs/voice": "^0.19.2",
-    "@fastify/static": "^10.1.12",
     "discord.js": "^14.26.4",
     "fastify": "^5.12.6",
     "libsodium-wrappers": "0.7.13",

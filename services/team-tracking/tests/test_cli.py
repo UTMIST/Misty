@@ -126,7 +126,7 @@ def test_issue_refuses_dev_spoof_when_tt_env_production(monkeypatch, capsys):
             [
                 "issue",
                 "--name",
-                "playground",
+                "spoof",
                 "--scopes",
                 "people:read",
                 "dev:spoof",
@@ -153,7 +153,7 @@ def test_issue_allows_dev_spoof_when_tt_env_local(monkeypatch, capsys, adapter):
             [
                 "issue",
                 "--name",
-                "playground-local",
+                "spoof-local",
                 "--scopes",
                 "people:read",
                 "dev:spoof",
