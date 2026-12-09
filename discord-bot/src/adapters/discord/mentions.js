@@ -79,6 +79,7 @@ export function createHelperRequest(message, appContext, botId) {
           textChannel: channel,
           subcommand,
           name: options.name ?? null,
+          subtitles: options.subtitles ?? true,
           save: options.save ?? true,
           allowPublicReply: true,
           propagateErrors: true,

@@ -329,11 +329,12 @@ and skips them.
   in threads Misty did not create do not trigger the helper. A typed leading
   `@Misty` remains an independent trigger, including inside a Discord reply.
 
-- `/record start [name:<meeting name>] [save:false]` (**linked**) — joins your current voice channel and starts
+- `/record start [name:<meeting name>] [save:false] [subtitles:false]` (**linked**) — joins your current voice channel and starts
   recording the meeting (one recording at a time **per guild** — sessions are
   keyed by `guildId`). `/record status` (**public**) — shows elapsed recording
-  time and the voice channel Misty is in; when idle, it explains which voice
-  channel Misty will join when recording starts. `/record stop` (**public**) —
+  time, the voice channel Misty is in, and a link to the subtitle thread while
+  subtitles are active. When idle, it explains which voice channel Misty will
+  join when recording starts. `/record stop` (**public**) —
   ends the recording when you are in Misty's recorded voice channel and, within roughly
   30–60s, posts a branded PDF named from the optional meeting name and
   America/Toronto start timestamp (or `meeting_<timestamp>.pdf` when unnamed).
@@ -341,7 +342,8 @@ and skips them.
   summary, decisions, action items, and full transcript back into the text channel,
   @-mentioning whoever started the recording. Recording also stops
   **automatically** once everyone leaves the voice channel (after a short grace
-  period), with a 4h hard backstop. Starting while a recording is already
+  period). The service stops accepting audio after 4h; this cap does not itself
+  trigger stop or PDF generation. Starting while a recording is already
   active in the guild, or stopping from outside the recorded channel, is
   refused with the active channel and auto-stop guidance — except stopping
   from outside is still allowed once that channel is empty of humans, the
@@ -352,9 +354,33 @@ and skips them.
   channel or thread, mentioning the original requester even on automatic stop.
   You need your own Drive access; posting the link does not change permissions.
   Missing team/group coverage produces an explicitly admin-only record.
-  `save:false` keeps only the existing PDF attachment. Delayed saves and failed
+  `save:false` skips the Google Doc. Live subtitles have a separate switch. Delayed saves and failed
   link deliveries are reported separately and recovered automatically. See
   [delivery and recovery](docs/meeting-delivery.md).
+
+  Subtitles default to **on**: the first finalized chunk sends as soon as its
+  subtitle thread is ready; later text is posted in two-second batches
+  to a new thread in the launch channel. Launching from a public thread creates a
+  sibling thread in its parent channel. On completion, Misty flushes the tail,
+  posts an ended marker, and archives that meeting's subtitle thread, leaving
+  its messages available to Discord search. The thread is attached beneath
+  `Live subtitles for this meeting.` After successful archive, that same starter
+  is edited to `Live subtitles for this meeting (archived).`; subtitle messages
+  stay unchanged. `/record status` omits the subtitle link during setup, when
+  subtitles are disabled, or after subtitle delivery has stopped.
+  Private-thread starts skip subtitle publication in the parent channel.
+  Names/timestamps identify speakers; partial text is never posted or revised
+  in place. Missing permissions or
+  subtitle delivery failures produce one notice while recording/PDF continue.
+  Late AWS results can appear out of speech order across batches; earlier
+  messages are not edited to reorder them.
+  See [live subtitles](../docs/MEETING-RECORDING.md#live-subtitles) for ordering,
+  permissions, latency, and incomplete-history behavior.
+
+  Start recordings from a server text channel or thread while connected to
+  voice. Starts from voice-channel text chat (including stage channels) are
+  rejected before recording begins, even with `subtitles:false`; status and
+  stop commands still work there.
 
   When the first human enters an empty voice channel, the bot @-mentions them
   via direct message and prompts them to run `/record start`.
@@ -386,6 +412,14 @@ which owns Opus decoding, transcription (AWS Transcribe), and minutes
 generation, and returns the resulting PDF for the bot to post. See
 [`docs/MEETING-RECORDING.md`](../docs/MEETING-RECORDING.md) for the full
 architecture.
+
+After the WebSocket opens, the bot's **first JSON message** contains both
+authentication, a registration receipt request, and subtitle opt-in:
+`{"key":"<consumer-key>","request_ready":true,"subtitle_events":true}`. There is no separate
+subtitle handshake. The service validates the key and scope before sending
+`session.ready` or subtitle events. With subtitles disabled, that first message
+still includes `key` and `request_ready`. See the
+[handshake contract](../services/meeting/docs/API.md#handshake).
 
 The bot itself needs only:
 
@@ -908,15 +942,15 @@ Team archive/unarchive, `/team info`, editing role/team-admin on existing member
 
 `/record start` saves the finalized transcript and minutes to one Google Doc by
 default, through meeting → documentation-system → connectors. A consent/visibility
-notice is posted before capture. `save:false` keeps the existing PDF-only flow.
+notice is posted before capture. Set both `save:false` and `subtitles:false` for PDF-only recording.
 Explicit stop, automatic empty-channel stop and disconnect salvage all send the
 same record context. Failed hand-off still posts the PDF and a delayed-save
 notice; keep that PDF and contact an admin with the meeting ID for recovery.
 Google Docs remain admin-only when complete voice-channel team coverage is
 unavailable. Saved Doc links are delivered and recovered independently of the
 PDF; see [link delivery and recovery](docs/meeting-delivery.md).
-Moving the bot to another voice channel ends a saved recording immediately;
-start a new recording there to use its audience. `save:false` recordings continue
+Moving the bot to another voice channel ends a saved or captioned recording immediately;
+start a new recording there to use its audience. Recordings with both saving and subtitles off continue
 to follow moves.
 See [setup and recovery](../docs/RAILWAY-DEPLOYMENT.md#meeting-record-persistence).
 

@@ -1,5 +1,6 @@
 import { traceMeetingDelivery } from './meetingDelivery.js';
 import { randomUUID } from 'node:crypto';
+import { createSubtitles } from './subtitles.js';
 import { meetingFilename } from './meetingFilename.js';
 import {
   meetingRecordNotice,
@@ -14,6 +15,9 @@ export function createMeetingSurface({
   meetingClient,
   makeRecorder,
   poster,
+  subtitleAdapter,
+  setTimer = setTimeout,
+  clearTimer = clearTimeout,
   // Tells the meeting's text channel that a recording died on its own. Without
   // it a dropped connection is invisible: the session is gone, /record status
   // says nothing is recording, and nobody knows the meeting was lost.
@@ -73,10 +77,23 @@ export function createMeetingSurface({
   }
 
   async function startCapture(
-    { guildId, voiceChannel, textChannel, requesterId, name, save = true },
+    { guildId, voiceChannel, textChannel, requesterId, name, save = true, subtitles = true },
     sessionId,
     trace,
   ) {
+    const captions =
+      subtitles && subtitleAdapter
+        ? createSubtitles({
+            sessionId,
+            channel: textChannel,
+            name,
+            startedAt: now(),
+            adapter: subtitleAdapter,
+            notify,
+            setTimer,
+            clearTimer,
+          })
+        : null;
     // Both are read by teardown, which openStream can invoke before either has
     // been assigned -- hence `let ... = null` rather than a const below.
     let recorder = null;
@@ -105,6 +122,7 @@ export function createMeetingSurface({
       // minutes posted.
       if (registered && sessions.get(guildId)?.sessionId !== sessionId) return;
       tornDown = true;
+      captions?.cancel();
       const wasRegistered = registered;
       if (wasRegistered) sessions.delete(guildId);
       try {
@@ -144,6 +162,7 @@ export function createMeetingSurface({
       // duplicate session id): there is no server-side session to finalize, and
       // teardown is also what flags start() to abort.
       if (!registered) return teardown(reason);
+      if (session.phase === 'capturing') captions?.connectionLost();
       // A normal stop() closes the socket itself and has already deregistered
       // the session by the time this fires. Nothing to salvage, and re-running
       // would double-post the minutes.
@@ -154,6 +173,8 @@ export function createMeetingSurface({
 
     stream = meetingClient.openStream(sessionId, {
       guildId,
+      subtitles: Boolean(captions),
+      onEvent: (event) => captions?.event(event),
       onError: () => salvage('connection error'),
       // A clean close counts too: an auth rejection, a duplicate session, or a
       // service redeploy all close the socket without an error, and every frame
@@ -207,7 +228,7 @@ export function createMeetingSurface({
     // Register BEFORE awaiting the join, so a teardown firing mid-join can
     // actually find the session and tear it down (it keys off sessionId).
     const session = {
-      phase: save ? 'notice' : 'joining',
+      phase: save || captions ? 'notice' : 'joining',
       trace,
       sessionId,
       stream,
@@ -216,6 +237,7 @@ export function createMeetingSurface({
       voiceChannel,
       requesterId,
       name,
+      captions,
       save,
       participants,
       recordVoiceChannelId: voiceChannel.id,
@@ -231,11 +253,19 @@ export function createMeetingSurface({
     // means a missing Connect permission, a full channel, or a 20s timeout is
     // reported to the user as success, and they only find out at /record stop.
     try {
-      if (save) {
+      if (save || captions) {
         await notify({
           channel: textChannel,
-          content:
-            '🔴 Recording is starting. The full transcript and minutes will be saved as a Google Doc for the configured voice channel teams, or admins only if team access is unavailable. Everyone present should consent; ask the requester to stop or contact a Misty admin to remove a record.',
+          content: [
+            '🔴 Recording is starting.',
+            save &&
+              'The full transcript and minutes will be saved as a Google Doc for the configured voice channel teams, or admins only if team access is unavailable.',
+            captions &&
+              'Finalized speech will be posted in a searchable Discord subtitle thread visible to members with access to its parent channel.',
+            'Everyone present should consent. Ask the requester to stop or contact a Misty admin about removing saved records and Discord copies.',
+          ]
+            .filter(Boolean)
+            .join(' '),
         });
         session.phase = 'joining';
         // A stop or disconnect can retire this session during the Discord send.
@@ -243,6 +273,7 @@ export function createMeetingSurface({
       }
       await recorder.start(voiceChannel);
     } catch (err) {
+      captions?.cancel();
       console.error(`meetingSurface: capture failed to start for guild ${guildId}:`, err);
       if (sessions.get(guildId) !== session) return { status: 'start-interrupted' };
       sessions.delete(guildId);
@@ -255,6 +286,7 @@ export function createMeetingSurface({
 
     session.startedAt = now();
     session.phase = 'capturing';
+    captions?.activate();
     return { status: 'recording', sessionId };
   }
 
@@ -262,7 +294,11 @@ export function createMeetingSurface({
     const session = sessions.get(guildId);
     if (!session) return { status: 'not-recording' };
     if (session.phase !== 'capturing') return { status: 'starting' };
-    return { status: 'recording', elapsedMs: now() - session.startedAt };
+    return {
+      status: 'recording',
+      elapsedMs: now() - session.startedAt,
+      ...(session.captions && { subtitleThreadId: session.captions.activeThreadId() }),
+    };
   }
 
   // A snapshot of the guild's active recording, or null: its `sessionId`,
@@ -287,18 +323,19 @@ export function createMeetingSurface({
   // This prevents destination-channel audio entering the original team's Doc.
   function updateVoiceChannel(guildId, voiceChannel) {
     const tail = draining.get(guildId);
-    if (tail?.save && tail.recordVoiceChannelId !== voiceChannel.id) tail.stopCapture();
+    if ((tail?.save || tail?.captions) && tail.recordVoiceChannelId !== voiceChannel.id)
+      tail.stopCapture();
     const session = sessions.get(guildId);
     if (!session || session.voiceChannel.id === voiceChannel.id) return;
     session.voiceChannel = voiceChannel;
-    if (!session.save) return;
+    if (!session.save && !session.captions) return;
     session.stopCapture();
     const stopping = stop(guildId, 'capture.moved');
     if (session.phase !== 'capturing') return stopping;
     notify({
       channel: session.textChannel,
       content:
-        '⚠️ The recording ended because I moved voice channels. Start a new recording in the destination channel to save it for that channel’s teams.',
+        '⚠️ The recording ended because I moved voice channels. Start a new recording in the destination channel to continue there.',
     }).catch((err) => console.error('meetingSurface: channel-move notify failed:', err));
     return stopping;
   }
@@ -331,6 +368,7 @@ export function createMeetingSurface({
       }
     }
     if (session.phase !== 'capturing') {
+      session.captions?.cancel();
       try {
         if (session.phase === 'joining') await releaseVoice();
       } catch {
@@ -444,6 +482,7 @@ export function createMeetingSurface({
       return pdf.value;
     } catch (err) {
       console.error(`meetingSurface: error stopping meeting for guild ${guildId}:`, err);
+      session.captions?.connectionLost();
       if (reason !== 'capture.stop_requested') {
         await notify({ channel: textChannel, content: unconfirmedStopNotice(sessionId) }).catch(
           () => console.warn('Could not deliver recording status notice'),
@@ -451,6 +490,7 @@ export function createMeetingSurface({
       }
       return { status: 'error' };
     } finally {
+      await session.captions?.finish();
       // Close regardless of outcome so a failed recorder.stop()/finalize
       // never leaves the WS connected to the meeting service.
       await closeStream();

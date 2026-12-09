@@ -6,6 +6,13 @@ Stateful HTTP + WebSocket service that ingests live per-speaker Discord voice au
 
 A Discord bot opens one WebSocket per meeting and streams each speaker's raw Opus audio frame-by-frame as it arrives from voice channels. `meeting` decodes each frame to PCM in-process (one stateful PyAV Opus decoder per speaker) and streams it straight into that speaker's **persistent Amazon Transcribe session**, held open for the whole meeting. Audio is sent once and never replayed, so the rolling transcript is a free read of what those sessions have finalized so far. On `POST /stop`, it assembles the final transcript, calls the `llm` service for structured minutes, and renders a PDF — returning transcript, minutes, and PDF. Summarization has [input and parsing limits](docs/API.md#post-meetingssession_idstop). A client disconnect instead holds the session for recovery (see below), without automatically producing artifacts. Meeting audio is never mixed, persisted, or returned.
 
+The service retains no subtitle store. The Discord bot posts subtitles to a
+thread whose messages remain searchable after archiving. See the
+[event contract](docs/API.md#optional-messages-the-server-sends) for sequencing
+and completion, and the [recording guide](../../docs/MEETING-RECORDING.md#live-subtitles)
+for Discord behavior. The existing `/transcript` endpoint and PDF remain full
+transcripts; `subtitles.*` names distinguish live presentation events.
+
 Two design choices shape everything:
 
 - **Stateful, but ephemeral.** Unlike `llm`, this service *does* hold state — one `MeetingSession` per active meeting, alive only in process memory for the meeting's duration (see the STATEFULNESS note below). Live sessions have no database and do not survive a restart. Completed records accepted by documentation-system do survive; see the [hand-off contract](docs/API.md#durable-record-context).
@@ -109,6 +116,21 @@ The wire contract the Discord-bot side mirrors.
 - `guild_id` (optional): passed to session creation; if omitted, `session_id` is used as the guild_id.
 - An invalid `session_id` (fails the regex above) closes with code 1008 before a session is created.
 
+**The bot sends authentication and subtitle opt-in together in its first JSON
+message**, immediately after the WebSocket opens:
+
+```json
+{"key": "<consumer-key>", "request_ready": true, "subtitle_events": true}
+```
+
+There is no separate subtitle handshake or subscription message. The sequence
+is: open the WebSocket → send this single authentication message → service
+validates the key and scope → service sends `session.ready` for an authenticated
+subtitle subscription. Speaker controls and audio follow the first message on
+the same socket. With subtitles disabled, the bot still requests the plain-text registration receipt with `request_ready: true`.
+See [the handshake contract](docs/API.md#handshake) for both supported key
+transports and the subtitle flag's default.
+
 **Once authenticated, two kinds of message are accepted — control (text) and audio (binary):**
 
 1. **Control** (WebSocket text frame, UTF-8 JSON). Two shapes:
@@ -117,7 +139,7 @@ The wire contract the Discord-bot side mirrors.
 
    `{"end_of_audio": true}` — send **once**, after the bot stops recording and has forwarded every frame it captured. The socket delivers in order, so the server treats this as proof that all audio has arrived, and `POST /stop` waits for it before finalizing. If neither this signal nor a disconnect has been observed, `/stop` proceeds after `sessions.AUDIO_DRAIN_TIMEOUT_S` (5s) and logs a warning; the tail of the transcript may then be short. A disconnect releases the wait and preserves its own [drain outcome](docs/API.md#recording-stop-diagnostics).
 
-   Invalid JSON and unrecognized control shapes are ignored. Send string `speaker_id` and `display_name` values: malformed control values are not fully validated and can end the handler (see the [current limitation](docs/API.md#messages-the-server-accepts)).
+   Invalid JSON and unrecognized control shapes are ignored. Speaker controls require a string ID and display name. The service skips malformed values.
 2. **Audio** (WebSocket binary frame), one raw Opus packet per frame, framed as:
 
    ```text

@@ -64,7 +64,7 @@ export function createMeetingClient({
     return Buffer.concat([head, id, ts, opusBuffer]);
   }
 
-  function openStream(sessionId, { guildId, onError, onClose }) {
+  function openStream(sessionId, { guildId, onError, onClose, subtitles = false, onEvent }) {
     // The API key is intentionally NOT put in the URL (query strings leak into
     // access/proxy logs). Instead we rely on the service's first-text-frame
     // auth fallback: connect with no `key` query param, then send exactly one
@@ -80,9 +80,6 @@ export function createMeetingClient({
     const queue = [];
     let finishRegistration;
     const registration = new Promise((resolve) => (finishRegistration = resolve));
-    const onMessage = (event) => {
-      if ((event.data ?? event).toString() === 'session_ready') finishRegistration(true);
-    };
 
     const onErrorEvent = (e) => {
       if (dead) return;
@@ -129,6 +126,49 @@ export function createMeetingClient({
       }
     };
 
+    const onMessage = (message, isBinary) => {
+      if (dead || isBinary === true) return;
+      const data =
+        message && typeof message === 'object' && 'data' in message ? message.data : message;
+      if (typeof data !== 'string' && !Buffer.isBuffer(data)) return;
+      if (Buffer.byteLength(data) > 256 * 1024) return;
+      if (data.toString() === 'session_ready') {
+        finishRegistration(true);
+        return;
+      }
+      if (!subtitles) return;
+      let event;
+      try {
+        event = JSON.parse(data.toString());
+      } catch {
+        return;
+      }
+      if (!event || event.session_id !== sessionId) return;
+      const integer = (n) => Number.isSafeInteger(n) && n >= 0;
+      const valid =
+        (event.type === 'session.ready' && event.subtitle_events === true) ||
+        (event.type === 'subtitles.chunk' &&
+          integer(event.sequence) &&
+          event.sequence > 0 &&
+          integer(event.start_ms) &&
+          typeof event.speaker_id === 'string' &&
+          typeof event.display_name === 'string' &&
+          typeof event.text === 'string' &&
+          event.text.length > 0) ||
+        (event.type === 'subtitles.complete' &&
+          integer(event.last_sequence) &&
+          ['complete', 'incomplete'].includes(event.status)) ||
+        (event.type === 'subtitles.error' && typeof event.code === 'string');
+      if (!valid) return;
+      try {
+        Promise.resolve(onEvent?.(event)).catch(() => {
+          console.error('meeting subtitle event handler failed');
+        });
+      } catch {
+        console.error('meeting subtitle event handler failed');
+      }
+    };
+
     const send = (data) => {
       try {
         ws.send(data);
@@ -142,7 +182,16 @@ export function createMeetingClient({
       if (dead || closing) return;
       open = true;
       // Authenticate before releasing any queued control or audio frames.
-      if (!send(JSON.stringify({ key: apiKey, request_ready: true }))) return;
+      if (
+        !send(
+          JSON.stringify({
+            key: apiKey,
+            request_ready: true,
+            ...(subtitles && { subtitle_events: true }),
+          }),
+        )
+      )
+        return;
       for (const data of queue.splice(0)) {
         if (!send(data)) break;
       }
