@@ -86,11 +86,9 @@ body:
     attributes:
       label: Notes
       description: >-
-        Useful if you have them: does it reproduce in the web playground
-        (`npm run dev:web`), or only on the real Discord surface? Does the
-        service's `/health` answer — several services boot fine and only fail on
-        a real call? Anything in the audit log for that request (actor,
-        endpoint, status)?
+        Which environment did you test? Does the service's `/health` answer?
+        If the failure happens on a specific request, include its audit log
+        details (actor, endpoint, status).
     validations:
       required: false
 

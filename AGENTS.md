@@ -15,7 +15,7 @@ services/meeting/               live transcription → minutes   — 8004, no DB
 services/connectors/            Google/GitHub fetch, discovery, meeting-Doc writer — 8005, optional encrypted OAuth vault
 services/gateway/               public external API            — 8006, Postgres 5435
 packages/auth/                  platform_auth — shared API-key auth library
-discord-bot/                    Discord frontend + web playground
+discord-bot/                    Discord frontend
 ```
 
 ## Before you start
@@ -132,16 +132,16 @@ Run what CI runs for that service — `.github/workflows/ci.yml` is authoritativ
 - **Discovery imports; refresh repairs.** `doc-discover` enumerates new Google file identities over authenticated HTTP, with a persistent checkpoint volume and `discover` connector scope. It never grants access from listing metadata, reactivates retired docs, or refetches existing docs. See [discovery operations](services/documentation-system/docs/DISCOVERY.md); keep #292 refresh separate.
 - **documentation-system's Swagger is at `/swagger`, not `/docs`** — `/docs` is a real docs-resource router on that service.
 - **Source refresh guards do not expire.** Time-budget exhaustion releases the runner's exact guard even if API work is still finishing; completed documents keep their progress, and disconnected refresh requests stop between documents. Other crashes or uncertain failures can retain the guard. Confirm its process and API work have stopped before manual release; see the [recovery runbook](services/documentation-system/docs/DEPLOYMENT.md#recovery-credential-rotation-and-disablerollback). A new container must not bypass the guard or reuse the old ID.
-- **Verified GitHub identity is separate from legacy `github` identifiers.** Require a fresh successful connector linking status plus the matching directory identity before synchronization. Directory unlink must include the link generation so delayed deletes cannot clear a new link. Commit refresh uncertainty before provider calls; never retry a refresh after an interrupted rotation. Persona-based web linking is fake-only. GitHub identity migrations 014–016 follow the Google Groups migration 013. OAuth tokens and state live only in the connector-owned encrypted vault; never expose them as tools or put them in directory records. See [GitHub linking](services/connectors/docs/GITHUB-LINKING.md).
+- **Verified GitHub identity is separate from legacy `github` identifiers.** Require a fresh successful connector linking status plus the matching directory identity before synchronization. Directory unlink must include the link generation so delayed deletes cannot clear a new link. Commit refresh uncertainty before provider calls; never retry a refresh after an interrupted rotation. GitHub identity migrations 014–016 follow the Google Groups migration 013. OAuth tokens and state live only in the connector-owned encrypted vault; never expose them as tools or put them in directory records. See [GitHub linking](services/connectors/docs/GITHUB-LINKING.md).
 
 - **Pending GitHub team creation must not be retried blindly.** Directory reservations survive timeouts; recovery is read-only and matches the deterministic team marker. Only explicit definitive no-write failures make an unbound reservation retryable; never infer retryability from a timeout or missing error metadata. Deactivation never deletes a GitHub team. See [managed GitHub teams](services/team-tracking/docs/GITHUB-TEAMS.md).
-- **`npm run dev:web` occupies port 8001 and 5433**, and needs Docker. Stop documentation-system first.
 - **Q&A workers must stay isolated (`meeting`).** Use the injected `qna_runner`, not `asyncio.to_thread`: audio ingestion and `/stop` share the default executor, so slow Q&A can otherwise starve them and lose the audio tail. Admission capacity stays occupied until the actual worker finishes, including after request cancellation.
 - **Completed meeting persistence is text-only.** `meeting` hands off before cleanup; documentation-system owns `meeting_records` and immutable canonical Google IDs. Use the connector OAuth writer for meeting content/ACL fetches. Never retry an ambiguous create blindly or rewrite an existing Doc body. Removal fences every known Google identity and purges all catalog aliases under the ingestion locks; ordinary ingest can leave `record.doc_id` unset. See [the persistence runbook](services/documentation-system/docs/DEPLOYMENT.md#meeting-record-persistence).
 - **`meeting` is stateful.** One process must own a session end-to-end. Its sessions live in memory and a restart drops every in-flight meeting.
-- **Discord PR testing uses one persistent `dev` slot.** Automatic Railway
+- **Discord PR testing uses the persistent Misty Dev (`dev`) slot.** Automatic Railway
   PR copies must skip gateway login and command registration. The selected PR
-  runs the real gateway/voice code with a separate dev application; see
+  runs the real gateway/voice code with a separate Discord application and
+  shares databases with Misty Staging. See
   [`docs/pr-previews.md`](docs/pr-previews.md). Keep its bot volume attached:
   it prevents overlapping gateway connections during Railway rollouts.
 - **No `ffmpeg` binary is needed anywhere**, including `meeting` — PyAV bundles its own libraries and nothing shells out.
