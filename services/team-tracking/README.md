@@ -290,6 +290,7 @@ identifiers. Credentials remain connector-owned. See the
 |---|---|---|
 | `CONNECTORS_URL` | empty | Internal connector URL; enables GitHub team mapping with the following settings |
 | `CONNECTORS_API_KEY` | empty | Secret connector key with `github-teams:read` and `github-teams:manage` |
+| `GITHUB_MEMBERSHIP_CONNECTORS_KEY` | empty | Secret connector key for membership and link reads. The separate runner key also needs membership write scope. |
 | `GITHUB_ORGANIZATION_ID` | `0` | Stable UTMIST organization ID; zero disables management |
 
 See [the admin contract and recovery guide](docs/GITHUB-TEAMS.md).

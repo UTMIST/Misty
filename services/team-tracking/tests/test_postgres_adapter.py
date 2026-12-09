@@ -890,3 +890,16 @@ def test_verified_github_identity_contract(adapter):
     from github_identity_contract import check_github_identity_contract
 
     check_github_identity_contract(adapter)
+
+
+def test_github_membership_reconciliation_contract(adapter):
+    from test_github_memberships import check_membership_reconciliation
+
+    check_membership_reconciliation(adapter)
+
+
+@pytest.mark.parametrize(("dispatched", "drift"), [(False, True), (True, False)])
+def test_github_membership_first_write_restart(adapter, dispatched, drift):
+    from test_github_memberships import check_first_write_restart
+
+    check_first_write_restart(adapter, dispatched=dispatched, drift=drift)

@@ -396,3 +396,83 @@ See [the identity/OAuth contract and operations guide](../../connectors/docs/GIT
 ## Managed GitHub team mappings (#405)
 
 See [the HTTP contract, adoption policy and recovery guide](GITHUB-TEAMS.md).
+
+## GitHub team membership sync
+
+Apply directory migration **017** before enabling the runner. It adds approval
+and run status for existing mappings, which remain disabled until approved.
+Use the same direct Postgres connection for the directory API and cron.
+Their shared session advisory lock serializes approval, pause and reconciliation
+per team across processes. The lock releases when the database connection
+closes after a crash.
+
+1. Set up the [dedicated GitHub App and connector scopes](../../connectors/docs/DEPLOYMENT.md#github-team-membership-sync).
+   Set `GITHUB_MEMBERSHIP_CONNECTORS_KEY` on the directory API to the read key
+   and on the cron to its separate write-capable key. Reuse the matching
+   stage's existing `CONNECTORS_URL`.
+2. Deploy one cron replica using the
+   [Railway job configuration](../../../docs/RAILWAY-DEPLOYMENT.md#github-membership-reconciliation).
+   The runner starts every ten minutes in staging. It prioritizes teams with
+   the oldest or no attempts, checks up to 20 teams, and stops starting work
+   after its four-minute budget. Each team has a 90-second budget and at most
+   five writes per pass. Requests already in flight can finish past a
+   deadline. Use `python -m src.github_memberships_cli --team <misty-team-uuid>`
+   from the team-tracking service directory for a manual pass using the same
+   approval, locks and bounds.
+3. With an administrator key, inspect the mapping and obtain a
+   [membership preview](GITHUB-TEAMS.md#membership-preview-and-managed-writes).
+   Record the accountable organization owner, team IDs, roles, removals, and
+   pending invitations in the rollout issue. To allow writes, submit that
+   preview's plan and any reviewed protected IDs to `/enable`. The cron only
+   visits enabled active mappings.
+
+Check status at the base membership route. A `success` means the actionable
+changes matched the provider after the pass. Pending invitations and
+unresolved people are counted separately. A `partial` report includes remaining
+drift, static failure codes with affected numeric GitHub IDs, or an outstanding
+provider confirmation. `failed` means the run could not obtain or apply a valid
+plan. `running` records a started pass and can persist after an interrupted
+process. The next pass reads both sides before any retry. Rate limits end the
+current cron pass without sleeping or retrying inside it. A later scheduled
+run checks recovery. Unmanaged invitations require review in GitHub.
+
+Use the existing Railway log alerts or a cron monitor for a missing finish
+event or nonzero exit. Alert on `github_membership_finish` with
+`outcome=incomplete` and inspect `github_membership_team` for the affected team.
+Check an enabled team's status when its last attempt or success is older than
+two expected run intervals. Review drift and follow up on repeated per-member
+failures. The runner logs team UUIDs, counts and fixed status codes.
+
+To stop writes, pause the team and confirm `enabled:false`. If a run is busy,
+wait for it to finish and retry. For a connector credential outage or broad
+incident, also disable the cron or revoke its connector write scope. An
+in-flight GitHub request can still take effect. Inspect the current preview
+after service recovery and renew approval before resuming a paused team. To
+roll back the service, disable the runner first. Downgrading 017 discards
+approval and run history, so a future upgrade requires fresh review. Local
+eligibility stays tied to active membership and current verified links while
+the runner is paused or the provider is unavailable.
+
+### Disposable staging exercise
+
+1. Use a disposable flat GitHub team and Misty mapping with no repository
+   grants, one consenting verified organization member, and a GitHub
+   maintainer. Record the team's IDs and unrelated team memberships.
+2. Preview with writes disabled. Verify the linked person is an addition
+   and the maintainer is protected. Check the connector's audit for zero
+   membership mutations. Enable from the reviewed plan and run the cron once.
+   Confirm GitHub shows an active ordinary member and the report has zero
+   actionable drift. Run it again and verify there are no new writes.
+3. Pause the team and end the Misty membership. Check that the authorization
+   route denies immediately while the GitHub membership is still present.
+   Preview again, check the proposed removal, approve it, and run the cron.
+   Confirm only the disposable GitHub team's ordinary membership was removed.
+4. Pause before rotating the staging App private key. Verify a credential
+   failure leaves the preview incomplete and preserves GitHub state. Restore
+   the key, fetch a fresh preview, approve it, and verify a successful pass.
+   To exercise drift, remove an intended ordinary GitHub team member or add
+   an unintended organization member directly and verify the next enabled
+   run restores the reviewed policy.
+5. Pause and deactivate the disposable mapping. Confirm status shows it
+   disabled, authorization denies and other memberships are unchanged.
+   Record the exercise in the rollout issue before enabling real teams.

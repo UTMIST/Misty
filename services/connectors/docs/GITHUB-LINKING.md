@@ -190,3 +190,8 @@ Revoke or reconcile affected links before re-enabling.
 
 Recreate disposable previews that applied the earlier GitHub migration IDs
 before using this chain.
+
+The authenticated `POST /github/oauth/status` response for a linked account
+includes its `generation` UUID. Team-tracking compares it with the current
+verified directory generation and numeric GitHub ID before treating it as
+eligible for membership reconciliation.

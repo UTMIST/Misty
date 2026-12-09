@@ -677,3 +677,15 @@ and stable organization ID before enabling management. See the
 The private collector reads environment logs by service UUID. Configure its
 viewer credential, checkpoints and expiry separately from the application.
 [Collection runbook](OBSERVABILITY-COLLECTION.md)
+
+## GitHub membership reconciliation
+
+Use one separate `github-membership-sync` Railway cron service pointed at
+`/services/team-tracking/railway.github-memberships.json` and the same
+team-tracking image. The repository config schedules staging every ten
+minutes and disables the cron in production and PR previews. Use the
+stage's direct directory database connection and a dedicated connector key
+with membership write scope. Apply directory migration 017 on the API
+deployment first. See the
+[connector App setup](../services/connectors/docs/DEPLOYMENT.md#github-team-membership-sync)
+and [directory rollout and recovery](../services/team-tracking/docs/DEPLOYMENT.md#github-team-membership-sync).

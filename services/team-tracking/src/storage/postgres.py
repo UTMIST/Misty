@@ -1,6 +1,7 @@
 from contracts.github_identity import VerifiedGitHubIdentity
 from src.storage.schema import retired_github_generations, verified_github_identities
 from contracts.github import GitHubTeamMapping
+from contracts.github_memberships import DirectoryMember, MembershipSyncState
 from src.storage.schema import team_github_mappings
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -45,6 +46,7 @@ from src.storage.schema import (
     providers,
     role_kinds,
     team_google_groups,
+    team_github_membership_sync,
     team_memberships,
     teams,
 )
@@ -871,6 +873,110 @@ class PostgresStorageAdapter:
                 )
         except Exception:
             pass  # best-effort; DB blips must not fail the auth path
+
+    def github_membership_roster(self, team_id, *, as_of, limit, person_id=None):
+        members = (
+            select(team_memberships.c.person_id)
+            .join(people)
+            .join(teams, team_memberships.c.team_id == teams.c.id)
+            .where(
+                team_memberships.c.team_id == team_id,
+                teams.c.active.is_(True),
+                people.c.active.is_(True),
+                team_memberships.c.started_at <= as_of,
+                or_(team_memberships.c.ended_at.is_(None), team_memberships.c.ended_at > as_of),
+            )
+        )
+        if person_id is not None:
+            members = members.where(team_memberships.c.person_id == person_id)
+        members = members.distinct().order_by(team_memberships.c.person_id).limit(limit).subquery()
+        links = verified_github_identities
+        discord = (
+            select(
+                person_identifiers.c.person_id,
+                func.min(person_identifiers.c.external_id).label("discord_id"),
+            )
+            .where(person_identifiers.c.provider == "discord")
+            .where(person_identifiers.c.person_id.in_(select(members.c.person_id)))
+            .group_by(person_identifiers.c.person_id)
+            .having(func.count() == 1)
+            .subquery()
+        )
+        stmt = (
+            select(
+                members.c.person_id,
+                links.c.github_id,
+                links.c.login,
+                links.c.generation,
+                discord.c.discord_id,
+            )
+            .outerjoin(
+                links,
+                and_(links.c.person_id == members.c.person_id, links.c.github_id.is_not(None)),
+            )
+            .outerjoin(discord, discord.c.person_id == members.c.person_id)
+            .order_by(members.c.person_id)
+        )
+        with self._engine.connect() as conn:
+            return [DirectoryMember(**row) for row in conn.execute(stmt).mappings()]
+
+    @contextmanager
+    def try_lock_github_membership(self, team_id):
+        key = func.hashtextextended(f"github-memberships:{team_id}", 0)
+        with self._engine.connect() as conn:
+            acquired = conn.execute(select(func.pg_try_advisory_lock(key))).scalar_one()
+            conn.commit()
+            try:
+                yield acquired
+            finally:
+                if acquired:
+                    conn.execute(select(func.pg_advisory_unlock(key)))
+                    conn.commit()
+
+    def get_github_membership_sync(self, team_id):
+        table = team_github_membership_sync
+        with self._engine.connect() as conn:
+            row = conn.execute(select(table).where(table.c.team_id == team_id)).mappings().first()
+        return MembershipSyncState(**row) if row else MembershipSyncState(team_id=team_id)
+
+    def save_github_membership_sync(self, state, *, actor):
+        table = team_github_membership_sync
+        values = state.model_dump(exclude={"team_id", "updated_by"})
+        values["updated_by"] = actor
+        values["reviewed_fingerprint"] = state.reviewed_fingerprint
+        values["first_write"] = state.first_write.model_dump() if state.first_write else None
+        stmt = pg_insert(table).values(team_id=state.team_id, **values)
+        try:
+            with self._engine.begin() as conn:
+                row = (
+                    conn.execute(
+                        stmt.on_conflict_do_update(
+                            index_elements=[table.c.team_id], set_=values
+                        ).returning(table)
+                    )
+                    .mappings()
+                    .one()
+                )
+        except IntegrityError:
+            raise ValueError("mapping not found") from None
+        return MembershipSyncState(**row)
+
+    def list_due_github_membership_sync(self, *, limit):
+        table = team_github_membership_sync
+        stmt = (
+            select(table.c.team_id)
+            .join(team_github_mappings, table.c.team_id == team_github_mappings.c.team_id)
+            .join(teams, teams.c.id == table.c.team_id)
+            .where(
+                table.c.enabled.is_(True),
+                team_github_mappings.c.status == "active",
+                teams.c.active.is_(True),
+            )
+            .order_by(table.c.last_attempt_at.asc().nulls_first(), table.c.team_id)
+            .limit(limit)
+        )
+        with self._engine.connect() as conn:
+            return list(conn.execute(stmt).scalars())
 
     def get_github_mapping(self, team_id):
         with self._engine.connect() as conn:

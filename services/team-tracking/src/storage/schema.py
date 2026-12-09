@@ -221,6 +221,24 @@ team_github_mappings = Table(
 )
 
 
+team_github_membership_sync = Table(
+    "team_github_membership_sync",
+    metadata,
+    Column(
+        "team_id", UUID(as_uuid=True), ForeignKey("team_github_mappings.team_id"), primary_key=True
+    ),
+    Column("enabled", Boolean, nullable=False),
+    Column("version", Integer, nullable=False),
+    Column("reviewed_fingerprint", Text),
+    Column("first_write", JSONB),
+    Column("protected_github_ids", JSONB, nullable=False, server_default=text("'[]'::jsonb")),
+    Column("last_attempt_at", DateTime(timezone=True)),
+    Column("last_success_at", DateTime(timezone=True)),
+    Column("run", JSONB),
+    Column("updated_by", Text, nullable=False),
+)
+
+
 verified_github_identities = Table(
     "verified_github_identities",
     metadata,

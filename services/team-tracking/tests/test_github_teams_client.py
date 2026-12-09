@@ -72,3 +72,35 @@ def test_invalid_connector_success_is_not_a_retry_or_a_mapping(status, body):
         client.provision(uuid4(), organization_id=123, attempt_id=uuid4(), reconcile_only=False)
     assert not error.value.retryable
     assert len(requests) == 1
+
+
+def test_membership_link_requires_matching_current_generation():
+    from contracts.github_memberships import DirectoryMember
+    from src.providers.github_teams import HttpGitHubMembershipsClient
+
+    generation = uuid4()
+    report = {
+        "status": "linked",
+        "github_id": 44,
+        "login": "current",
+        "generation": str(generation),
+    }
+    member = DirectoryMember(
+        person_id=uuid4(), github_id=44, login="current", generation=generation, discord_id="566"
+    )
+
+    def handle(request):
+        assert request.url.path == "/github/oauth/status"
+        return httpx.Response(200, json=report)
+
+    client = HttpGitHubMembershipsClient(
+        url="https://connector.example",
+        key="fake",
+        client=httpx.Client(transport=httpx.MockTransport(handle)),
+    )
+    assert client.linked(member)
+    report["generation"] = str(uuid4())
+    assert not client.linked(member)
+    del report["generation"]
+    with pytest.raises(GitHubProviderError, match="invalid_link_status"):
+        client.linked(member)

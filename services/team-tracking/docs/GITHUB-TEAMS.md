@@ -43,15 +43,15 @@ record that ID if the original response was lost.
 
 Before setting `adoption_reviewed:true`, an organization owner must review the
 actual GitHub team's members, maintainers, nesting, repository grants and IdP
-management. Existing members/maintainers are preserved untouched. There are no
-membership-write or permission-write operations in this change. Nested teams
+management. Adoption leaves existing membership untouched and creates a
+read-only mapping. Nested teams
 (parent or child) and observed IdP-group mappings are rejected; an IdP-managed
 team must not be adopted. An unavailable Enterprise team-sync feature can return
 404, so owner review is required even when the API cannot report IdP mappings.
 Outside collaborators are not converted to organization members or automatically
 added to teams. Adoption does not enroll repositories or change Discord access.
-Any future membership writer must independently recheck these restrictions and
-explicitly approve its reconciliation policy before it is enabled.
+Membership synchronization requires its own reviewed preview and explicit
+enablement. The writer rechecks team eligibility during every run.
 
 ## Uncertain operations and recovery
 
@@ -95,3 +95,79 @@ GitHub requires write permission even for [that GET endpoint](https://docs.githu
 The deployment credential owner must rotate the installation token.
 Disable by revoking the dedicated consumer/admin keys; existing GitHub teams
 and membership are preserved. No production changes are made by these tests.
+
+## Membership preview and managed writes
+
+Use these routes under `/teams/{uuid}/github-team/memberships`. Use the Misty
+team UUID and authenticate every request with `X-API-Key`.
+
+| Method and suffix | Scope | Result |
+|---|---|---|
+| GET | `github-memberships:read` | Effective enablement, last attempt, last success, and most recent reconciliation report |
+| GET `/preview` | `github-memberships:read` | Adds, removals, unchanged and protected members with roles, pending invitations, unresolved directory people, and an approval plan when complete |
+| POST `/enable` | `github-memberships:manage` | Enable scheduled reconciliation using `{"plan":"<preview.plan>","protected_github_ids":[]}`. Uses current state and performs zero GitHub membership writes. |
+| POST `/pause` | `github-memberships:manage` | Disable writes and invalidate older approval plans. An active reconciliation returns `409 sync_busy`; retry after the run ends. |
+| GET `/authorization/{person_id}` | `github-memberships:authorize` | Current local eligibility for a Misty-derived GitHub team grant |
+
+The preview and authorization responses use `Cache-Control: no-store`. An
+incomplete preview returns `complete:false`, a static `error` code and no plan or
+action lists. The approval plan binds the mapping version, control version,
+current directory roster and verified generations, GitHub roster and roles,
+pending invitations, the proposed protected IDs, and applicable organization
+membership. The approval plan expires five minutes after it is issued.
+Changed evidence returns `409 stale_plan` during enablement. If the evidence
+has changed by the first scheduled run, reconciliation pauses the team with
+`reviewed_plan_changed`. Read a fresh preview and enable it again.
+If the runner stops during its first write, it keeps the approval and the
+expected result of that write. On restart it can retry an unchanged plan or
+continue after confirming that only the expected change occurred. Other changes
+pause the team for a new review.
+
+Add one `protected_github_ids` query parameter per numeric account ID to preview
+preserving manually managed ordinary members. Send the same IDs with the plan
+to `/enable`. Enabled teams default to their approved protected IDs in previews.
+When re-enabling a paused team, include the IDs again to keep those protections.
+
+### Reconciliation policy
+
+- Desired membership comes from current directory memberships on active teams
+  with active people. A GitHub account must have a verified directory identity
+  and a fresh connector status for the same numeric account and link
+  generation. An unresolved link is shown on the preview. When an active
+  member still has a directory identity during relinking, its matching
+  provider account is protected until the link resolves or is removed.
+- Adds use the ordinary GitHub `member` role and require current membership in
+  the GitHub organization. Outside collaborators and pending organization
+  members are ineligible. Misty team administrators receive no automatic
+  GitHub role elevation.
+- The reviewed policy preserves all maintainers, operator-protected accounts,
+  and pending invitations. The preview reports the reason for each protected
+  member. Other ordinary GitHub team members outside the desired roster are
+  candidates for removal, including manual additions and members who unlink.
+  An invitation with no GitHub login is reported by invitation ID and role.
+  Invitations are excluded from active membership.
+- All changes target the mapped team by stable organization and team IDs.
+  Organization membership, repository permissions, and membership in other
+  teams are untouched. A mapping deactivation or team retirement stops
+  reconciliation and invalidates local eligibility. It preserves the remote
+  team and its memberships for the GitHub owner to review.
+- An incomplete, inconsistent, nested, or IdP-managed provider roster cannot
+  authorize writes. Connectors compares the current complete provider
+  revision before each mutation, checks the target account and role, and
+  performs a single GitHub write. Team-tracking rechecks live directory state
+  before each call and confirms the expected result before processing more
+  changes. GitHub's API has no conditional membership mutation. Changes
+  concurrent with a request already in flight are checked on its return and
+  are reconciled from a fresh observation on the next run.
+
+The authorization route checks current local state and verifies the link
+before returning the numeric IDs, mapping version and link generation. Ended
+membership, inactive person, retired team or mapping, and unlink deny the
+local path immediately. A GitHub removal outage cannot carry local eligibility
+forward. Consumers must call this endpoint for each authorization decision
+alongside fresh GitHub membership and repository-grant checks. The response
+does not establish private-repository access. Private grants and Discord
+channel access are tracked by [#409](https://github.com/UTMIST/Misty/issues/409).
+
+See [deployment and recovery](DEPLOYMENT.md#github-team-membership-sync) for the
+scheduled runner, status interpretation, and staging exercise.
