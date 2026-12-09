@@ -104,7 +104,7 @@ def test_dev_spoof_reject_log_includes_injected_fields(caplog):
     import logging
 
     store = _Store()
-    key = store.add("playground", ["dev:spoof", "people:read"])
+    key = store.add("spoof", ["dev:spoof", "people:read"])
     deps = build_auth(
         lambda: store,
         envelope="tt_",
@@ -130,7 +130,7 @@ def test_dev_spoof_reject_log_includes_injected_fields(caplog):
     assert parsed["event"] == "dev_spoof_key_rejected"
     assert parsed["scope"] == "dev:spoof"
     assert parsed["tt_env"] == "production"
-    assert parsed["key_name"] == "playground"
+    assert parsed["key_name"] == "spoof"
 
 
 def _app_with_actor(store, **kw):

@@ -1,9 +1,10 @@
-# Discord PR previews
+# Misty Dev
 
-`dev` is one persistent Railway environment with a dedicated Discord
-application. Selecting a PR deploys that commit into the environment. The bot's
-identity, invite, and test server stay the same. Its gateway, recording, and
-command handlers all run the selected PR's code, including the meeting backend.
+Misty Dev replaces the local web playground for testing bot changes. It runs in
+the persistent Railway `dev` environment with its own Discord application and
+shares the Misty Staging databases. Deployments can run code from different
+branches. The PR selector deploys one PR's exact head commit at a time, including
+its backend services. The bot identity, invite and test server stay the same.
 
 There is no event mux, worker protocol, `/use` command, or public event endpoint.
 All communication between the preview services stays on Railway's private
@@ -30,14 +31,11 @@ compatibility, not the correctness of arbitrary changes inside that file.
    it yet. Remove the copied `DISCORD_TOKEN`, `DISCORD_CLIENT_ID`, and
    `DISCORD_GUILD_ID` from this environment's bot service before deployment.
    Do not make `dev` the base for automatic PR environments.
-3. Give all four database services — `team-tracking`, `documentation-system`,
-   `verification`, and `gateway` — their own Neon development branches. Replace
-   every `DATABASE_URL` **before deploying or running any migrations**; the
-   selector deploys gateway too, and its pre-deploy step runs migrations.
-   Follow [the deployment runbook](RAILWAY-DEPLOYMENT.md) for service settings
-   and key provisioning. Keep backend URLs as same-environment Railway
-   references. Use development email/provider settings appropriate to your
-   tests; copying Railway config does not sandbox external providers.
+3. Point `team-tracking`, `documentation-system`, `verification`, and `gateway`
+   at their corresponding Misty Staging databases. Keep backend URLs pinned to
+   services in `dev` and set scoped keys for those callers. Follow the
+   [deployment runbook](RAILWAY-DEPLOYMENT.md) for service settings and key
+   provisioning. Use email and provider settings appropriate to development tests.
 4. Keep the services connected to the `UTMIST/Misty` repository, but disable
    automatic GitHub deployments for **every service in `dev`**. The
    selector refuses environments with deployment triggers. All preview
@@ -64,7 +62,7 @@ compatibility, not the correctness of arbitrary changes inside that file.
    | `DISCORD_TOKEN_DEV` | New dev bot's token; enter it in the variable editor, never in chat or Git. Seal it after entry. |
    | `DISCORD_CLIENT_ID_DEV` | New dev application's ID. |
    | `DISCORD_GUILD_ID_DEV` | Dedicated test server ID. |
-   | `ENABLE_DISCORD` / `ENABLE_WEB` | `true` / `false`. |
+   | `ENABLE_DISCORD` | `true`. |
 
    Set the existing backend URL/key variables using the deployment runbook,
    including `MEETING_BASE_URL` and `MEETING_API_KEY` for recording tests.
@@ -84,8 +82,8 @@ compatibility, not the correctness of arbitrary changes inside that file.
    dev server. The environment needs no public domain.
 
 Only trusted same-repository PRs targeting `staging` are accepted by the
-selector. Their code runs with the preview's credentials. This is a development
-deployment, not a sandbox for untrusted code.
+selector. Their code runs with Misty Dev's credentials and can write to the
+shared Misty Staging databases.
 
 ## Select a PR
 
@@ -228,10 +226,11 @@ deployment status; the bot's readiness endpoint checks its gateway connection.
   cause before rerunning the command. Deployment conflicts name the service
   and its expected and observed deployment IDs so an actual replacement can
   be distinguished from a missing pointer.
-- Database contents persist across PR selections. The command does not reset
-  databases or reverse migrations. Before switching between incompatible
-  schemas, provision fresh development branches and update the preview URLs
-  and scoped keys using the deployment runbook.
+- Database contents persist across branch switches. Writes and pre-deploy
+  migrations in Misty Dev can affect Misty Staging immediately. Use test records
+  and deploy branches compatible with both the current shared schema and the
+  services running in staging. Use disposable databases for incompatible
+  migrations or destructive tests.
 - To take the preview offline, remove the active deployment of the bot in the
   **`dev` environment**. The environment and Discord identity remain for
   the next selection.
@@ -243,18 +242,14 @@ registration. Local development and the exact names `staging` and `production`
 retain their existing behavior. Only `dev` with the configured literal
 environment ID can use the preview credentials. All other Railway environments
 keep Discord disabled regardless of copied enable flags or credentials.
-The environment guard applies to Discord only: `ENABLE_WEB=true` still starts
-the existing playground with its required backend configuration and `dev:spoof`
-scope check. In that case, liveness starts only after the web server starts;
-a failed playground boot cannot leave a healthy idle process behind.
+Idle bot processes start the liveness listener without loading backend credentials.
 
 Disabled Discord returns **503** from `/health/ready`. This includes automatic
 PR copies and misspellings such as `prod` or `Production`: they must not appear
 healthy while disconnected. Railway's documented
 [runtime variables](https://docs.railway.com/variables/reference) do not expose
 whether the environment is ephemeral, so the bot does not infer a healthy idle
-mode from a PR-name pattern. There is no idle CLI flag. The persistent `dev`
-slot is the supported path for Discord previews.
+mode from a PR-name pattern. Use Misty Dev for Discord previews.
 
 For automatic PR copies, `railway.json` uses an
 [`environments.pr` override](https://docs.railway.com/config-as-code/reference#pr-environment-overrides)
@@ -282,8 +277,8 @@ Offline tests cover environment ownership, copied credentials and flags,
 registration suppression, PR liveness and unavailable persistent readiness,
 the stop-before-deploy sequence, stale history exclusion, paginated shutdown
 tracking behind failed builds, crash loops, scoped-token target selection,
-already-stopped crashes, manual removal, first deployment, playground boot and
-its scope guard, source compatibility and service inventory, sleeping
+already-stopped crashes, manual removal, first deployment,
+source compatibility and service inventory, sleeping
 backends, backend failures after initial success, CLI diagnostics, argument
 validation, confirmation races, cold builds,
 polling backoff, timeouts, competing deployments,

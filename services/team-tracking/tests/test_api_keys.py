@@ -79,7 +79,7 @@ def test_self_403_for_dev_spoof_key_against_production(client, adapter, monkeypa
 
     get_settings.cache_clear()
     try:
-        plaintext = _issue(adapter, "playground", ["dev:spoof"])
+        plaintext = _issue(adapter, "spoof", ["dev:spoof"])
         resp = client.get("/api-keys/self", headers={"X-API-Key": plaintext})
         assert resp.status_code == 403
     finally:

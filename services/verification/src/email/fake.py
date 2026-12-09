@@ -11,7 +11,7 @@ class SentMessage:
 
 @dataclass
 class FakeSender:
-    """Captures emails in memory instead of sending. Used in tests + playground."""
+    """Captures emails in memory instead of sending. Used in local development and tests."""
 
     sent: list[SentMessage] = field(default_factory=list)
 
@@ -19,7 +19,7 @@ class FakeSender:
         self.sent.append(SentMessage(to=to, subject=subject, body=body))
 
     def last_code(self) -> str | None:
-        """Test/playground convenience: pull the 6-digit code from the last body."""
+        """Test helper: pull the 6-digit code from the last body."""
         if not self.sent:
             return None
         m = re.search(r"\b(\d{6})\b", self.sent[-1].body)

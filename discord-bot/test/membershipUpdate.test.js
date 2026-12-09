@@ -356,7 +356,6 @@ for (const accessLevel of ['member', 'admin', 'superuser']) {
     f.ctx.directory.getPersonByDiscordId = async (id) => (id === '111' ? f.actor : f.person);
     const result = await dispatch(
       {
-        surface: 'discord',
         commandName: 'team',
         subcommand: 'update',
         discordUserId: '111',

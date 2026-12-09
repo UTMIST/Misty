@@ -24,7 +24,7 @@ uv run pytest          # no Docker, no network, no AWS credentials
 
 No `ffmpeg` binary is needed — PyAV bundles its own libraries. No database, no Docker.
 
-To exercise a **real** recording you need AWS Transcribe credentials, a running `llm` on 8002, and the real Discord surface (`npm start` in `discord-bot` — the playground has no voice equivalent).
+To exercise a **real** recording you need AWS Transcribe credentials, a running `llm` on 8002, and a connected Discord bot. Start one locally with `npm start` in `discord-bot` or use [Misty Dev](../../../docs/pr-previews.md).
 
 ## Walkthrough: change the WebSocket protocol
 

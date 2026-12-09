@@ -129,7 +129,7 @@ codes, and recovers interrupted refreshes without reusing consumed tokens.
 Directory cleanup is conditional on a UUID generation in both adapters; migration
 015 adds the fence with a legacy default. Signed revocation deliveries are
 deduplicated and validate the current grant before invalidating it. Remote unlink
-uncertainty is surfaced privately. Both web entry points use a fake linking client.
+uncertainty is surfaced privately.
 
 Changed-file rationale for this follow-up:
 
@@ -139,8 +139,8 @@ Changed-file rationale for this follow-up:
 - Directory identity/storage contracts, schema, migration 015, identity router,
   both storage adapters and the shared adapter assertions carry and enforce the
   generation fence; the shared assertions run against in-memory and PostgreSQL.
-- Bot command, web server, new preview client and GitHub tests isolate persona
-  selection from real linking and explain remote revocation uncertainty.
+- The bot command and GitHub tests cover private replies for uncertain remote
+  revocation.
 - This audit, the connector linking runbook, bot README/contributing guide,
   Railway deployment guide and AGENTS.md document the changed contracts,
   operational recovery and coordinated migration rollout.

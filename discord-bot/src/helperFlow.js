@@ -63,22 +63,9 @@ export async function resolveHelperCaller(appContext, discordUserId, observe = (
 }
 
 /**
- * Answer an attributed helper transcript. With no `destination` (or when the
- * tool loop is disabled/unconfigured, or the context can't retrieve) this is the
- * original text-only path. When the destination supplies a retrievable context
- * and tools are enabled, it runs the authorized tool-execution loop (#71) and
- * maps its outcome to a reply.
- *
- * @param destination {kind:'person'} for a DM, or
- *   {kind:'channel', guildId, channelId} for a shared channel. Omit for the
- *   text-only path (backward compatible).
+ * Prepare a reply and any final access check the Discord adapter needs before sending.
+ * The destination scopes retrieval to the requester's DM or the configured channel.
  */
-export async function answerHelperTurns(appContext, turns, principal, destination, request) {
-  const reply = await prepareHelperReply(appContext, turns, principal, destination, request);
-  return reply.content;
-}
-
-/** Prepare a reply with a final access check for adapters that send it later. */
 export async function prepareHelperReply(
   appContext,
   turns,

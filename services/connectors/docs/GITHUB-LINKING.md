@@ -169,15 +169,7 @@ Test only with fake GitHub/directory responses. In staging, manually verify
 connect, same-account reconnect, login rename, duplicate-account denial, unlink,
 revocation and disabled handling before enabling any membership automation.
 
-## Playground and upgrade safety
-
-Both web entry points use an in-memory GitHub simulation, even if real connector
-settings are present. They never call the real linking client: `actingAs` is a
-persona selector, not authenticated ownership. Real linking is available only
-through Discord's authenticated requester. A future authenticated web surface
-must derive its requester from a verified server session before real linking can
-be enabled. Playground reset clears its simulated links; no GitHub settings or
-credentials are needed for it.
+## Upgrade safety
 
 For upgrades, stop linking and all old connector workers first, back up the
 vault/directory, apply migrations through 016, and deploy the generation-aware directory

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { answerHelperTurns, prepareHelperReply, WITHHELD_ANSWER } from '../src/helperFlow.js';
+import { prepareHelperReply, WITHHELD_ANSWER } from '../src/helperFlow.js';
 import { createHelperService } from '../src/services/helperService.js';
 import { createToolExecutor, OUTCOME } from '../src/toolExecutor.js';
 import { createDocClient } from '../src/clients/docClient.js';
@@ -68,7 +68,7 @@ for (const enabled of [true, false]) {
       },
     );
     ctx.helperToolsEnabled = enabled;
-    await answerHelperTurns(
+    await prepareHelperReply(
       ctx,
       [user('Read the document'), { role: 'assistant', text: hit.text }, user('Tell me more')],
       principal,
@@ -108,7 +108,12 @@ for (const destination of [channel, { kind: 'person' }]) {
           },
         },
       );
-      const result = await answerHelperTurns(ctx, [user('Read')], principal, destination);
+      const { content: result } = await prepareHelperReply(
+        ctx,
+        [user('Read')],
+        principal,
+        destination,
+      );
       assert.equal(calls, 2);
       assert.equal(result, WITHHELD_ANSWER);
     });
@@ -129,7 +134,10 @@ test('revocation after a tool read prevents sending its content to another model
       searchDocs: async () => (reads++ === 0 ? [hit] : []),
     },
   );
-  assert.equal(await answerHelperTurns(ctx, [user('Read')], principal, channel), WITHHELD_ANSWER);
+  assert.equal(
+    (await prepareHelperReply(ctx, [user('Read')], principal, channel)).content,
+    WITHHELD_ANSWER,
+  );
   assert.equal(calls, 1);
 });
 
@@ -154,7 +162,7 @@ test('DM direct-document reads are reauthorized before publication', async () =>
     },
   );
   assert.equal(
-    await answerHelperTurns(ctx, [user('Open doc-1')], principal, { kind: 'person' }),
+    (await prepareHelperReply(ctx, [user('Open doc-1')], principal, { kind: 'person' })).content,
     WITHHELD_ANSWER,
   );
 });
@@ -172,7 +180,7 @@ test('private direct-ID follow-up cannot read a document into a channel', async 
     { getDoc: async () => assert.fail('no person read may run for a channel') },
   );
   assert.equal(
-    await answerHelperTurns(ctx, [user('Open doc-1')], principal, channel),
+    (await prepareHelperReply(ctx, [user('Open doc-1')], principal, channel)).content,
     'Open it in a DM.',
   );
 });
@@ -408,7 +416,7 @@ test('production context wiring enforces the guard through the HTTP clients', as
     verificationApiKey: 'test',
     helperToolsEnabled: true,
   });
-  const result = await answerHelperTurns(ctx, [user('Read')], principal, channel, {
+  const { content: result } = await prepareHelperReply(ctx, [user('Read')], principal, channel, {
     discordUserId: 'requester',
   });
   assert.equal(result, WITHHELD_ANSWER);
@@ -467,7 +475,10 @@ test('sharing a lookup in one check pass still verifies every earlier fingerprin
       },
     },
   );
-  assert.equal(await answerHelperTurns(ctx, [user('Read')], principal, channel), WITHHELD_ANSWER);
+  assert.equal(
+    (await prepareHelperReply(ctx, [user('Read')], principal, channel)).content,
+    WITHHELD_ANSWER,
+  );
   assert.equal(chats, 2); // neither version is replayed after the change
   assert.equal(searches, 4);
 });

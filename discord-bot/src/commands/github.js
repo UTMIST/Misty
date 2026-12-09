@@ -43,12 +43,6 @@ export default defineCommand({
         discordUserId,
         ...(action === 'confirm' ? [options.code] : []),
       );
-      if (result.preview) {
-        return {
-          content: `Playground simulation: ${result.status}. No GitHub account was accessed. Use confirm with any code to preview linking.`,
-          ephemeral: true,
-        };
-      }
       if (result.remote_revocation === 'pending') {
         return {
           content:
