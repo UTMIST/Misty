@@ -54,7 +54,7 @@ uv sync --extra dev
 uv run python -m alembic upgrade head
 
 # 4. Start the API server
-uv run uvicorn src.api.app:app --reload --port 8006
+uv run uvicorn src.api.app:app --no-proxy-headers --reload --port 8006
 ```
 
 > The repo is a single [uv workspace](https://docs.astral.sh/uv/concepts/workspaces/) (root `pyproject.toml` with `[tool.uv.workspace] members = ["services/*", "packages/*"]`, one root `uv.lock`). gateway depends on the shared `platform-auth` package (`[tool.uv.sources] platform-auth = { workspace = true }`) but the commands above are unchanged — `uv sync`, `uv run pytest`, `uv run python -m alembic` still work exactly as shown when run from this directory.
@@ -78,13 +78,14 @@ schema is at `http://localhost:8006/openapi.json`.
 | `MCP_ENABLED` | `false` by default; while off, `/mcp` is not mounted and answers `404`. See [the MCP endpoint](docs/ARCHITECTURE.md#mcp-endpoint). |
 | `DOC_BASE_URL` | documentation-system's private URL, used by the MCP document client; local default `http://localhost:8001`. |
 | `DOC_API_KEY` | A distinct `doc_` key scoped only `docs:read` and `act-as-user`, never `docs:read:all`; blank/dev values are refused outside local mode when MCP is enabled. |
-| `GATEWAY_PUBLIC_URL` | The gateway's public origin, without a path; local default `http://localhost:8006`. The MCP OAuth issuer is this URL and the protected resource is `<this URL>/mcp`. Must be `https` outside local when MCP is enabled. Never derived from the `Host` header. |
+| `GATEWAY_PUBLIC_URL` | Client-facing origin without a path (the relay hostname on Railway). Local default `http://localhost:8006`. The MCP OAuth issuer is this URL and the protected resource is `<this URL>/mcp`. Must be `https` outside local when MCP is enabled. Never derived from the `Host` header. |
 | `MCP_ACCESS_TOKEN_TTL_SECONDS` | MCP access-token lifetime; default 3600, range 60–86400. |
 | `MCP_SESSION_TTL_DAYS` | MCP session (and refresh-token) lifetime, fixed from sign-in; default 30, range 1–90. |
 | `MCP_REFRESH_GRACE_SECONDS` | Window after a rotation in which reusing the spent refresh token is refused without ending the session; default 10, range 0–300. Later reuse of any spent token revokes the session. |
 | `MCP_ALLOWED_CLIENTS` | JSON object mapping each allowlisted client ID metadata document URL to its pinned redirect URIs, on `http://localhost` or `http://127.0.0.1` only. Defaults to Claude Code only. The gateway never fetches the documents. See [MCP sign-in](docs/API.md#mcp-sign-in). |
 | `GATEWAY_ENV` | `local` / `staging` / `production`; determines the attested login issuer. In non-`local` envs, startup refuses to boot if `DIRECTORY_API_KEY` is blank or still the built-in dev default. |
-| `TRUST_PROXY_HEADERS` | Trust a single valid `X-Real-IP` supplied by an ingress that overwrites that header. **Set this to `true` behind Railway's public edge.** `X-Forwarded-For` is ignored. Missing/invalid/duplicate `X-Real-IP` falls back to the socket peer. Leave `false` for direct/private-network callers. |
+| `TRUST_PROXY_HEADERS` | Set `true` only with the [authenticated relay](docs/DEPLOYMENT.md#public-ingress). Local/private direct clients use the connection peer. |
+| `GATEWAY_INGRESS_SECRET` | Secret shared only with that relay. Required when proxy trust is enabled. Use a separate random value per environment. |
 
 **There is deliberately no `API_KEY`.** Every other service in this repo carries
 one to feed `platform_auth`'s env-bootstrap path, which authenticates you as a
@@ -185,8 +186,9 @@ Per-key limiting can't bound that — an attacker just varies the key — so
 something in front of auth has to. Its limit is loose on purpose; it is a
 floodgate, not a quota.
 
-With proxy trust enabled, client buckets use Railway's `X-Real-IP`, not a shared
-proxy hop from `X-Forwarded-For`; equivalent IPv6 spellings share a bucket.
+The flood guard and audit log use the same authenticated client address. The
+gateway ignores caller-supplied `X-Real-IP` and `X-Forwarded-For`. Direct private
+callers use the socket peer. Public Railway requests require a relay attestation.
 Health probes remain available after quota exhaustion. Readiness bounds database
 work with a short cache and one in-flight probe; see [health behavior](docs/API.md#health).
 
@@ -265,7 +267,7 @@ gateway/
 │   ├── mcp_server/login.py       MCP browser login page over #331's email login
 │   ├── storage/               StorageAdapter implementations (in-memory + Postgres) for keys, login challenges, and abuse counters
 │   ├── cli.py                 gateway-keys CLI (issue / list / revoke external keys)
-│   └── config.py               Settings (DATABASE_URL, DIRECTORY_*, GATEWAY_ENV, TRUST_PROXY_HEADERS)
+│   └── config.py               Settings (DATABASE_URL, DIRECTORY_*, GATEWAY_ENV, TRUST_PROXY_HEADERS, GATEWAY_INGRESS_SECRET)
 │
 ├── migrations/                Alembic — 001_api_keys
 ├── tests/                     pytest — auth, cli, config guards, directory client, health, rate limit, resolver, storage

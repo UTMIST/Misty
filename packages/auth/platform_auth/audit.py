@@ -28,6 +28,7 @@ _RESERVED_AUDIT_KEYS = frozenset(
         "key_name",
         "is_bootstrap",
         "remote",
+        "peer",
     }
 )
 
@@ -106,11 +107,8 @@ class AuditLogMiddleware(BaseHTTPMiddleware):
             duration_ms = int((time.monotonic() - start) * 1000)
             try:
                 auth_key = getattr(request.state, "auth_key", None)
-                remote = (
-                    request.headers.get("X-Real-IP")
-                    or (request.headers.get("X-Forwarded-For", "").split(",")[0].strip() or None)
-                    or (request.client.host if request.client else None)
-                )
+                peer = request.client.host if request.client else None
+                verified = getattr(request.state, "verified_client_ip", None)
                 entry = {
                     "ts": _now_iso(),
                     "request_id": request_id,
@@ -120,7 +118,8 @@ class AuditLogMiddleware(BaseHTTPMiddleware):
                     "duration_ms": duration_ms,
                     "key_name": auth_key.name if auth_key else None,
                     "is_bootstrap": auth_key.is_bootstrap if auth_key else False,
-                    "remote": remote,
+                    "remote": verified or peer,
+                    "peer": peer,
                 }
                 extra = getattr(request.state, "audit_extra", None)
                 cancelled = (

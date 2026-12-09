@@ -14,22 +14,29 @@ consumer to a particular person or team.
 There are no general person, membership, document, or database-query routes.
 External identity headers do not grant delegated user access to private services.
 
+## Ingress
+
+Public gateway requests go through the [authenticated ingress relay](DEPLOYMENT.md#public-ingress).
+An API request arriving over Railway's public edge without valid relay attestation
+returns 403. Consumers use their regular issued gateway key at the public hostname.
+
 ## MCP
 
 `/mcp` is the [Model Context Protocol](https://modelcontextprotocol.io)
-endpoint, using Streamable HTTP. It exists only when `MCP_ENABLED=true`;
-otherwise every method answers `404`. A request needs `Authorization: Bearer`
-with a live MCP access token issued for this gateway's `/mcp` in this
-environment; anything else answers `401` with `WWW-Authenticate: Bearer`. While
-sign-in is served, that header carries `resource_metadata` pointing at
-discovery. No tools exist yet (#442). Design and rollout:
+endpoint, using Streamable HTTP. When MCP is disabled, requests that pass the
+ingress check receive `404`. With `MCP_ENABLED=true`, requests need
+`Authorization: Bearer` with a live MCP access token issued for this gateway's
+`/mcp` in this environment. Missing or invalid tokens receive `401` with
+`WWW-Authenticate: Bearer`. When sign-in is enabled, that header carries
+`resource_metadata` pointing at discovery. No tools exist yet (#442). Design and rollout:
 [`docs/MISTY-MCP.md`](../../../docs/MISTY-MCP.md) and
 [architecture](ARCHITECTURE.md#mcp-sign-in-and-sessions).
 
 ### MCP sign-in
 
-Served only when both `MCP_ENABLED` and `EMAIL_LOGIN_ENABLED` are true;
-otherwise every route below answers `404`. `<origin>` is `GATEWAY_PUBLIC_URL`.
+These routes require both `MCP_ENABLED` and `EMAIL_LOGIN_ENABLED`. When
+either is disabled, requests that pass the ingress check receive `404`.
+`<origin>` is the client-facing `GATEWAY_PUBLIC_URL`.
 
 | Route | Purpose |
 |---|---|
@@ -61,10 +68,12 @@ Each form carries the ID of the sign-in it was shown for. One browser holds one
 pending sign-in, so starting a second replaces the cookie; a post from the
 older tab gets `409` and changes nothing. Reopening a spent `?request=` link
 shows the expired page and leaves a newer sign-in's cookie in place. The page
-shows nothing a visitor typed. It runs [email login](#email-login) under the app name `mcp` with
-the caller's IP from the same `X-Real-IP` rule as the edge limit, so the per-IP
-and per-mailbox limits are shared with other apps while the per-app budget is
-MCP's own, and a challenge started here cannot be confirmed through `/v1/auth`.
+shows nothing a visitor typed. It runs [email login](#email-login) under the
+app name `mcp`. The edge limit and browser login use the same address for
+quotas. The relay attests the client IP for forwarded requests, and direct
+connections use the socket peer. Per-IP and per-mailbox limits are shared
+across apps. MCP has its own per-app budget, and a challenge started here
+cannot be confirmed through `/v1/auth`.
 Members and non-members get the same "check your email" step; mail is sent after
 the response. After a correct code the browser is redirected to the client's
 loopback address with a single-use authorization code (60 seconds) and the
