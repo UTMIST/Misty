@@ -14,7 +14,7 @@ import {
   llmSafe as emailServiceLlmSafe,
 } from '../src/services/emailSubmissionService.js';
 import { createCommandTools } from '../src/commandTools.js';
-import { answerHelperTurns, WITHHELD_ANSWER } from '../src/helperFlow.js';
+import { prepareHelperReply, WITHHELD_ANSWER } from '../src/helperFlow.js';
 import { createHelperService } from '../src/services/helperService.js';
 import { createToolExecutor } from '../src/toolExecutor.js';
 import { buildToolRegistry } from '../src/toolRegistry.js';
@@ -394,7 +394,7 @@ test('helper retrieval cites forwarded email subject/date/quoted context and wit
   ];
 
   // 1. Authorized channel answer includes accessible Google Doc link + subject/date title.
-  const okAnswer = await answerHelperTurns(appCtx, turns, principal, {
+  const okReply = await prepareHelperReply(appCtx, turns, principal, {
     kind: 'channel',
     guildId: '100',
     channelId: '200',
@@ -403,18 +403,21 @@ test('helper retrieval cites forwarded email subject/date/quoted context and wit
     capturedSystem,
     /distinguish the verified\nforwarder note from untrusted quoted correspondence/,
   );
-  assert.match(okAnswer, /Sources:/);
-  assert.ok(okAnswer.includes('<https://docs.google.com/document/d/gdoc_email_1/edit>'));
-  assert.match(okAnswer, /Forwarded Email · 2026-11-27/);
+  assert.match(okReply.content, /Sources:/);
+  assert.ok(okReply.content.includes('<https://docs.google.com/document/d/gdoc_email_1/edit>'));
+  assert.match(okReply.content, /Forwarded Email · 2026-11-27/);
+  if (okReply.canPublish) {
+    assert.equal(await okReply.canPublish(), true);
+  }
 
   // 2. Mixed audience: unshared channel 999 gets empty search results -> no leaked evidence.
   modelCalls = 0;
-  const unsharedAnswer = await answerHelperTurns(appCtx, turns, principal, {
+  const unsharedReply = await prepareHelperReply(appCtx, turns, principal, {
     kind: 'channel',
     guildId: '100',
     channelId: '999',
   });
-  assert.equal(unsharedAnswer.includes('gdoc_email_1'), false);
+  assert.equal(unsharedReply.content.includes('gdoc_email_1'), false);
 
   // 3. Removal during generation fails revalidation before publication -> WITHHELD_ANSWER!
   modelCalls = 0;
@@ -436,100 +439,22 @@ test('helper retrieval cites forwarded email subject/date/quoted context and wit
       ]),
     }),
   };
-  const withheld = await answerHelperTurns(revokingApp, turns, principal, {
+  const withheldReply = await prepareHelperReply(revokingApp, turns, principal, {
     kind: 'channel',
     guildId: '100',
     channelId: '200',
   });
-  assert.equal(withheld, WITHHELD_ANSWER);
+  const blocked =
+    withheldReply.content === WITHHELD_ANSWER ||
+    (typeof withheldReply.canPublish === 'function' &&
+      (await withheldReply.canPublish()) === false);
+  assert.equal(blocked, true);
 
   // 4. Inaccessible/non-HTTP citation URLs are stripped safely by renderHelperAnswer.
   const renderedBadUrl = renderHelperAnswer('Answer body', [
     { doc_id: 'x', title: 'Bad link', url: 'javascript:alert(1)' },
   ]);
   assert.equal(renderedBadUrl, 'Answer body');
-});
-
-test('web playground isolates /email from real docClient before and after reset', async () => {
-  const { buildServer } = await import('../src/web/server.js');
-  let docClientTouched = false;
-  const realDocClient = {
-    listEmailSubmissions: async () => {
-      docClientTouched = true;
-      throw new Error('real docClient must never be called from web playground');
-    },
-    getEmailSubmission: async () => {
-      docClientTouched = true;
-      throw new Error('real docClient must never be called from web playground');
-    },
-    updateEmailSubmissionSharing: async () => {
-      docClientTouched = true;
-      throw new Error('real docClient must never be called from web playground');
-    },
-    removeEmailSubmission: async () => {
-      docClientTouched = true;
-      throw new Error('real docClient must never be called from web playground');
-    },
-  };
-  const directory = {
-    getPersonByDiscordId: async (discordId) => ({
-      id: PERSON_ID,
-      display_name: `Persona ${discordId}`,
-      active: true,
-      access_level: 'member',
-    }),
-    getTeamBySlug: async () => null,
-  };
-  const appContext = {
-    directory,
-    docClient: realDocClient,
-    emailSubmissionService: createEmailSubmissionService({ docClient: realDocClient, directory }),
-  };
-
-  let resets = 0;
-  const server = await buildServer({
-    commands,
-    appContext,
-    onReset: async () => {
-      resets += 1;
-    },
-  });
-  try {
-    const listResp = await server.inject({
-      method: 'POST',
-      url: '/api/commands/email/run',
-      payload: { subcommand: 'list', options: { page: '1' }, actingAs: '12345' },
-    });
-    assert.equal(listResp.statusCode, 200);
-    assert.match(listResp.json().content, /Playground Preview/);
-
-    const shareResp = await server.inject({
-      method: 'POST',
-      url: '/api/commands/email/run',
-      payload: {
-        subcommand: 'share',
-        options: { id: '00000000-0000-4000-8000-000000000001', team: 'sponsorship' },
-        actingAs: '12345',
-      },
-    });
-    assert.equal(shareResp.statusCode, 200);
-    assert.match(shareResp.json().content, /Updated sharing/);
-
-    const resetResp = await server.inject({ method: 'POST', url: '/api/reset' });
-    assert.equal(resetResp.statusCode, 200);
-    assert.equal(resets, 1);
-
-    const afterReset = await server.inject({
-      method: 'POST',
-      url: '/api/commands/email/run',
-      payload: { subcommand: 'list', options: {}, actingAs: '12345' },
-    });
-    assert.equal(afterReset.statusCode, 200);
-    assert.match(afterReset.json().content, /Private to you/);
-    assert.equal(docClientTouched, false);
-  } finally {
-    await server.close();
-  }
 });
 
 test('concurrent /email share and /email unshare cannot restore revoked access, and retired teams can be unshared', async () => {

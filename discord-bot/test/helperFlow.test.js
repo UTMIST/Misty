@@ -1,7 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  answerHelperTurns,
   prepareHelperReply,
   EMPTY_ANSWER,
   WITHHELD_ANSWER,
@@ -25,7 +24,7 @@ test('production tool wiring withholds destination-only callers before any provi
   ctx.llmClient.chat = async (args) => {
     modelCalls++;
     assert.equal(args.tools, undefined);
-    return { content: 'Text-only playground answer' };
+    return { content: 'Text-only helper answer' };
   };
   for (const destination of [
     { kind: 'person' },
@@ -36,7 +35,10 @@ test('production tool wiring withholds destination-only callers before any provi
     assert.equal(result.action, undefined);
   }
   assert.equal(modelCalls, 0);
-  assert.equal(await answerHelperTurns(ctx, turns, principal), 'Text-only playground answer');
+  assert.equal(
+    (await prepareHelperReply(ctx, turns, principal)).content,
+    'Text-only helper answer',
+  );
   assert.equal(modelCalls, 1);
 });
 
@@ -253,7 +255,7 @@ function appContext({ enabled = false, answer, run } = {}) {
 
 test('text-only path when tools are disabled (backward compatible, no destination)', async () => {
   const ctx = appContext({ enabled: false });
-  const out = await answerHelperTurns(ctx, turns, principal);
+  const { content: out } = await prepareHelperReply(ctx, turns, principal);
   assert.equal(out, 'text-only answer');
 });
 
@@ -266,7 +268,7 @@ test('text-only path when enabled but channel context is incomplete', async () =
       return { outcome: OUTCOME.ANSWER, content: 'x' };
     },
   });
-  const out = await answerHelperTurns(ctx, turns, principal, { kind: 'channel' }); // no ids
+  const { content: out } = await prepareHelperReply(ctx, turns, principal, { kind: 'channel' }); // no ids
   assert.equal(ran, false);
   assert.equal(out, 'text-only answer');
 });
@@ -280,7 +282,7 @@ test('person destination runs the tool loop with an onBehalfOf context', async (
       return { outcome: OUTCOME.ANSWER, content: 'tool answer' };
     },
   });
-  const out = await answerHelperTurns(ctx, turns, principal, { kind: 'person' });
+  const { content: out } = await prepareHelperReply(ctx, turns, principal, { kind: 'person' });
   assert.equal(out, 'tool answer');
   assert.deepEqual(seenContext, { onBehalfOf: 'person-1' });
 });
@@ -294,7 +296,7 @@ test('channel destination runs the tool loop with a guild+channel context', asyn
       return { outcome: OUTCOME.ANSWER, content: 'a' };
     },
   });
-  await answerHelperTurns(ctx, turns, principal, {
+  await prepareHelperReply(ctx, turns, principal, {
     kind: 'channel',
     guildId: '100',
     channelId: '200',
@@ -304,14 +306,14 @@ test('channel destination runs the tool loop with a guild+channel context', asyn
 
 test('EXHAUSTED maps to the could-not-complete message', async () => {
   const ctx = appContext({ enabled: true, run: async () => ({ outcome: OUTCOME.EXHAUSTED }) });
-  const out = await answerHelperTurns(ctx, turns, principal, { kind: 'person' });
+  const { content: out } = await prepareHelperReply(ctx, turns, principal, { kind: 'person' });
   assert.equal(out, COULDNT_COMPLETE);
 });
 
 test('EMPTY and WITHHELD map to distinct safe messages', async () => {
   for (const outcome of [OUTCOME.EMPTY, OUTCOME.WITHHELD]) {
     const ctx = appContext({ enabled: true, run: async () => ({ outcome }) });
-    const out = await answerHelperTurns(ctx, turns, principal, { kind: 'person' });
+    const { content: out } = await prepareHelperReply(ctx, turns, principal, { kind: 'person' });
     assert.equal(out, outcome === OUTCOME.WITHHELD ? WITHHELD_ANSWER : EMPTY_ANSWER);
   }
 });
@@ -323,6 +325,6 @@ test('a thrown executor error surfaces as LLM_UNAVAILABLE', async () => {
       throw new Error('kaboom');
     },
   });
-  const out = await answerHelperTurns(ctx, turns, principal, { kind: 'person' });
+  const { content: out } = await prepareHelperReply(ctx, turns, principal, { kind: 'person' });
   assert.equal(out, LLM_UNAVAILABLE);
 });

@@ -8,7 +8,7 @@ installing dependencies.
 
 ## Conventions you need to know first
 
-- **Commands are surface-neutral.** A command is a declarative definition plus a handler. The same handler serves both the real Discord surface and the browser playground — it never imports `discord.js` and never touches a Discord interaction object. Adapters translate.
+- **Commands are surface-neutral.** A command is a declarative definition plus a handler. Handlers receive command inputs from the Discord adapter and stay independent of `discord.js` and Discord interaction objects.
 - **`router.js` is the single Policy Enforcement Point.** Authenticate → authorize → dispatch, in one place. **Handlers never re-implement auth.** If you find yourself checking `access_level` inside a handler, use the declarative `auth` field instead.
 - **`commands/index.js` is the single source of truth for the command set.** It's consumed by both the router (dispatch) and `registerCommands.js` (Discord registration). Adding a command is one import plus one map entry.
 - **Auth policies fail closed.** `public` / `linked` / `admin` / `superuser`, evaluated in `auth/policy.js`. An unknown policy denies.
@@ -16,39 +16,17 @@ installing dependencies.
 - **Reply rendering lives in `src/messages/`, grouped by feature.** Commands import their renderers directly (for example, `messages/team.js`); keep them pure and surface-neutral. Discord interaction conversion, mentions, recording, and voice events live in `src/adapters/discord/` — see the [README architecture map](../README.md#architecture).
 - **Replies default to ephemeral.** Bot replies carry personal directory and team information. `ephemeral: false` is an explicit, deliberate choice.
 - **Service clients degrade, they don't crash.** Every backend call goes through a client (`clients/directoryClient.js`, `clients/docClient.js`, …) that normalizes failures. A directory outage produces "temporarily unavailable", not a stack trace in a channel.
-- **The bot hard-fails at boot on missing config.** `src/config.js` lists ten required env vars and exits with `Missing required env vars: …`. That's deliberate — see `startupGuard.js`.
+- **The bot hard-fails at boot on missing config.** `src/config.js` lists ten required env vars and exits with `Missing required env vars: …`.
 
 ## Local setup
 
-The playground is the recommended dev loop. No Discord token needed:
+Follow the README's [local startup guide](../README.md#complete-startup-from-cold)
+to run the bot against your own Discord application. `npm test` exercises
+commands and adapters offline.
 
-```bash
-cd discord-bot
-cp .env.example .env
-npm install
-npm run dev:web
-```
-
-Open `http://127.0.0.1:3001`, paste `100000000000000000` into "Acting as", pick a command, run it. `Ctrl+C` tears the whole stack down.
-
-`dev:web` is not free of infrastructure. It shells out to `docker compose up -d postgres` in `services/team-tracking` (so **Docker must be running**), clones a scratch `team_tracking_playground` database, and spawns its own team-tracking on **port 8001**.
-
-> ⚠️ Port **8001** is also `documentation-system`'s API port. Stop the catalog before running `npm run dev:web`.
-
-Voice capture for `/record` needs the real Discord surface (`npm start`). The
-playground's **Meetings → Preview meeting delivery** runs explicit/automatic stop,
-retry, failure and admin-only scenarios with in-memory collaborators. It does
-not capture audio or call Discord, Google or backend services. See
-[delivery verification](meeting-delivery.md#verification).
-
-For deployed PR recording tests, use the persistent
-[`dev` preview slot](../../docs/pr-previews.md). Its gateway and voice
-handlers run the selected PR directly. Railway PR copies skip Discord
-registration through an explicit no-op PR pre-deploy command, skip gateway
-login, and use a liveness health check. Direct registration in an unknown
-environment fails; never bypass the runtime environment guard to test a PR.
-
-Other modes: `npm run dev:web:plain` (web only, no scratch stack), `npm run dev:discord` (Discord only), `npm run dev` (both).
+For hosted branch testing, use [Misty Dev](../../docs/pr-previews.md). Its
+dedicated Discord application runs the selected code and shares Misty Staging's
+databases. Test voice recording and slash commands in the dev Discord server.
 
 ## Walkthrough: add a command
 
@@ -159,8 +137,8 @@ CI's `node-test` job runs `npm ci`, `npm test`, `npm run lint`, and
 
 ## Gotchas
 
-- **`DIRECTORY_API_KEY` must be issued against main (port 8000), not the playground.** A key issued against the scratch DB dies when that DB is wiped, and the symptom is "directory is temporarily unavailable". Verify with `curl http://localhost:8000/api-keys/self -H "X-API-Key: <key>"`.
-- **Mint directory keys with `uv --project services/team-tracking run team-tracking-keys …`.** A bare invocation can resolve documentation-system's CLI and mint a `doc_`-prefixed key that team-tracking rejects. The token must start with `tt_`.
+- **Issue `DIRECTORY_API_KEY` against the directory set in `DIRECTORY_BASE_URL`.** Verify the key with that directory’s `GET /api-keys/self` endpoint.
+- **Pin the directory and module when minting keys.** Follow the [directory-key procedure](../README.md#directory-key-for-discord-mode). `--project` alone cannot resolve shared `src` imports; the token must start with `tt_`.
 - **The bot needs ten env vars to boot** — `DISCORD_TOKEN`, `DISCORD_CLIENT_ID`, `DIRECTORY_BASE_URL`, `DIRECTORY_API_KEY`, `DOC_BASE_URL`, `DOC_API_KEY`, `LLM_BASE_URL`, `LLM_API_KEY`, `VERIFICATION_BASE_URL`, `VERIFICATION_API_KEY`. `MEETING_*` is genuinely optional.
 - **Registering commands happens in the pre-deploy step, not at boot.** `railway.json`'s `preDeployCommand` runs `registerCommands.js` before the new process starts, so a deploy that fails there never starts the new process (Discord's global set may still have been overwritten — [RAILWAY-DEPLOYMENT.md §5](../../docs/RAILWAY-DEPLOYMENT.md#5-register-discord-slash-commands) covers recovery). Don't add a `rest.put(...)` to `index.js` to "make sure" — that would re-register on every restart. And don't tell a release note to run `register:production` by hand; the deploy already did.
 - **Beta commands only appear in the testing guild.** If a `beta: true` command isn't showing up, check `DISCORD_GUILD_ID`.
@@ -189,9 +167,7 @@ visibility. The rules the loop enforces:
   Service HTTP credentials and attested backend audit actors remain unchanged.
   A retrievable `destination` also requires trusted `request.discordUserId`;
   a principal alone cannot attest the current Discord requester. Destination-only
-  callers are withheld before model/document-provider calls. The web playground omits
-  destination and remains text-only; adding tools there requires authenticated
-  request binding and private action UI, not relaxing this identity check.
+  callers are withheld before model/document-provider calls.
 - **Scope comes from the surface, never the model.** `helperFlow.js` derives the
   retrieval context from where the answer is going — a DM scopes to the asking
   person (`X-On-Behalf-Of`), a shared channel scopes to that channel's configured
@@ -437,7 +413,7 @@ Stable IDs come from the authenticated directory response, never model-supplied
 `personId`/selection fields. Preparation first passes the shared router policy,
 then pins person and team IDs. Fresh checks before execution and each result
 part require the same active records and displayed fields; execution does not
-repeat discovery. Slash/playground user options remain compatible and team
+repeat discovery. Slash command user options remain compatible and team
 services use the same resolver for existing mentions and bound IDs.
 
 Resolve the complete bulk proposal before offering it. Repeated references to
@@ -453,7 +429,7 @@ read-only person tool, slash option, configuration setting or automatic linking.
 ## Checklist before you push
 
 - [ ] Command is registered in `commands/index.js`.
-- [ ] Handler imports no `discord.js` and works from the playground.
+- [ ] Handler imports no `discord.js` and works through the Discord adapter.
 - [ ] Auth is declarative — no policy checks inside handlers.
 - [ ] Replies are ephemeral unless there's a reason not to be.
 - [ ] New backend calls go through a client that normalizes failures.
@@ -472,17 +448,10 @@ read-only person tool, slash option, configuration setting or automatic linking.
 > `printWidth` is **100**, matching the `line-length = 100` the Python services set for ruff.
 > Both are scoped to `*.js` — the Markdown here is hand-wrapped and Prettier must not touch it.
 >
-> Two things worth knowing about that config:
->
 > - The one-time reformat that introduced Prettier touched 60 files, so `git blame` needs
 >   help to see past it. Opt in once per clone —
 >   `git config blame.ignoreRevsFile .git-blame-ignore-revs` — and GitHub's blame view
 >   applies it automatically.
-> - Node and browser globals are kept **disjoint**, via `ignores` rather than layering.
->   `src/web/public/` is served to the page, so `process` and `Buffer` genuinely don't
->   exist there and ESLint is configured to say so. Layer a browser block on top of a
->   `**/*.js` node block and flat config merges them, handing browser files both sets.
-
 ### Membership update implementation (#362)
 
 `team_update` reuses person resolution and private confirmations. Its membership
@@ -529,7 +498,5 @@ service change.
 ### GitHub linking (#406)
 
 `/github` reuses linked-member command authentication and private replies in
-Discord. Both web entry points must override the real linking client with the
-in-memory preview: `actingAs` is not authentication. Do not register it in helper tools: OAuth links,
-identity changes and tokens must stay outside model context. Follow the
+Discord. Keep OAuth links, identity changes and tokens outside model context. Follow the
 [connector runbook](../../services/connectors/docs/GITHUB-LINKING.md) for setup.

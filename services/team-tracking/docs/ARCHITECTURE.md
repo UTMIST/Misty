@@ -90,9 +90,11 @@ The auth machinery itself lives in the shared `platform_auth` package (`packages
 
 **Audit middleware.** `AuditLogMiddleware` (from the shared `platform_auth` package, wired in directly in `src/api/app.py`) emits exactly one JSON line to stdout per request — method, path, status, duration, the resolved `key_name`, `is_bootstrap`, and the real client IP (read from `X-Real-IP`/`X-Forwarded-For` set by the reverse proxy). Auth stashes the resolved key on `request.state.auth_key`; the middleware reads it after the handler runs. Logging never fails the request. Ship stdout to any aggregator; grep by `key_name`/`status` for investigations (see [DEPLOYMENT.md](DEPLOYMENT.md)).
 
-**Self-introspection.** `GET /api-keys/self` returns the calling key's `{name, scopes}` sorted alphabetically. No additional scope required. The discord-bot uses this at startup to decide whether it holds `dev:spoof` and can therefore enable its "act as any Discord ID" web playground mode.
+**Self-introspection.** `GET /api-keys/self` returns the calling key's `{name, scopes}` sorted alphabetically. No additional scope required.
 
-**The `dev:spoof` scope.** A new dev-only scope guarded by the environment tier config (`TT_ENV`, see [DEPLOYMENT.md](DEPLOYMENT.md)). The scope itself gates nothing on team-tracking's HTTP surface — no endpoint requires it. Its purpose is to be a *declaration* that a caller (typically the discord-bot playground) intends to run in a spoofable dev environment. Two defense-in-depth guards fire only when `TT_ENV=production`:
+**The legacy `dev:spoof` scope.** No directory endpoint requires it.
+[Production](DEPLOYMENT.md) retains two guards for any key with this scope:
+
 1. The `team-tracking-keys issue` CLI refuses to grant `dev:spoof` on issuance.
 2. Request-time auth (enforced in the shared `platform_auth` package, bound with team-tracking's `dev_spoof_reject_log_fields={"tt_env": "production"}` via `src/api/auth.py`) 403s any request whose key has literal `dev:spoof` scope — the `admin` wildcard does NOT satisfy this literal check, precisely so an accidental admin+dev:spoof key against production is trapped, not bypassed.
 
@@ -350,7 +352,7 @@ Alembic manages the Postgres schema; migrations are written by hand and kept in 
 - **`011_remove_retired_provider.py`** — removes the retired provider and its identifiers. Downgrade restores only the provider vocabulary; see the [backup/recovery caveat](DEPLOYMENT.md#registry-cleanup-migration-011).
 - **`013_group_rejected_additions.py`** — records verified omissions for individual access.
 
-Apply with `uv run alembic upgrade head`; roll back with `uv run alembic downgrade base`.
+Apply with `uv run python -m alembic upgrade head`; roll back with `uv run python -m alembic downgrade base`.
 
 ## Extending the system
 

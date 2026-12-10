@@ -26,7 +26,7 @@ need all of them at once — stand up only what you're touching.
 | [`meeting`](../services/meeting/README.md) | 8004 | — | **Stateful.** Live voice transcription → minutes/PDF; saved text is handed to the catalog. No local DB. |
 | [`connectors`](../services/connectors/README.md) | 8005 | — | Google/GitHub content, Google ACLs/discovery and meeting-Doc writes. No local DB. |
 | [`gateway`](../services/gateway/README.md) | 8006 | Postgres :5435 | Public scoped API; owns its issued-key registry. |
-| [`discord-bot`](../discord-bot/README.md) | 3001 (playground) | — | Slash commands, mention/DM helper and voice recording. The browser playground needs no Discord token; its helper is text-only. |
+| [`discord-bot`](../discord-bot/README.md) | 3002 (health) | — | Slash commands, mention/DM helper and voice recording. |
 
 > ⚠️ **Known port clash:** `documentation-system` and `verification` both bind
 > host port **5434** for their dev Postgres
@@ -52,7 +52,7 @@ cd services/team-tracking
 cp .env.example .env
 docker compose up -d postgres
 uv sync --extra dev
-uv run alembic upgrade head
+uv run python -m alembic upgrade head
 uv run uvicorn src.api.app:app --reload --port 8000
 ```
 
@@ -66,7 +66,7 @@ cd services/documentation-system
 cp .env.example .env
 docker compose up -d postgres
 uv sync --extra dev
-uv run alembic upgrade head
+uv run python -m alembic upgrade head
 uv run uvicorn src.api.app:app --reload --port 8001
 ```
 
@@ -82,7 +82,7 @@ cd services/verification
 cp .env.example .env
 docker compose up -d postgres
 uv sync --extra dev
-uv run alembic upgrade head
+uv run python -m alembic upgrade head
 uv run uvicorn src.api.app:app --reload --port 8003
 ```
 
@@ -131,30 +131,9 @@ with `GOOGLE_CREDENTIALS_JSON` empty the service still boots and answers
 `/health`, and `/fetch` returns 503 for Google sources. That's a supported
 running state, not a broken one.
 
-**Discord bot — playground mode** (recommended dev loop, no Discord token —
-but Docker must be running):
-
-```bash
-cd discord-bot
-cp .env.example .env
-npm install
-npm run dev:web
-```
-
-Open `http://127.0.0.1:3001`, paste `100000000000000000` into "Acting as", pick
-a command, run it. `Ctrl+C` tears the whole stack down.
-
-This one command boots its own scratch team-tracking + throwaway DB, so you do
-**not** need port 8000 running for it — but it is not free of infrastructure.
-It will:
-
-- run `docker compose up -d postgres` in `services/team-tracking`, i.e. bring up
-  **Postgres on 5433** and clone `team_tracking` into a scratch
-  `team_tracking_playground` database;
-- spawn its own team-tracking process on **port 8001**.
-
-> ⚠️ Port **8001** is also `documentation-system`'s API port. Stop the catalog
-> before running `npm run dev:web`, or the scratch instance fails to bind.
+**Discord bot** — follow the [local startup guide](../discord-bot/README.md#complete-startup-from-cold)
+to run `npm start` with your own Discord application. Use
+[Misty Dev](pr-previews.md) to test branch code in the hosted Discord instance.
 
 Stuck, or new to this stack? Keep reading.
 
@@ -163,17 +142,13 @@ Stuck, or new to this stack? Keep reading.
 ## Prerequisites (new to this stack?)
 
 Install these once per machine. All seven services are Python; the bot is Node.
-Docker is needed by the four DB-backed services **and by the bot's playground**.
+Docker runs Postgres for the four database-backed services.
 
 - **git** — you have it if `git --version` works.
 - **Docker** ([Docker Desktop](https://www.docker.com/products/docker-desktop/)) —
   runs the local Postgres for the four DB-backed services.
   `docker compose up -d postgres` starts it; the data lives in a named volume
-  that survives reboots. Not needed for `llm` or `meeting`, but it **is** needed
-  for the bot's playground: `npm run dev:web` shells out to
-  `docker compose up -d postgres` inside `services/team-tracking` and clones a
-  scratch database from it, so Docker must be running even though you're only
-  touching Node code.
+  that survives reboots.
 - **Python 3.11+** and **[`uv`](https://github.com/astral-sh/uv)** — `uv` is the
   package manager and runner for every Python service. It creates the
   virtualenv, installs deps (`uv sync`), and runs commands inside it
@@ -218,7 +193,7 @@ What you must supply yourself, and only when you need that capability:
 
 | Variable(s) | Needed for | Where it comes from |
 |---|---|---|
-| `DISCORD_TOKEN`, `DISCORD_CLIENT_ID` | `npm start` — the real Discord surface | [Discord Developer Portal](https://discord.com/developers/applications). **Not needed for `npm run dev:web`.** |
+| `DISCORD_TOKEN`, `DISCORD_CLIENT_ID` | `npm start` — local Discord bot | [Discord Developer Portal](https://discord.com/developers/applications). |
 | `DIRECTORY_API_KEY` | the bot talking to team-tracking | Mint it — see below. Blank in the example on purpose. |
 | `AWS_REGION` + AWS credentials | Optional Bedrock chat; meeting transcription | Supported AWS credential chain. Local mode can boot without provider credentials; non-local boot checks have service-specific requirements. |
 | `OPENAI_API_KEY` | Default LLM chat and embeddings | A key for the configured OpenAI project; offline tests use fakes. |
@@ -234,26 +209,39 @@ three are yours to provide. `MEETING_*` is genuinely optional: leave
 `MEETING_BASE_URL` blank and the bot boots fine with `/record` reporting
 "not configured".
 
-**Minting `DIRECTORY_API_KEY`** (against a running team-tracking on 8000):
+**Minting `DIRECTORY_API_KEY`:** follow the bot's
+[directory-key procedure](../discord-bot/README.md#directory-key-for-discord-mode).
+It writes directly to the migrated directory database; no HTTP server is needed.
+Use the full bot scope list there. A shorter key can boot successfully and then
+403 on individual commands. DB-free services instead print entries for
+`CONSUMER_KEYS`; see [Run the platform, in order](#run-the-platform-in-order).
+
+### Python service CLIs
+
+From the repository root, pin both the working directory and Python module:
 
 ```bash
-uv --project services/team-tracking run team-tracking-keys issue \
-  --name discord-bot \
-  --scopes people:read people:write people:elevate \
-           identifiers:read identifiers:write \
-           teams:read teams:write memberships:read memberships:write \
-           role_kinds:read channels:read channels:write
+uv --directory services/team-tracking --project . run python -m src.cli --help
 ```
 
-That scope list is the one
-[`scripts/provision-directory-key.sh`](../scripts/provision-directory-key.sh)
-uses, and it's the authoritative set. A shorter key still lets the bot boot —
-it just 403s on `/team`, `/seed`, `/my-teams`, or `/channel-access` at runtime, which is a
-confusing way to discover the problem. Always pass `--project`; see the
-`src`-collision gotcha in [Troubleshooting](#troubleshooting) for why a bare
-`team-tracking-keys` can mint an unusable key. `llm` and `meeting` mint
-differently (they have no key table) — see
-[Run the platform, in order](#run-the-platform-in-order).
+`--project` selects dependencies; it does not change the working directory or
+resolve the services' shared `src` import name. `--directory` plus `python -m`
+selects the intended source package and local `.env`. Exported variables still
+take precedence, so check the database/environment before issuing or revoking keys.
+
+| Service CLI | Python module | Expected key prefix |
+|---|---|---|
+| `team-tracking-keys` | `src.cli` | `tt_` |
+| `team-tracking-seed` / `team-tracking-groups` | `src.seed_cli` / `src.groups_cli` | — |
+| `doc-keys` | `src.cli` in `services/documentation-system` | `doc_` |
+| `doc-backfill` / `doc-discover` / `doc-source-refresh` | `src.backfill` / `src.discovery` / `src.source_refresh` | — |
+| `gateway-keys` | `src.cli` in `services/gateway` | `gw_` |
+| `llm-keys` / `meeting-keys` / `connectors-keys` | `src.mint_key` in the respective service | `llm_` / `meeting_` / `connectors_` |
+
+From inside the service directory, use `uv --project . run python -m …`.
+For migrations, use `uv run python -m alembic …` there too: the plain Alembic
+entry point can also import another service's `src` from the shared environment.
+Isolated deployed containers can use their installed console scripts directly.
 
 ---
 
@@ -322,10 +310,6 @@ or catalog with real owner validation), bring them up in this order:
      (port 8000) and put it in `discord-bot/.env` as `DIRECTORY_API_KEY`, then
      `npm start`. Full steps, including the key scopes, are in the
      [discord-bot README → Complete startup](../discord-bot/README.md#complete-startup-from-cold).
-   - **Discord bot, playground** — just `npm run dev:web`; it needs none of the
-     above (it runs its own scratch team-tracking on 8001). It does still need
-     Docker, and it will occupy **8001** and **5433** — so stop
-     `documentation-system` first if it's running.
    - **`/link` / `/add-email` end-to-end** — also start `verification` (8003) and
      set `VERIFICATION_BASE_URL` / `VERIFICATION_API_KEY` in `discord-bot/.env`.
      `EMAIL_BACKEND=fake` is for injected tests/in-process inspection: it sends
@@ -333,10 +317,9 @@ or catalog with real owner validation), bring them up in this order:
      test mailbox/provider; see the [verification testing guide](../services/verification/docs/CONTRIBUTING.md).
    - **`/record` end-to-end** — start `llm` (8002) **then** `meeting` (8004),
      since `meeting` calls `llm` for minutes. Set `MEETING_BASE_URL` /
-     `MEETING_API_KEY` in `discord-bot/.env` and run the real Discord surface
-     (`npm start`) — voice capture has no playground equivalent. Leave
-     `MEETING_BASE_URL` blank and the bot still boots; `/record` just reports
-     "not configured". For the default saved-text path, also configure the
+     `MEETING_API_KEY` in `discord-bot/.env` and start the Discord bot
+     with `npm start`. Leave `MEETING_BASE_URL` blank to run the bot with
+     `/record` reporting "not configured". For the default saved-text path, also configure the
      [catalog/connector persistence dependencies](../services/documentation-system/docs/DEPLOYMENT.md#meeting-record-persistence);
      a successful PDF-only recording does not verify Google Doc saving.
 
@@ -345,8 +328,8 @@ or catalog with real owner validation), bring them up in this order:
 rather than storing it:
 
 ```bash
-uv --project services/llm     run llm-keys     --name meeting     --scopes chat
-uv --project services/meeting run meeting-keys --name discord-bot --scopes meetings
+uv --directory services/llm --project . run python -m src.mint_key     --name meeting     --scopes chat
+uv --directory services/meeting --project . run python -m src.mint_key --name discord-bot --scopes meetings
 ```
 
 stdout is the plaintext key (shown **once** — give it to the consumer); stderr is
@@ -587,7 +570,7 @@ for queue settings and failure handling.
 - **`connectors-test`** — services/connectors pytest suite + ruff check/format. No container and no Google credentials: the Google API clients are faked, so the suite runs fully offline
 - **`documentation-system-test`** — Postgres 16 service container, runs `alembic upgrade head`, then `pytest` with `RUN_PG_TESTS=1` and `RUN_PG_MIGRATION_TESTS=1` + ruff check/format
 - **`gateway-test`** — isolated wheel install, migration round trip, opt-in Postgres tests, pytest, ruff check/format, and a loopback login replay through directory, verification and the telemetry collector
-- **`node-test`** — the bot’s `node --test` suite, ESLint and Prettier `--check`, plus readiness-checker and promotion/sync regressions
+- **`node-test`** — the bot’s `node --test` suite, ESLint and Prettier `--check`, plus readiness-checker, promotion/sync and directory-key provisioning regressions
 - **`docker-build`** — builds *and boot-smoke-tests* every service image (`python -c "import src.api.app"` for the seven APIs, `node --check src/index.js` for the bot), plus the directory/gateway HTTP smoke check
 
 The same jobs also run on pushes to `staging` and `main`, and on
@@ -597,6 +580,26 @@ separately in GitHub; see the [rollout guide](#merge-queue-on-staging).
 Repository files define the jobs, not which checks GitHub currently requires.
 Verify branch-protection/merge-queue settings against that inventory; a job’s
 presence in YAML alone is not proof it gates merging.
+
+### Documentation checks
+
+Run `make check-docs` from the repository root after editing documentation.
+It checks common repository Markdown link forms and heading/custom anchors, including
+reference links, images and HTML `href`/`src` links, and ignores code examples.
+Tracked and new non-ignored Markdown files are included. The checker is
+dependency-free and offline; remote URLs, the separate wiki, rendered layout
+and fragments in non-Markdown files require separate review.
+
+The [documentation workflow](../.github/workflows/docs-check.yml) runs this
+check on PRs, pushes and staging merge groups without path filters.
+`make check` includes it; branch-protection settings remain a separate choice.
+
+Keep one canonical procedure for each task and link other entry points to it.
+Put prerequisites and destructive-operation warnings before the commands, state
+the working directory, and describe the expected result. Developer/operator
+contracts stay in this repository; member walkthroughs follow the
+[wiki release process](RELEASING.md#prepare-wiki-changes). Preserve useful anchors
+or update their incoming links when moving a section.
 
 ## Database test setup
 
@@ -608,7 +611,7 @@ pytest in each Python directory; it does not enable opt-in suites for you.
 - Documentation-system's `RUN_PG_TESTS=1` enables its Postgres adapter tests
   **and some destructive migration tests**. Additional migration suites also
   require `RUN_PG_MIGRATION_TESTS=1`. Use a disposable database even when the
-  second flag is unset; follow the [catalog test guide](../services/documentation-system/docs/CONTRIBUTING.md).
+  second flag is unset; follow the [disposable catalog test cluster](../services/documentation-system/docs/TESTING.md#disposable-postgres-suite).
 - Gateway requires `RUN_PG_TESTS=1` and an explicit `GATEWAY_TEST_DATABASE_URL`
   for a disposable database; see [gateway testing](../services/gateway/docs/CONTRIBUTING.md).
 
@@ -630,35 +633,24 @@ run with skipped suites is not the same coverage as CI.
   the *other* service's database and Alembic reports a revision it doesn't
   recognize. Remap one to an unused port (5436 if free) in a local Compose override
   and update its `DATABASE_URL`; gateway already uses 5435.
-- **`npm run dev:web` fails to bind 8001, or dies on `docker compose up`.** The
-  playground spawns its own team-tracking on **8001** — the same port
-  `documentation-system` uses — and requires Docker for the Postgres it clones
-  its scratch DB from. Stop the catalog, start Docker, retry.
 - **`relation does not exist` / empty tables.** You skipped
-  `uv run alembic upgrade head`. Run it from the service directory after Postgres
+  `uv run python -m alembic upgrade head`. Run it from the service directory after Postgres
   is up.
 - **Bot says "directory is temporarily unavailable."** Your `DIRECTORY_API_KEY`
-  is invalid against main — often a key that was issued against a scratch DB that
-  got wiped. Verify it:
+  may be invalid against the configured directory. Verify it:
 
   ```bash
   curl http://localhost:8000/api-keys/self -H "X-API-Key: <key-from-.env>"
   ```
 
-  A `401` means reissue it against **main** (port 8000) and update `.env`.
+  A `401` means reissue it against that directory and update `.env`.
 - **`/docs` 404s on the catalog.** Its Swagger UI is at `/swagger`; `/docs` is a
   real docs-resource router on that service.
-- **Minted a directory key with a `doc_` prefix (team-tracking rejects it).**
-  Both `services/team-tracking` and `services/documentation-system` declare a
-  top-level `src` package, each with a console script at `src.cli:main`
-  (`team-tracking-keys` and `doc-keys`). In the shared workspace venv these
-  collide, so a bare `team-tracking-keys …` can resolve documentation-system's
-  CLI and mint a `doc_`-envelope key — which team-tracking's auth rejects
-  (`parse_prefix` in [`packages/auth/platform_auth/hashing.py`](../packages/auth/platform_auth/hashing.py)
-  requires the `tt_` envelope). Always pin the project:
-  `uv --project services/team-tracking run team-tracking-keys …` (as
-  `scripts/provision-directory-key.sh` does), and verify the token's prefix is
-  `tt_`, not `doc_`, before using it as `DIRECTORY_API_KEY`.
+- **Wrong key prefix or `No module named src.cli`.** Workspace services share
+  `src` imports. `--project` alone can resolve another service's package. Follow
+  [Python service CLIs](#python-service-clis) to pin the directory and module,
+  then use the bot's [key procedure](../discord-bot/README.md#directory-key-for-discord-mode).
+  Check the token starts with `tt_` before using it as `DIRECTORY_API_KEY`.
 - **`/record` says "not configured".** `MEETING_BASE_URL` is unset on the bot.
   That's the intended graceful degradation, not a crash — set it (plus
   `MEETING_API_KEY`) to enable the command.

@@ -22,8 +22,6 @@ That is a deliberate property of the codebase, not an accident:
   LLM call — see [`AGENTS.md`](../AGENTS.md).
 - Every service ships a `.env.example` with **working local defaults**. Copy it
   and the service boots.
-- The bot's playground (`npm run dev:web`) runs the full command surface in a
-  browser with **no Discord token**.
 
 If someone tells you that you need production access to get started, they are
 wrong, and the friction is worth pushing back on.
@@ -39,7 +37,7 @@ Verified by running it, not by reading config:
 | Run any test suite | **none** | Docker only for the Postgres-adapter suites (`make test` skips those) |
 | Boot `team-tracking`, `documentation-system`, `verification` | **none** | Docker for the local Postgres. `verification` defaults to `EMAIL_BACKEND=fake`, which drops mail |
 | Boot `llm`, `meeting`, `connectors` | **none** | They start and answer `/health` without AWS or Google. Only the outbound calls fail |
-| Develop and test bot commands | **none** | `npm run dev:web` — needs Docker, not a token |
+| Develop and test bot commands | **none** | Run `npm test` in `discord-bot` |
 | Add an endpoint, a migration, a storage method, a command | **none** | The entire normal contribution loop |
 
 The degradation is designed, not accidental. `connectors` with no Google
@@ -56,7 +54,8 @@ Only once you're past local development.
 | To do this | You need | Ask |
 |---|---|---|
 | Push a branch, open a PR | GitHub write on `UTMIST/Misty` | @qiuethan (step 1 of [`ONBOARDING.md`](ONBOARDING.md)) |
-| Run a **real** Discord bot (not the playground) | Your own bot token + client id | Nobody — [make your own app](https://discord.com/developers/applications). See below |
+| Run a local Discord bot | Your own bot token + client id | Nobody — [make your own app](https://discord.com/developers/applications). See below |
+| Test branch code in [Misty Dev](pr-previews.md) | Access to the dev Discord server and permission to select a deployment | Infrastructure team |
 | Test slash commands in a shared server | Invite to the testing guild + its `DISCORD_GUILD_ID` | @qiuethan — he'll invite you and give you the guild id |
 | Exercise `/chat` with the default OpenAI backend, or `/embed` | `OPENAI_API_KEY` on `llm` | @qiuethan — say which service and environment you need access for; see [`llm` configuration](../services/llm/docs/DEPLOYMENT.md#variables) |
 | Exercise live transcription | AWS credentials with **Transcribe** access, plus a reachable `llm` service | @qiuethan — he issues scoped IAM credentials per dev from the shared UTMIST AWS account; include your AWS region and environment |
@@ -93,18 +92,10 @@ anything the club depends on.
 `DIRECTORY_API_KEY` is not something anyone gives you — you issue it yourself
 against your own local `team-tracking`:
 
-```bash
-uv --project services/team-tracking run team-tracking-keys issue \
-  --name discord-bot \
-  --scopes people:read people:write people:elevate \
-           identifiers:read identifiers:write \
-           teams:read teams:write memberships:read memberships:write \
-           role_kinds:read channels:read channels:write
-```
-
-Always pass `--project`, and check the token starts with `tt_` — see the
-`src`-collision gotcha in
-[DEVELOPMENT.md → Troubleshooting](DEVELOPMENT.md#troubleshooting).
+Follow the bot's [directory-key procedure](../discord-bot/README.md#directory-key-for-discord-mode)
+for the full scopes and directory-pinned command. It writes directly to the
+migrated local database and prints a `tt_` key once. No running HTTP server or
+organization credentials are needed.
 
 ---
 

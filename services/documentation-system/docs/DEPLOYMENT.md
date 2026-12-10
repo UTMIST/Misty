@@ -82,9 +82,9 @@ or literal `act-as-channel` for channel searches. Neither literal scope is
 implied by admin. Issue the minimum appropriate key, for example:
 
 ```bash
-uv --project services/documentation-system run doc-keys issue --name member-search --scopes docs:read act-as-user
-uv --project services/documentation-system run doc-keys issue --name helper-search --scopes docs:read act-as-user act-as-channel
-uv --project services/llm run llm-keys --name documentation-system --scopes embed
+uv --directory services/documentation-system --project . run python -m src.cli issue --name member-search --scopes docs:read act-as-user
+uv --directory services/documentation-system --project . run python -m src.cli issue --name helper-search --scopes docs:read act-as-user act-as-channel
+uv --directory services/llm --project . run python -m src.mint_key --name documentation-system --scopes embed
 ```
 
 Run from the repository root. Append the last key to LLM's `CONSUMER_KEYS` and
@@ -197,6 +197,12 @@ Migration history:
   updating links. `doc_source_url_backfill` retains exact originals for rollback.
   Downgrading to `017` restores only rows still carrying the replacement URL and drops
   that rollback table; later URL edits and newly inserted documents survive.
+- **`022_email_submissions`** — adds `email_poll_run`, `email_inbox_state`,
+  `email_submissions`, `email_processed_messages`, and `email_outbound_sends` for
+  durable forwarded-email intake and rate-limited threaded receipts (#457).
+  Downgrading to `021` drops those five tables cleanly while preserving all
+  catalog, chunk, refresh-guard, meeting, and vocabulary-run records; stop
+  `email_poll` runners before downgrading.
 
 Downgrading `008` removes the chunk table/index, preserving catalog records and full
 content. The database-level `vector` extension remains installed, even if `008`
@@ -214,7 +220,7 @@ Re-upgrading restores an empty chunk table; rebuild it by draining `POST /docs/i
 
 **On Railway,** migrations run automatically via `railway.json`'s
 `preDeployCommand: "alembic upgrade head"` before every deploy — idempotent,
-transactional, no manual step. **Locally,** run `uv run alembic upgrade head`
+transactional, no manual step. **Locally,** run `uv run python -m alembic upgrade head`
 after cloning or when new migrations land.
 
 ## Running the server locally
@@ -281,15 +287,15 @@ inside the service instead of requiring them wherever the script runs.
 
 ```bash
 # Discover only — lists what would be refetched, makes no fetch.
-DOCS_API_KEY=doc_<prefix>_<secret> uv --project services/documentation-system \
-  run doc-backfill --dry-run
+DOCS_API_KEY="doc_<prefix>_<secret>" uv --directory services/documentation-system --project . \
+  run python -m src.backfill --dry-run
 
 # Repair everything contentless.
-DOCS_API_KEY=doc_<prefix>_<secret> uv --project services/documentation-system \
-  run doc-backfill
+DOCS_API_KEY="doc_<prefix>_<secret>" uv --directory services/documentation-system --project . \
+  run python -m src.backfill
 
 # Narrow to one source kind.
-DOCS_API_KEY=... uv --project services/documentation-system run doc-backfill --source-id gdocs
+DOCS_API_KEY=... uv --directory services/documentation-system --project . run python -m src.backfill --source-id gdocs
 ```
 
 ### Authorization
@@ -297,7 +303,7 @@ DOCS_API_KEY=... uv --project services/documentation-system run doc-backfill --s
 Issue the key with **three** scopes (or `admin`):
 
 ```bash
-uv --project services/documentation-system run doc-keys \
+uv --directory services/documentation-system --project . run python -m src.cli \
   issue --name content-backfill --scopes docs:read docs:read:all docs:write
 ```
 
@@ -837,7 +843,7 @@ Production activation requires a separate rollout decision.
 
 ## Meeting record persistence
 
-Apply migrations through **016** (`uv run alembic upgrade head`) before the new API serves
+Apply migrations through **016** (`uv run python -m alembic upgrade head`) before the new API serves
 traffic. Migration 012 adds `meeting_records` and nullable `docs.purged_at`; the prior head
 is 011. Verify upgrade → downgrade -1 → upgrade against a disposable database,
 never against live meeting data. Downgrading 012 drops meeting retry payloads and IDs;
@@ -985,3 +991,49 @@ It makes no model, AWS, or Drive calls. After human review, the planned Drive
 destination for the approved Transcribe table is
 `Infrastructure/Misty/Vocabulary/vocabulary.txt`. File export and AWS publishing
 are separate work.
+
+## Forwarded-email polling
+
+1. Provision separate Google Workspace mailboxes (`misty-staging@utmist.ca` in
+   staging, `misty@utmist.ca` in production) on `connectors` following its
+   [Gmail setup runbook](../../connectors/docs/DEPLOYMENT.md#gmail-forwarding-mailbox-setup),
+   confirming `utmist.ca` custom-domain DKIM and DMARC are enabled.
+2. Add `email-read,email-send` to `documentation-system`'s `connectors_` entry
+   in `connectors` `CONSUMER_KEYS` and redeploy `connectors`.
+3. Set `EMAIL_MAILBOX_IDENTITY` on `documentation-system` (`misty-staging@utmist.ca`
+   or `misty@utmist.ca`) and deploy migration `022`. Ensure `DIRECTORY_API_KEY`
+   retains `people:read` and `identifiers:read`.
+4. Issue a dedicated poller key from `services/documentation-system`:
+   ```bash
+   uv --project . run python -m src.cli issue --name email-poll-staging --scopes emails:write
+   ```
+5. Create one dedicated cron service named `doc-email-poll` in the Railway
+   dashboard (do not use legacy config-as-code files, which new Railway services
+   cannot opt into and which override dashboard values). Connect repository
+   `UTMIST/Misty` (branch `staging` in staging, `main` in production), keep the
+   root directory `/`, set
+   `RAILWAY_DOCKERFILE_PATH=/services/documentation-system/Dockerfile`, and leave
+   the Railway config file path blank. Set one replica, no HTTP healthcheck, no
+   pre-deploy command, and no automatic restart (the catalog API owns
+   migrations). Set `DOCS_BASE_URL` and configure `DOCS_API_KEY` and
+   `EMAIL_POLL_MONITOR_URL` as
+   [sealed Railway variables](https://docs.railway.com/variables#sealed-variables)
+   (no database or Google credentials on the runner). Exclude this worker when
+   cloning services into `dev` or PR previews, and gate the start command on
+   `RAILWAY_ENVIRONMENT_NAME` so a copied PR preview never polls:
+   - **Staging:** start command
+     ```sh
+     sh -c 'if [ "${RAILWAY_ENVIRONMENT_NAME:-}" = staging ]; then exec python -m src.email_poll --require-monitor; fi'
+     ```
+     and cron schedule `0 * * * *` (hourly, so Neon Postgres can sleep when idle).
+   - **Production:** start command
+     ```sh
+     sh -c 'if [ "${RAILWAY_ENVIRONMENT_NAME:-}" = production ]; then exec python -m src.email_poll --require-monitor; fi'
+     ```
+     and cron schedule `*/5 * * * *`.
+   After deploying or activating an environment, verify the deployed revision,
+   effective start command, and cron schedule in the Railway service Settings
+   and Cron Runs tab (or via `railway cron run`), and confirm a clean completion
+   heartbeat on `EMAIL_POLL_MONITOR_URL`. Pause the cron to disable polling.
+6. For stuck-guard recovery after confirming the old runner and API call have
+   stopped, release the exact run UUID with `DELETE /email-submissions/poll-runs/{run_id}`.

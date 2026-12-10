@@ -5,6 +5,9 @@ from hashlib import sha256
 from ipaddress import ip_address, ip_network
 
 TTL = timedelta(minutes=10)
+# The app name MCP browser sign-ins are filed under. Challenges and quotas are
+# keyed by app name, so no gw_ key may be issued with this name.
+MCP_APP_NAME = "mcp"
 # Five deliveries/hour * three guesses/challenge = at most fifteen guesses for
 # codes issued per mailbox window. Independent budgets prevent targeted lockout.
 MAX_ATTEMPTS = 3
