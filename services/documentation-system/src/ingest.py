@@ -98,9 +98,15 @@ def _refresh_existing_source_access(
             fetchers=fetchers,
             directory=directory,
         )
-        if result.permissions is None:
-            raise SourceAccessUnavailable("connector omitted Google source ACL")
-        resolved = resolve_google_permissions(result.permissions, directory)
+        if result.authorized_grants is not None:
+            resolved_grants = result.authorized_grants
+            resolved_warnings: list[str] = []
+        else:
+            if result.permissions is None:
+                raise SourceAccessUnavailable("connector omitted Google source ACL")
+            resolved = resolve_google_permissions(result.permissions, directory)
+            resolved_grants = resolved.grants
+            resolved_warnings = resolved.warnings
     except (FetchError, SourceAccessUnavailable) as e:
         storage.update_doc(
             existing.id,
@@ -117,13 +123,13 @@ def _refresh_existing_source_access(
         return [f"source access refresh failed ({e}); prior source grants retained"]
 
     warnings.extend(result.warnings)
-    warnings.extend(resolved.warnings)
+    warnings.extend(resolved_warnings)
     synced_at = _now()
     try:
         storage.replace_source_grants(
             existing.id,
             origin=GOOGLE_ACCESS_ORIGIN,
-            grants=resolved.grants,
+            grants=resolved_grants,
             synced_at=synced_at,
             expires_at=source_grant_expiry(synced_at, max_age_hours),
             actor=actor,
@@ -133,7 +139,7 @@ def _refresh_existing_source_access(
     except StaleEmailSubmission:
         warnings.append("email submission changed during refresh; stale source grants skipped")
         return warnings
-    if not resolved.grants:
+    if not resolved_grants:
         warnings.append("source ACL has no mapped audience; fetched content was not stored")
         return warnings
 
@@ -247,11 +253,14 @@ def ingest_doc(
             email_submission_version = result.email_submission_version
             warnings.extend(result.warnings)
             if source_id in GOOGLE_SOURCE_IDS:
-                if result.permissions is None:
-                    raise SourceAccessUnavailable("connector omitted Google source ACL")
-                resolved = resolve_google_permissions(result.permissions, directory)
-                warnings.extend(resolved.warnings)
-                source_grants = resolved.grants
+                if result.authorized_grants is not None:
+                    source_grants = result.authorized_grants
+                else:
+                    if result.permissions is None:
+                        raise SourceAccessUnavailable("connector omitted Google source ACL")
+                    resolved = resolve_google_permissions(result.permissions, directory)
+                    warnings.extend(resolved.warnings)
+                    source_grants = resolved.grants
                 source_access_synced_at = _now()
                 if not source_grants:
                     warnings.append(

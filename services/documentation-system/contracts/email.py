@@ -227,7 +227,12 @@ class EmailSubmission(StrictModel):
             "teams": teams,
         }
         base["requested_audience"] = requested
-        base["confirmed_audience"] = None if self.sharing_sync_pending else requested
+        confirmed = (
+            not self.sharing_sync_pending
+            and self.persistence_status == "saved"
+            and self.google_document_id is not None
+        )
+        base["confirmed_audience"] = requested if confirmed else None
         return base
 
 

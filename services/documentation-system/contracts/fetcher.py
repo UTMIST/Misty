@@ -4,6 +4,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
 
+from contracts.types import SourceGrant
+
 
 class SourcePermission(BaseModel):
     """Source ACL evidence returned alongside fetched content."""
@@ -44,9 +46,10 @@ class FetchResult(BaseModel):
     # return a complete list, including [] when the file has no permissions.
     permissions: list[SourcePermission] | None = None
     # Set by owner fetch for archived email Docs so grant writes bind to the
-    # exact submission version used to authorize the fetch.
+    # exact submission version and already-verified grants without re-resolving.
     email_submission_id: UUID | None = None
     email_submission_version: int | None = None
+    authorized_grants: list[SourceGrant] | None = None
 
 
 class FetchError(Exception):

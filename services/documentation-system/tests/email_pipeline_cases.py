@@ -261,10 +261,11 @@ class FakeEmailDocWriter:
                 stored_perm.model_copy(update={"verified_principal": submitter_email.lower()})
             )
         for grp in sorted(set(reader_groups)):
+            canon_grp = self.canonical_emails.get(grp.lower(), grp)
             grp_perm = SourcePermission(
                 permission_id=f"group:{grp}",
                 principal_type="group",
-                principal=grp,
+                principal=canon_grp,
                 role="reader",
             )
             perms.append(grp_perm)
@@ -1417,3 +1418,161 @@ class EmailPipelineCases:
         assert terminal.status == "failed"
         assert terminal.persistence_status == "failed"
         assert terminal.last_error == "attempt_limit"
+
+    def test_group_remap_repair_departure_before_drive_and_never_confirmed_public_status(
+        self, pipeline
+    ):
+        from dataclasses import replace
+
+        from contracts.fetcher import FetchError
+        from src.api.routers.docs import _refetch_doc_source
+        from src.meeting_fetch import fetch_catalog_content
+        from src.source_access import SourceAccessUnavailable
+
+        svc, gmail, directory, writer, _, clock = pipeline
+
+        # 1. Never-confirmed initial archive returns confirmed_audience=None.
+        writer.fail_create = EmailDocWriteError("writer_not_configured", uncertain=False)
+        gmail.add(make_synthetic_forward("msg_unconfirmed_first"))
+        svc.poll(actor="email-poller")
+        unconfirmed = svc.storage.list_email_submissions(submitter_person_id=ALICE_ID)[0]
+        pub0 = unconfirmed.public()
+        assert pub0["confirmed_audience"] is None
+        assert pub0["requested_audience"]["private_to_submitter"] is True
+
+        # Archive succeeds now.
+        writer.fail_create = None
+        clock.advance(minutes=20)
+        svc.retry_due(actor="email-poller")
+        sub = svc.storage.get_email_submission(unconfirmed.submission_id)
+        assert sub.public()["confirmed_audience"]["private_to_submitter"] is True
+
+        # 2. Group alias canonicalization works across BOTH initial sharing AND later refresh!
+        writer.canonical_emails["sponsorship@utmist.ca"] = "sponsorship-primary@googlegroups.com"
+        shared = svc.update_sharing(
+            sub.submission_id,
+            caller_person_id=ALICE_ID,
+            team_ids=[SPONSOR_TEAM_ID],
+            actor="discord-bot",
+        )
+        assert shared.public()["confirmed_audience"]["teams"] == [
+            {"team_id": SPONSOR_TEAM_ID, "label": "Sponsorship"}
+        ]
+        fetchers = FetcherRegistry({})
+        fetchers.email_doc_writer = writer
+
+        # Direct refetch carries checked authorized_grants without re-resolving group twice!
+        group_lookups: list[str] = []
+        orig_group_lookup = directory.get_team_id_by_synced_google_group
+
+        def counted_group_lookup(email: str):
+            group_lookups.append(email)
+            return orig_group_lookup(email)
+
+        directory.get_team_id_by_synced_google_group = counted_group_lookup
+        try:
+            doc = svc.storage.get_doc(sub.doc_id)
+            _refetch_doc_source(
+                doc,
+                storage=svc.storage,
+                fetchers=fetchers,
+                directory=directory,
+                actor="refresher",
+                source_access_max_age_hours=48,
+            )
+            assert any(
+                g.grantee_type == "team" and g.grantee_id == SPONSOR_TEAM_ID
+                for g in svc.storage.list_grants(sub.doc_id)
+            )
+        finally:
+            directory.get_team_id_by_synced_google_group = orig_group_lookup
+
+        # 3. Missing requested reader on Drive detected on owner refresh -> marks pending & reconciles!
+        gdoc_id = sub.google_document_id
+        writer.docs[gdoc_id]["permissions"] = [
+            p for p in writer.docs[gdoc_id]["permissions"] if p.principal_type != "group"
+        ]
+        _refetch_doc_source(
+            svc.storage.get_doc(sub.doc_id),
+            storage=svc.storage,
+            fetchers=fetchers,
+            directory=directory,
+            actor="refresher",
+            source_access_max_age_hours=48,
+        )
+        missing_sub = svc.storage.get_email_submission(sub.submission_id)
+        assert missing_sub.sharing_sync_pending is True
+        assert missing_sub.public()["confirmed_audience"] is None
+        assert not any(g.grantee_type == "team" for g in svc.storage.list_grants(sub.doc_id))
+
+        clock.advance(minutes=2)
+        svc.retry_due(actor="email-poller")
+        restored = svc.storage.get_email_submission(sub.submission_id)
+        assert restored.sharing_sync_pending is False
+        assert restored.public()["confirmed_audience"]["teams"] == [
+            {"team_id": SPONSOR_TEAM_ID, "label": "Sponsorship"}
+        ]
+
+        # 4. Reassigned group address: refresh detects mismatch, reconcile strips stale group from Drive!
+        writer.canonical_emails.pop("sponsorship@utmist.ca", None)
+        svc.update_sharing(
+            sub.submission_id,
+            caller_person_id=ALICE_ID,
+            team_ids=[SPONSOR_TEAM_ID],
+            actor="discord-bot",
+        )
+        directory.teams[SPONSOR_TEAM_ID] = replace(
+            directory.teams[SPONSOR_TEAM_ID], synced_group_email=None
+        )
+        directory.teams[ML_TEAM_ID] = replace(
+            directory.teams[ML_TEAM_ID], synced_group_email="sponsorship@utmist.ca"
+        )
+        with pytest.raises(FetchError, match="exceeds recorded audience"):
+            fetch_catalog_content(
+                "gdocs",
+                sub.doc_url,
+                storage=svc.storage,
+                fetchers=fetchers,
+                directory=directory,
+            )
+        clock.advance(minutes=2)
+        svc.retry_due(actor="email-poller")
+        drive_groups = [
+            p.principal for p in writer.docs[gdoc_id]["permissions"] if p.principal_type == "group"
+        ]
+        assert drive_groups == []
+        assert not any(g.grantee_type == "team" for g in svc.storage.list_grants(sub.doc_id))
+
+        # 5. Directory outage during owner refresh translates to SourceAccessUnavailable!
+        directory.down = True
+        try:
+            with pytest.raises(SourceAccessUnavailable):
+                fetch_catalog_content(
+                    "gdocs",
+                    sub.doc_url,
+                    storage=svc.storage,
+                    fetchers=fetchers,
+                    directory=directory,
+                )
+        finally:
+            directory.down = False
+
+        # 6. Departed member local grant removal commits BEFORE first Drive call even if Drive search fails!
+        directory.active_people.discard(ALICE_ID)
+        writer.fail_search = EmailDocWriteError("google_503", uncertain=True)
+        clock.advance(hours=2)
+        svc.reconcile(sub.submission_id)
+        departed = svc.storage.get_email_submission(sub.submission_id)
+        assert departed.submitter_share_active is False
+        assert departed.sharing_sync_pending is True
+        assert departed.public()["confirmed_audience"] is None
+        assert (
+            svc.storage.search_chunks(
+                query="CPSIF hardware prizes",
+                embedding=query_embedding("CPSIF hardware prizes"),
+                visibility=Actor(ALICE_ID, frozenset(), frozenset()),
+                k=5,
+                min_cosine=0.3,
+            )
+            == []
+        )

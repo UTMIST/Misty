@@ -2,10 +2,12 @@
 
 from datetime import datetime, timezone
 
+from contracts.directory import DirectoryUnavailable
 from contracts.email import EmailDocWriteError
 from contracts.fetcher import FetchError
 from contracts.meeting import WriterError
 from src.google_identity import google_file_id
+from src.source_access import SourceAccessUnavailable
 
 
 def fetch_catalog_content(
@@ -107,31 +109,55 @@ def fetch_catalog_content(
         raise FetchError("connector omitted Google source ACL")
     from src.email_submissions import check_email_doc_fetch_permissions
 
-    # Revalidate that the verified personal email still belongs to the submitter.
+    # Revalidate that the verified personal email still belongs to the submitter
+    # and resolve current verified group emails for recorded audience teams.
     effective_sub = email_sub
-    if directory is not None and email_sub.submitter_share_active:
-        still_owns_email = (
-            directory.is_person_active(email_sub.submitter_person_id)
-            and directory.get_person_id_by_verified_email(email_sub.verified_sender_email)
-            == email_sub.submitter_person_id
-        )
-        if not still_owns_email:
-            effective_sub = email_sub.model_copy(update={"submitter_share_active": False})
+    current_group_by_team: dict = {}
+    try:
+        if directory is not None and email_sub.submitter_share_active:
+            still_owns_email = (
+                directory.is_person_active(email_sub.submitter_person_id)
+                and directory.get_person_id_by_verified_email(email_sub.verified_sender_email)
+                == email_sub.submitter_person_id
+            )
+            if not still_owns_email:
+                effective_sub = email_sub.model_copy(update={"submitter_share_active": False})
+        if directory is not None and effective_sub.audience_team_ids:
+            resolved_teams = directory.resolve_teams_for_sharing(effective_sub.audience_team_ids)
+            for tid in effective_sub.audience_team_ids:
+                target = resolved_teams.get(tid)
+                if (
+                    target is not None
+                    and target.active
+                    and target.synced_group_email
+                    and directory.get_team_id_by_synced_google_group(target.synced_group_email)
+                    == tid
+                ):
+                    current_group_by_team[tid] = target.synced_group_email
+    except DirectoryUnavailable as exc:
+        raise SourceAccessUnavailable(
+            "directory unavailable during email source ACL check"
+        ) from exc
 
     verified_perm_principals: dict[str, str] = {}
-    if effective_sub.submitter_share_active and effective_sub.doc_id is not None:
+    if effective_sub.doc_id is not None:
         for grant in storage.list_grants(effective_sub.doc_id):
+            if grant.origin != "google_drive" or not grant.source_permission_id:
+                continue
             if (
-                grant.origin == "google_drive"
+                effective_sub.submitter_share_active
                 and grant.grantee_type == "person"
                 and grant.grantee_id == effective_sub.submitter_person_id
-                and grant.source_permission_id
             ):
                 verified_perm_principals[grant.source_permission_id] = (
                     effective_sub.verified_sender_email
                 )
+            elif grant.grantee_type == "team" and grant.grantee_id in current_group_by_team:
+                verified_perm_principals[grant.source_permission_id] = current_group_by_team[
+                    grant.grantee_id
+                ]
 
-    _, has_unexpected, filtered_permissions = check_email_doc_fetch_permissions(
+    allowed_grants, has_unexpected, filtered_permissions = check_email_doc_fetch_permissions(
         effective_sub,
         result.permissions,
         directory=directory,
@@ -145,7 +171,9 @@ def fetch_catalog_content(
             allowed_person_id=(
                 effective_sub.submitter_person_id if effective_sub.submitter_share_active else None
             ),
-            allowed_team_ids=set(effective_sub.audience_team_ids),
+            allowed_team_ids=set(current_group_by_team)
+            if directory is not None
+            else set(effective_sub.audience_team_ids),
             actor="email-owner-fetch",
         )
         latest = storage.get_email_submission(email_sub.submission_id) or email_sub
@@ -165,11 +193,31 @@ def fetch_catalog_content(
             )
         raise FetchError("email submission Drive ACL exceeds recorded audience")
 
+    # Compare observed grants against requested audience in both directions:
+    # if a requested submitter or team reader disappeared from Drive, mark
+    # sharing_sync_pending so status reflects unconfirmed access and reconcile repairs it.
+    expected_team_ids = (
+        set(current_group_by_team)
+        if directory is not None
+        else set(effective_sub.audience_team_ids)
+    )
+    granted_team_ids = {g.grantee_id for g in allowed_grants if g.grantee_type == "team"}
+    missing_team = not expected_team_ids.issubset(granted_team_ids)
+    missing_submitter = effective_sub.submitter_share_active and not any(
+        g.grantee_type == "person" and g.grantee_id == effective_sub.submitter_person_id
+        for g in allowed_grants
+    )
+
     authorized_version = email_sub.version
+    patch: dict[str, object] = {}
     if not email_sub.removed_at and email_sub.persistence_status == "inaccessible":
-        patch: dict[str, object] = {"persistence_status": "saved"}
+        patch["persistence_status"] = "saved"
         if email_sub.last_error == "owner_inaccessible":
             patch["last_error"] = None
+    if not email_sub.removed_at and (missing_team or missing_submitter):
+        patch["sharing_sync_pending"] = True
+        patch["next_reconcile_at"] = now
+    if patch:
         updated = storage.change_email_submission(
             email_sub,
             patch,
@@ -183,5 +231,6 @@ def fetch_catalog_content(
             "permissions": filtered_permissions,
             "email_submission_id": email_sub.submission_id,
             "email_submission_version": authorized_version,
+            "authorized_grants": allowed_grants,
         }
     )

@@ -539,16 +539,20 @@ def _refetch_doc_source(
         raise
     now = datetime.now(timezone.utc)
     if doc.source_id in GOOGLE_SOURCE_IDS:
-        if result.permissions is None:
-            raise SourceAccessUnavailable("connector omitted Google source ACL")
-        resolved = resolve_google_permissions(
-            result.permissions, directory, identity_cache=identity_cache
-        )
+        if result.authorized_grants is not None:
+            resolved_grants = result.authorized_grants
+        else:
+            if result.permissions is None:
+                raise SourceAccessUnavailable("connector omitted Google source ACL")
+            resolved = resolve_google_permissions(
+                result.permissions, directory, identity_cache=identity_cache
+            )
+            resolved_grants = resolved.grants
         try:
             storage.replace_source_grants(
                 doc.id,
                 origin=GOOGLE_ACCESS_ORIGIN,
-                grants=resolved.grants,
+                grants=resolved_grants,
                 synced_at=now,
                 expires_at=source_grant_expiry(now, source_access_max_age_hours),
                 actor=actor,
@@ -560,7 +564,7 @@ def _refetch_doc_source(
         # Successful zero-grant reconciliation is a revocation. Keep prior
         # bytes at rest but do not refresh them; visibility no longer derives
         # from the source, and manual grants remain independent.
-        if not resolved.grants:
+        if not resolved_grants:
             refreshed = storage.get_doc(doc.id)
             assert refreshed is not None
             return refreshed

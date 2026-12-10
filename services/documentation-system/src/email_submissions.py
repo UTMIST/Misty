@@ -904,6 +904,24 @@ class EmailSubmissions:
         owner = self.directory.get_person_id_by_verified_email(sub.verified_sender_email)
         return owner == sub.submitter_person_id
 
+    def _resolve_verified_audience_groups(self, team_ids: list[UUID]) -> dict[UUID, str]:
+        """Resolve each selected team UUID to its current verified synced Google Group email."""
+        if self.directory is None or not team_ids:
+            return {}
+        resolved = self.directory.resolve_teams_for_sharing(team_ids)
+        verified: dict[UUID, str] = {}
+        for tid in team_ids:
+            target = resolved.get(tid)
+            if (
+                target is not None
+                and target.active
+                and target.synced_group_email
+                and self.directory.get_team_id_by_synced_google_group(target.synced_group_email)
+                == tid
+            ):
+                verified[tid] = target.synced_group_email
+        return verified
+
     @staticmethod
     def _verified_perm_map(shared_perms: list[SourcePermission] | None) -> dict[str, str]:
         if not shared_perms:
@@ -1200,28 +1218,20 @@ class EmailSubmissions:
                 raise EmailBadTeam("cannot share with more than 25 teams")
             ordered_ids = merged
 
-        # Teams already on the recorded audience keep their recorded label and
-        # group so a team retired after sharing can still be revoked (or kept)
-        # without re-resolving it. Only newly added teams must be active+synced.
-        recorded: dict[UUID, tuple[str, str]] = {}
-        if (
-            len(sub.audience_team_ids)
-            == len(sub.audience_team_labels)
-            == len(sub.audience_group_emails)
-        ):
-            recorded = {
-                tid: (label, group)
-                for tid, label, group in zip(
-                    sub.audience_team_ids,
-                    sub.audience_team_labels,
-                    sub.audience_group_emails,
-                    strict=True,
-                )
-            }
-        new_ids = [tid for tid in ordered_ids if tid not in recorded]
-        resolved_teams = self.directory.resolve_teams_for_sharing(new_ids) if new_ids else {}
+        # Newly added teams must be active with a healthy synced Google Group.
+        # Retained teams are also revalidated against the directory so a stale
+        # or reassigned group email is never sent back to Drive, while retired
+        # teams remain unshareable.
+        recorded_labels = {
+            tid: (
+                sub.audience_team_labels[idx] if idx < len(sub.audience_team_labels) else str(tid)
+            )
+            for idx, tid in enumerate(sub.audience_team_ids)
+        }
+        new_ids = [tid for tid in ordered_ids if tid not in recorded_labels]
+        resolved_all = self.directory.resolve_teams_for_sharing(ordered_ids) if ordered_ids else {}
         for tid in new_ids:
-            target = resolved_teams.get(tid)
+            target = resolved_all.get(tid)
             if target is None or not target.active:
                 raise EmailBadTeam(f"team not found or inactive: {tid}")
             if not target.synced_group_email:
@@ -1229,16 +1239,17 @@ class EmailSubmissions:
                     f"team '{target.label}' does not have a healthy synced Google Group"
                 )
 
-        audience = [
-            (tid, *recorded[tid])
-            if tid in recorded
-            else (tid, resolved_teams[tid].label, resolved_teams[tid].synced_group_email)
-            for tid in ordered_ids
-        ]
+        verified_groups = self._resolve_verified_audience_groups(ordered_ids)
+        audience: list[tuple[UUID, str, str | None]] = []
+        for tid in ordered_ids:
+            target = resolved_all.get(tid)
+            label = target.label if target is not None and target.label else recorded_labels[tid]
+            audience.append((tid, label, verified_groups.get(tid)))
         audience.sort(key=lambda item: (item[1].lower(), str(item[0])))
         new_team_ids = [tid for tid, _, _ in audience]
         new_team_labels = [label for _, label, _ in audience]
-        new_group_emails = [group for _, _, group in audience]
+        new_group_emails = [group for _, _, group in audience if group]
+        expected_team_ids = {tid for tid, _, group in audience if group}
 
         now = self.now()
         if sub.create_lease_until and sub.create_lease_until > now:
@@ -1264,7 +1275,7 @@ class EmailSubmissions:
                 + timedelta(seconds=self.settings.email_doc_create_lease_s),
             },
             allowed_person_id=(sub.submitter_person_id if can_personal else None),
-            allowed_team_ids=set(new_team_ids),
+            allowed_team_ids=expected_team_ids,
             actor=actor,
             now=now,
         )
@@ -1297,7 +1308,7 @@ class EmailSubmissions:
             if has_unexpected:
                 raise EmailDocWriteError("sharing_incomplete")
             granted_team_ids = {g.grantee_id for g in allowed_grants if g.grantee_type == "team"}
-            if not set(new_team_ids).issubset(granted_team_ids):
+            if not expected_team_ids.issubset(granted_team_ids):
                 raise EmailDocWriteError("sharing_incomplete")
             if leased.submitter_share_active and not any(
                 g.grantee_type == "person" and g.grantee_id == leased.submitter_person_id
@@ -1579,6 +1590,55 @@ class EmailSubmissions:
                 sub = self.storage.purge_email_submission_catalog(
                     submission_id, [], actor="email-reconcile"
                 )
+
+            # Apply local departure and group-remap revocations BEFORE the first
+            # Drive call so a Drive search/outage can never leave a departed
+            # member's or remapped team's local catalog grant searchable.
+            verified_groups: dict[UUID, str] = {}
+            target_groups: list[str] = []
+            needs_sync = False
+            if (
+                not sub.removed_at
+                and sub.google_document_id
+                and sub.persistence_status in {"saved", "shared", "inaccessible"}
+                and self.directory is not None
+            ):
+                can_personal = self._submitter_can_receive_personal_share(sub)
+                verified_groups = self._resolve_verified_audience_groups(sub.audience_team_ids)
+                target_groups = [
+                    verified_groups[tid] for tid in sub.audience_team_ids if tid in verified_groups
+                ]
+                audience_changed = (
+                    can_personal != sub.submitter_share_active
+                    or target_groups != sub.audience_group_emails
+                )
+                needs_sync = sub.sharing_sync_pending or audience_changed
+                if audience_changed:
+                    sub = (
+                        self.storage.stage_email_sharing_update(
+                            sub,
+                            {
+                                "submitter_share_active": can_personal,
+                                "audience_group_emails": target_groups,
+                                "sharing_sync_pending": True,
+                            },
+                            allowed_person_id=(sub.submitter_person_id if can_personal else None),
+                            allowed_team_ids=set(verified_groups),
+                            actor="email-reconcile",
+                            now=self.now(),
+                        )
+                        or sub
+                    )
+                elif needs_sync:
+                    self.storage.fence_email_submission_grants(
+                        submission_id,
+                        allowed_person_id=(
+                            sub.submitter_person_id if sub.submitter_share_active else None
+                        ),
+                        allowed_team_ids=set(verified_groups),
+                        actor="email-reconcile",
+                    )
+
             matches = self.writer.search(sub.submission_id)
             ids = {m.document_id for m in matches}
             ids.update(
@@ -1607,92 +1667,58 @@ class EmailSubmissions:
                         )
                     self._delete_doc(submission_id, doc_id, cleanup_attempt=sub.create_attempt_id)
 
-            # Reconcile pending audience/revocation intents and active-member departure.
+            # Reconcile pending audience/revocation intents and active-member departure on Drive.
             current = self.storage.get_email_submission(submission_id)
             if (
-                current is not None
+                needs_sync
+                and current is not None
                 and not current.removed_at
                 and current.google_document_id
                 and current.persistence_status in {"saved", "shared", "inaccessible"}
                 and self.directory is not None
             ):
-                can_personal = self._submitter_can_receive_personal_share(current)
-                needs_sync = current.sharing_sync_pending or (
-                    can_personal != current.submitter_share_active
+                target_submitter = (
+                    current.verified_sender_email if current.submitter_share_active else None
                 )
-                if can_personal != current.submitter_share_active:
-                    current = (
-                        self.storage.stage_email_sharing_update(
-                            current,
-                            {
-                                "submitter_share_active": can_personal,
-                                "sharing_sync_pending": True,
-                            },
-                            allowed_person_id=(
-                                current.submitter_person_id if can_personal else None
-                            ),
-                            allowed_team_ids=set(current.audience_team_ids),
-                            actor="email-reconcile",
-                            now=self.now(),
-                        )
-                        or current
-                    )
-                elif needs_sync:
-                    # Reapply catalog grant fence before contacting Drive even when
-                    # submitter active status has not changed.
-                    self.storage.fence_email_submission_grants(
-                        submission_id,
-                        allowed_person_id=(
-                            current.submitter_person_id if current.submitter_share_active else None
-                        ),
-                        allowed_team_ids=set(current.audience_team_ids),
-                        actor="email-reconcile",
-                    )
-                if needs_sync:
-                    target_submitter = (
-                        current.verified_sender_email if current.submitter_share_active else None
-                    )
-                    shared_perms = self.writer.share(
-                        current.google_document_id,
-                        target_submitter,
-                        current.audience_group_emails,
-                    )
-                    verified_perm_principals = {
-                        p.permission_id: p.verified_principal
-                        for p in (shared_perms or ())
-                        if p.verified_principal
-                    }
-                    fetched = self.writer.fetch(current.google_document_id)
-                    if fetched.permissions is None:
-                        raise EmailDocWriteError("missing_acl")
-                    allowed_grants, has_unexpected, _ = check_email_doc_fetch_permissions(
-                        current,
-                        fetched.permissions,
-                        directory=self.directory,
-                        verified_perm_principals=verified_perm_principals,
-                    )
-                    if has_unexpected:
-                        raise EmailDocWriteError("sharing_incomplete")
-                    granted_teams = {
-                        g.grantee_id for g in allowed_grants if g.grantee_type == "team"
-                    }
-                    if not set(current.audience_team_ids).issubset(granted_teams):
-                        raise EmailDocWriteError("sharing_incomplete")
-                    if current.submitter_share_active and not any(
-                        g.grantee_type == "person" and g.grantee_id == current.submitter_person_id
-                        for g in allowed_grants
-                    ):
-                        raise EmailDocWriteError("sharing_incomplete")
-                    if self.storage.catalog_email_submission(
-                        current,
-                        fetched,
-                        allowed_grants,
-                        expires_at=source_grant_expiry(
-                            self.now(), self.settings.source_access_max_age_hours
-                        ),
-                        actor="email-reconcile",
-                    ):
-                        self._index(self.storage.get_email_submission(submission_id))
+                shared_perms = self.writer.share(
+                    current.google_document_id,
+                    target_submitter,
+                    target_groups,
+                )
+                verified_perm_principals = {
+                    p.permission_id: p.verified_principal
+                    for p in (shared_perms or ())
+                    if p.verified_principal
+                }
+                fetched = self.writer.fetch(current.google_document_id)
+                if fetched.permissions is None:
+                    raise EmailDocWriteError("missing_acl")
+                allowed_grants, has_unexpected, _ = check_email_doc_fetch_permissions(
+                    current,
+                    fetched.permissions,
+                    directory=self.directory,
+                    verified_perm_principals=verified_perm_principals,
+                )
+                if has_unexpected:
+                    raise EmailDocWriteError("sharing_incomplete")
+                granted_teams = {g.grantee_id for g in allowed_grants if g.grantee_type == "team"}
+                if not set(verified_groups).issubset(granted_teams):
+                    raise EmailDocWriteError("sharing_incomplete")
+                if current.submitter_share_active and not any(
+                    g.grantee_type == "person" and g.grantee_id == current.submitter_person_id
+                    for g in allowed_grants
+                ):
+                    raise EmailDocWriteError("sharing_incomplete")
+                if self.storage.catalog_email_submission(
+                    current,
+                    fetched,
+                    allowed_grants,
+                    expires_at=source_grant_expiry(
+                        self.now(), self.settings.source_access_max_age_hours
+                    ),
+                    actor="email-reconcile",
+                ):
+                    self._index(self.storage.get_email_submission(submission_id))
         except EmailDocWriteError as exc:
             if exc.code == "unexpected_acl":
                 self.remove(submission_id, actor="security:unexpected_acl")
