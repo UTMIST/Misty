@@ -264,6 +264,14 @@ and skips them.
 - `/doc search query:<text>` (linked) — search the documents you can access and get the top matches
   as titles and links. Replies are always private, because results include your own Drive shares.
   Needs the bot's doc key to carry the literal `act-as-user` scope (an `admin` key does not imply it).
+- `/email <list|status|share|unshare|remove>` (linked, always private) — inspect your archived
+  forwarded email submissions, view their search state (`received` / `indexed` / `delayed` /
+  `failed`), explicitly confirm or revoke team sharing (requires each selected team to have a
+  healthy `synced` Google Group so shared-channel retrieval stays source-authorized), or
+  permanently remove an archived email from Google Drive and Misty's catalog. Needs `emails:read`
+  and `emails:write` alongside `act-as-user` on `DOC_API_KEY`. Forwarded-email audience and
+  removal actions are intentionally excluded from LLM command tools so untrusted email text can
+  never propose widening access or deleting archives.
 
 - `@Misty <question>` (linked) — opens a helper thread and answers using the
   thread's recent user questions. In a thread Misty created, replying directly to one of

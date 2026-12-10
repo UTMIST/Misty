@@ -9,6 +9,7 @@ import promote from './promote.js';
 import team from './team.js';
 import myTeams from './my-teams.js';
 import doc from './doc.js';
+import email from './email.js';
 import channelAccess from './channel-access.js';
 import help from './help.js';
 import record from './record.js';
@@ -31,6 +32,7 @@ export const commands = new Map([
   [team.name, team],
   [myTeams.name, myTeams],
   [doc.name, doc],
+  [email.name, email],
   [channelAccess.name, channelAccess],
   [help.name, help],
   [record.name, record],
