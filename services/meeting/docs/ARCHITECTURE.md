@@ -4,12 +4,10 @@ Why this service is shaped the way it is. For *what it does* and how to run it, 
 
 ## The service that breaks the rules
 
-Every other service on the platform is stateless or state-in-Postgres, and every bot command is a "neutral command" that runs identically on Discord and in the web playground. `meeting` breaks both, deliberately:
-
-- **It holds state in process memory.** One `MeetingSession` per active meeting, for the meeting's duration.
-- **It has no playground equivalent.** Voice capture needs the real Discord surface.
-
-Both fall out of one fact: a live meeting *is* a long-lived stateful thing. There's no way to model "an open audio stream to AWS, per speaker, for 45 minutes" as a stateless request/response. The honest choice was to accept the statefulness and bound it — live state stays ephemeral, completed text is handed off separately, and the constraints are documented explicitly.
+Every other service on the platform is stateless or state-in-Postgres.
+`meeting` holds one `MeetingSession` in process memory for the duration of
+each live recording. Each speaker's audio stream stays open through the
+session. Live state is ephemeral, and completed text is handed off separately.
 
 ## Layering
 

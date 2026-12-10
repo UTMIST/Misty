@@ -66,6 +66,7 @@ class TeamInvitation(BaseModel):
 class TeamMembershipSnapshot(BaseModel):
     organization_id: int
     team_id: int
+    slug: str
     revision: str
     members: list[TeamMember]
     pending: list[TeamInvitation]

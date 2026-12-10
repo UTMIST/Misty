@@ -11,11 +11,10 @@ see each service's own `docs/ARCHITECTURE.md`:
 - [`services/meeting/docs/ARCHITECTURE.md`](../services/meeting/docs/ARCHITECTURE.md)
 - [`services/connectors/docs/ARCHITECTURE.md`](../services/connectors/docs/ARCHITECTURE.md)
 - [`services/gateway/docs/ARCHITECTURE.md`](../services/gateway/docs/ARCHITECTURE.md)
-- [`discord-bot/README.md`](../discord-bot/README.md) — the Discord bot doesn't have a
-  standalone ARCHITECTURE.md yet; the README covers its neutral command shape (a
-  single handler serves both the Discord surface and a browser-based web
-  playground), and its own "Consumer" section below sketches how it sits atop the
-  directory.
+- [`discord-bot/README.md`](../discord-bot/README.md) covers command handlers, the
+  Discord adapter and service clients. The directory's Consumer section below
+  describes the bot's integration with team-tracking.
+
 
 Repository-wide GitHub Q&A is planned separately from the current single-file
 fetcher. See [GitHub retrieval design notes](GITHUB-RETRIEVAL.md) for #333's

@@ -380,7 +380,7 @@ exposed by this API.
 
 | Method and path | Scope | Result |
 |---|---|---|
-| GET `/github/teams/{id}/memberships?organization_id=<id>` | `github-memberships:read` | Complete roster with numeric IDs, logins and roles, pending invitations, and a provider revision |
+| GET `/github/teams/{id}/memberships?organization_id=<id>` | `github-memberships:read` | Complete roster with numeric IDs, the live team `slug`, member logins and roles, pending invitations, and a provider revision |
 | POST `/github/teams/membership-eligibility` | `github-memberships:read` | `{"eligible":true}` for an active organization member whose login matches the supplied numeric account ID |
 | POST `/github/teams/{id}/memberships` | `github-memberships:write` | One guarded add or remove, returning `state` of `active`, `pending` or `removed` |
 

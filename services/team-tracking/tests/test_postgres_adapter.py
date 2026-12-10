@@ -898,8 +898,16 @@ def test_github_membership_reconciliation_contract(adapter):
     check_membership_reconciliation(adapter)
 
 
-@pytest.mark.parametrize(("dispatched", "drift"), [(False, True), (True, False)])
+@pytest.mark.parametrize(
+    ("dispatched", "drift"), [(False, "roster"), (True, None), (True, "rename")]
+)
 def test_github_membership_first_write_restart(adapter, dispatched, drift):
     from test_github_memberships import check_first_write_restart
 
     check_first_write_restart(adapter, dispatched=dispatched, drift=drift)
+
+
+def test_github_membership_retry_cursor(adapter):
+    from test_github_memberships import check_retry_cursor
+
+    check_retry_cursor(adapter)

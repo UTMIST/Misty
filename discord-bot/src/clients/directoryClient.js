@@ -114,14 +114,6 @@ export function createDirectoryClient({ baseUrl, apiKey, fetchImpl = fetch }) {
   }
 
   return {
-    async getSelfKeyScopes() {
-      return send('/api-keys/self', {}, async (resp, parseJson) => {
-        if (!resp.ok) throw new DirectoryUnavailable(`directory returned ${resp.status}`);
-        const body = await parseJson(resp);
-        return body.scopes;
-      });
-    },
-
     getPersonByEmail(email) {
       return getByPath(`/people/by-email/${encodeURIComponent(email)}`);
     },
@@ -240,13 +232,6 @@ export function createDirectoryClient({ baseUrl, apiKey, fetchImpl = fetch }) {
           throw new DirectoryUnavailable(`directory returned ${resp.status}`);
         },
       );
-    },
-
-    async listPeople() {
-      return send('/people', {}, async (resp, parseJson) => {
-        if (!resp.ok) throw new DirectoryUnavailable(`directory returned ${resp.status}`);
-        return parseJson(resp);
-      });
     },
 
     async listTeams({ activeOnly } = {}) {

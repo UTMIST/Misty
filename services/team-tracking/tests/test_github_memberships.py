@@ -35,6 +35,8 @@ class Provider:
         self.fail = None
         self.list_failure = None
         self.add_state = "active"
+        self.slug = "github-ops"
+        self.stale_links = set()
         self.unknown_accounts = {15}
 
     def snapshot(self, mapping):
@@ -43,6 +45,7 @@ class Provider:
         roster = GitHubRoster(
             organization_id=mapping.organization_id,
             team_id=mapping.github_team_id,
+            slug=self.slug,
             revision="0" * 64,
             members=sorted(self.members.values(), key=lambda m: m.github_id),
             pending=self.invites,
@@ -51,7 +54,7 @@ class Provider:
         return roster
 
     def linked(self, member):
-        return member.github_id is not None
+        return member.github_id is not None and member.github_id not in self.stale_links
 
     def eligible(self, org, member):
         assert org == 123
@@ -240,6 +243,24 @@ def test_rejected_first_write_does_not_authorize_new_drift(store):
     assert set(provider.members) == {11, 12, 19}
 
 
+def test_noop_run_keeps_approval_until_a_write_is_confirmed(store):
+    team = setup_team(store)
+    provider = Provider()
+    provider.members.pop(11)
+    sync = GitHubMembershipSync(store, provider)
+    enabled = sync.enable(team.id, sync.preview(team.id).plan, actor="admin")
+
+    report = sync.reconcile(team.id, actor="runner")
+    assert report.run.status == "success"
+    assert enabled.reviewed_fingerprint
+    assert report.reviewed_fingerprint == enabled.reviewed_fingerprint
+
+    provider.members[19] = github_member(19)
+    report = GitHubMembershipSync(store, provider).reconcile(team.id, actor="runner")
+    assert not report.enabled and report.run.error == "reviewed_plan_changed"
+    assert provider.calls == []
+
+
 def test_incomplete_preview_and_rate_limit_stop_writes(store):
     team = setup_team(store)
     provider = Provider()
@@ -283,8 +304,10 @@ def check_first_write_restart(store, *, dispatched, drift):
     assert state.run.status == "running" and state.reviewed_fingerprint
     assert state.first_write.action == "remove" and state.first_write.member.github_id == 11
     provider.change = change
-    if drift:
+    if drift == "roster":
         provider.members[19] = github_member(19)
+    elif drift == "rename":
+        provider.slug = "renamed-on-github"
 
     restarted = GitHubMembershipSync(store, provider)
     report = restarted.reconcile(team.id, actor="runner")
@@ -292,14 +315,16 @@ def check_first_write_restart(store, *, dispatched, drift):
     if drift:
         assert not report.enabled and report.run.error == "reviewed_plan_changed"
         assert provider.calls == ([("remove", 11)] if dispatched else [])
-        assert 19 in provider.members and 13 not in provider.members
+        assert 13 not in provider.members
     else:
         assert report.enabled and report.run.status == "success"
         assert provider.calls == [("remove", 11), ("add", 13)]
 
 
-@pytest.mark.parametrize("dispatched", [False, True])
-@pytest.mark.parametrize("drift", [False, True])
+@pytest.mark.parametrize(
+    ("dispatched", "drift"),
+    [(False, None), (True, None), (False, "roster"), (True, "roster"), (True, "rename")],
+)
 def test_first_write_restart(store, dispatched, drift):
     check_first_write_restart(store, dispatched=dispatched, drift=drift)
 
@@ -401,11 +426,32 @@ def test_definitive_member_failure_leaves_other_changes_retryable(store):
     assert provider.calls == [("remove", 11), ("add", 13), ("remove", 11)]
 
 
-def test_failed_members_do_not_exhaust_next_pass_budget(store, monkeypatch):
-    monkeypatch.setattr("src.github_memberships.MAX_CHANGES", 1)
+def test_addition_rechecks_live_link_after_an_earlier_removal(store):
     team = setup_team(store)
     add_directory_member(store, team, 13)
     provider = Provider()
+    sync = GitHubMembershipSync(store, provider)
+    sync.enable(team.id, sync.preview(team.id).plan, actor="admin")
+
+    def revoke_link(action, member):
+        if action == "remove":
+            provider.stale_links.add(13)
+
+    provider.fail = revoke_link
+    report = sync.reconcile(team.id, actor="runner")
+    assert report.run.status == "partial"
+    assert [(f.github_id, f.code) for f in report.run.failures] == [(13, "link_not_current")]
+    assert provider.calls == [("remove", 11)]
+    assert 13 not in provider.members
+
+
+def check_retry_cursor(store):
+    team = setup_team(store)
+    add_directory_member(store, team, 13)
+    provider = Provider()
+    rejected_ids = range(20, 30)
+    provider.members.pop(11)
+    provider.members.update({github_id: github_member(github_id) for github_id in rejected_ids})
     sync = GitHubMembershipSync(store, provider)
     sync.enable(team.id, sync.preview(team.id).plan, actor="admin")
 
@@ -414,6 +460,16 @@ def test_failed_members_do_not_exhaust_next_pass_budget(store, monkeypatch):
             raise GitHubProviderError("membership_rejected")
 
     provider.fail = refuse_removal
-    assert sync.reconcile(team.id, actor="runner").run.status == "partial"
-    assert sync.reconcile(team.id, actor="runner").run.status == "partial"
-    assert provider.calls == [("remove", 11), ("add", 13)]
+    for _ in range(3):
+        restarted = GitHubMembershipSync(store, provider)
+        assert restarted.reconcile(team.id, actor="runner").run.status == "partial"
+    assert provider.calls[:11] == [
+        *(("remove", github_id) for github_id in rejected_ids),
+        ("add", 13),
+    ]
+    assert 13 in provider.members
+    assert provider.calls[11:] == [("remove", github_id) for github_id in range(20, 24)]
+
+
+def test_retry_cursor_survives_restart(store):
+    check_retry_cursor(store)

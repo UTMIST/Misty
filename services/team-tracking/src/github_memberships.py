@@ -15,6 +15,7 @@ from contracts.github_memberships import (
     MembershipAuthorization,
     MembershipFailure,
     MembershipPreview,
+    MembershipRetryCursor,
     MembershipRun,
     ProtectedGitHubMember,
     UnresolvedMember,
@@ -221,6 +222,7 @@ class GitHubMembershipSync:
             state.version += 1
             state.reviewed_fingerprint = None
             state.first_write = None
+            state.retry_cursor = None
             return self.storage.save_github_membership_sync(state, actor=actor)
 
     def authorize(self, team_id, person_id):
@@ -256,18 +258,15 @@ class GitHubMembershipSync:
                 raise MembershipConflict("sync_paused")
             team_deadline = monotonic() + TEAM_BUDGET_SECONDS
             deadline = min(deadline, team_deadline) if deadline is not None else team_deadline
-            previous_failures = (
-                {(f.action, f.github_id) for f in state.run.failures} if state.run else set()
-            )
             state.last_attempt_at = _utcnow()
             state.run = MembershipRun(status="running")
             self.storage.save_github_membership_sync(state, actor=actor)
-            self._reconcile(mapping, state, deadline, actor, previous_failures)
+            self._reconcile(mapping, state, deadline, actor)
             if state.run.status == "success":
                 state.last_success_at = _utcnow()
             return self.storage.save_github_membership_sync(state, actor=actor)
 
-    def _reconcile(self, mapping, state, deadline, actor, previous_failures):
+    def _reconcile(self, mapping, state, deadline, actor):
         run = state.run
         confirmed = 0
         try:
@@ -293,6 +292,7 @@ class GitHubMembershipSync:
                     state.version += 1
                     state.reviewed_fingerprint = None
                     state.first_write = None
+                    state.retry_cursor = None
                     raise MembershipConflict("reviewed_plan_changed")
                 self._confirm_directory(mapping, members)
                 if recovered:
@@ -300,22 +300,30 @@ class GitHubMembershipSync:
                     state.first_write = None
                     self.storage.save_github_membership_sync(state, actor=actor)
             attempt = state.first_write
-            changes.sort(
-                key=lambda change: (
-                    attempt is not None and change != (attempt.action, attempt.member),
-                    (change[0], change[1].github_id) in previous_failures,
-                )
-            )
+            changes = _ordered_changes(changes, state.retry_cursor, attempt)
+            members_by_id = {member.github_id: member for member in members}
             for action, member in changes[:MAX_CHANGES]:
                 _check_time(deadline)
                 self._confirm_directory(mapping, members)
+                state.retry_cursor = MembershipRetryCursor(
+                    action=action, github_id=member.github_id
+                )
+                if action == "add" and not self.provider.linked(members_by_id[member.github_id]):
+                    run.failures.append(
+                        MembershipFailure(
+                            github_id=member.github_id, action=action, code="link_not_current"
+                        )
+                    )
+                    self.storage.save_github_membership_sync(state, actor=actor)
+                    continue
                 if state.reviewed_fingerprint is not None:
                     state.first_write = _first_write(
                         mapping, state, members, roster, preview, action, member
                     )
-                    self.storage.save_github_membership_sync(state, actor=actor)
+                self.storage.save_github_membership_sync(state, actor=actor)
                 try:
                     self._confirm_directory(mapping, members)
+                    _check_time(deadline)
                     result = self.provider.change(mapping, roster.revision, member, action)
                 except (GitHubProviderError, MembershipConflict) as error:
                     if isinstance(error, MembershipConflict) or not error.uncertain:
@@ -355,12 +363,25 @@ class GitHubMembershipSync:
                     state.first_write = None
                     self.storage.save_github_membership_sync(state, actor=actor)
             run.status = "partial" if run.drift or run.failures else "success"
-            if run.status == "success":
-                state.reviewed_fingerprint = None
-                state.first_write = None
         except (GitHubProviderError, MembershipConflict) as error:
             run.status = "partial" if confirmed or run.failures else "failed"
             run.error = str(error)
+
+
+def _ordered_changes(changes, cursor, first_write):
+    # Rotate in a stable order even if the last attempted change has disappeared.
+    after = (cursor.action == "add", cursor.github_id) if cursor else None
+
+    def priority(change):
+        action, member = change
+        key = (action == "add", member.github_id)
+        return (
+            first_write is None or change != (first_write.action, first_write.member),
+            after is not None and key <= after,
+            key,
+        )
+
+    return sorted(changes, key=priority)
 
 
 def _member_roles(roster: GitHubRoster):
@@ -378,12 +399,17 @@ def _changed_member_roles(roster, member, action):
 
 def _matches_change(before: GitHubRoster, after: GitHubRoster, member: GitHubMember, action):
     return (
-        _changed_member_roles(before, member, action) == _member_roles(after)
+        _roster_identity(before) == _roster_identity(after)
+        and _changed_member_roles(before, member, action) == _member_roles(after)
         and before.pending == after.pending
     )
 
 
-def _recovery_fingerprint(mapping, state, members, preview, member_roles):
+def _roster_identity(roster: GitHubRoster):
+    return roster.organization_id, roster.team_id, roster.slug
+
+
+def _recovery_fingerprint(mapping, state, members, roster, preview, member_roles):
     return _fingerprint(
         [
             str(mapping.team_id),
@@ -391,6 +417,7 @@ def _recovery_fingerprint(mapping, state, members, preview, member_roles):
             mapping.organization_id,
             mapping.github_team_id,
             mapping.slug,
+            _roster_identity(roster),
             state.version,
             [member.model_dump(mode="json") for member in members],
             member_roles,
@@ -411,7 +438,12 @@ def _first_write(mapping, state, members, roster, preview, action, member):
         action=action,
         member=member,
         expected_fingerprint=_recovery_fingerprint(
-            mapping, state, members, remaining, _changed_member_roles(roster, member, action)
+            mapping,
+            state,
+            members,
+            roster,
+            remaining,
+            _changed_member_roles(roster, member, action),
         ),
     )
 
@@ -437,6 +469,6 @@ def _confirmed_first_write(mapping, state, members, roster, preview):
         )
         member_roles[member.github_id] = (member.login.lower(), "member")
     return (
-        _recovery_fingerprint(mapping, state, members, preview, member_roles)
+        _recovery_fingerprint(mapping, state, members, roster, preview, member_roles)
         == attempt.expected_fingerprint
     )

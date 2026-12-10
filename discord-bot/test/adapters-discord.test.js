@@ -86,7 +86,6 @@ test('interactionToIntent extracts flat options', () => {
   };
   const intent = interactionToIntent(interaction, linkLike);
   assert.equal(intent.commandName, 'link');
-  assert.equal(intent.surface, 'discord');
   assert.equal(intent.discordGuildId, 'guild-1');
   assert.equal(intent.discordChannelId, 'channel-9');
   assert.equal(intent.channelUsedParent, false);

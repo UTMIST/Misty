@@ -99,19 +99,16 @@ test('dispatch: Discord handler context includes beta commands only in the testi
   const appContext = { discordGuildId: 'testing' };
 
   const production = await dispatch(
-    { surface: 'discord', discordGuildId: 'production', commandName: 'help' },
+    { discordGuildId: 'production', commandName: 'help' },
     { commands, appContext },
   );
   assert.equal(production.content, 'help');
 
   const testing = await dispatch(
-    { surface: 'discord', discordGuildId: 'testing', commandName: 'help' },
+    { discordGuildId: 'testing', commandName: 'help' },
     { commands, appContext },
   );
   assert.equal(testing.content, 'doc,help');
-
-  const web = await dispatch({ surface: 'web', commandName: 'help' }, { commands, appContext });
-  assert.equal(web.content, 'doc,help');
 });
 
 test('dispatch: optional identification degrades to anonymous when directory is unavailable', async () => {

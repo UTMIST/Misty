@@ -1,4 +1,3 @@
-import { buildServer } from '../src/web/server.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import command from '../src/commands/github.js';
@@ -166,53 +165,6 @@ test('disabled and failed linking do not expose provider errors', async () => {
   });
   assert.equal(result.ephemeral, true);
   assert.ok(!result.content.includes('SECRET'));
-});
-
-test('web personas only reach the fake, including after reset', async () => {
-  let calls = 0;
-  const realLinks = {
-    request() {
-      calls += 1;
-      throw new Error('must not call real connector');
-    },
-  };
-  const appContext = {
-    githubLinks: realLinks,
-    directory: {
-      async getPersonByDiscordId() {
-        return { id: 'person-id', active: true, access_level: 'member' };
-      },
-    },
-  };
-  const server = await buildServer({
-    commands: new Map([['github', command]]),
-    appContext,
-    onReset: async () => {
-      appContext.githubLinks = realLinks;
-    },
-  });
-  try {
-    for (const action of ['connect', 'confirm', 'status', 'unlink']) {
-      const response = await server.inject({
-        method: 'POST',
-        url: '/api/commands/github/run',
-        payload: { actingAs: '123', options: { action, code: 'preview' } },
-      });
-      assert.equal(response.statusCode, 200);
-      assert.match(response.json().content, /Playground simulation/);
-      assert.equal(response.json().ephemeral, true);
-    }
-    await server.inject({ method: 'POST', url: '/api/reset' });
-    const response = await server.inject({
-      method: 'POST',
-      url: '/api/commands/github/run',
-      payload: { actingAs: '456', options: { action: 'connect' } },
-    });
-    assert.match(response.json().content, /Playground simulation/);
-    assert.equal(calls, 0);
-  } finally {
-    await server.close();
-  }
 });
 
 test('Discord unlink explains remote revocation uncertainty privately', async () => {

@@ -38,7 +38,7 @@ Full list, and what each zone covers: docs/CODE-OWNERSHIP.md
 
 <!--
 The steps a reviewer runs to see it working. Be concrete — a curl with the
-expected status, a command with the expected output, or the playground flow.
+expected status, a command with the expected output, or the Discord steps to reproduce.
 -->
 
 ```bash

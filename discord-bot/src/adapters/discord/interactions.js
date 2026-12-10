@@ -53,7 +53,6 @@ export function interactionToIntent(interaction, command) {
     : command.options;
   const scope = channelScopeFromInteraction(interaction);
   return {
-    surface: 'discord',
     ...scope,
     commandName: interaction.commandName,
     options: extractOptions(interaction, activeOptions),

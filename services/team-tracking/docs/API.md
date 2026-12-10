@@ -38,19 +38,13 @@ Each endpoint requires a specific scope. A key only reaches an endpoint if its s
 | Providers | `providers:read` |
 | Identifiers | `identifiers:read`, `identifiers:write` |
 | Channels | `channels:read`, `channels:write` |
-| Dev-only | `dev:spoof` — local-dev only; refused against `TT_ENV=production` at both issuance and request time |
+| Dev-only | `dev:spoof` — legacy marker; refused against `TT_ENV=production` at both issuance and request time |
 | Wildcard | `admin` — grants every scope, but does NOT satisfy the `dev:spoof` guard |
 
 The required scope for each endpoint is listed in its section below.
 
-The **`dev:spoof`** scope is the discord-bot playground's declaration that it
-runs in a spoofable dev environment. It is not required by any endpoint; its
-presence gates the discord-bot's own startup guard (which refuses to enable
-its "Acting as any Discord ID" mode without it). Team-tracking, in turn,
-refuses to *issue* keys with this scope against `TT_ENV=production` — and
-refuses to *serve* requests bearing them against production, even if the key
-somehow slipped in via a copied DB. See [DEPLOYMENT.md](DEPLOYMENT.md) for
-`TT_ENV` semantics.
+The legacy `dev:spoof` scope grants no permissions. Production refuses
+issuance and rejects requests bearing keys with that scope.
 
 ### Attested actor (`created_by` / `updated_by`)
 
@@ -94,15 +88,14 @@ Error responses always include a `detail` field in the JSON body describing the 
 Return the calling key's own name and scopes. **Scope:** none beyond a valid
 API key — any authenticated caller can introspect its own key.
 
-Used primarily by consumers (e.g., the discord-bot) to decide at startup
-whether they hold the scopes required for the mode they intend to run in.
+Consumers can use it to verify a key and inspect its permissions.
 
 **Response** (`200 OK`):
 
 ```json
 {
-  "name": "discord-bot-playground",
-  "scopes": ["dev:spoof", "identifiers:read", "identifiers:write", "people:read", "people:write"]
+  "name": "discord-bot",
+  "scopes": ["identifiers:read", "identifiers:write", "people:read", "people:write"]
 }
 ```
 

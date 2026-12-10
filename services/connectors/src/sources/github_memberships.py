@@ -196,6 +196,7 @@ class GitHubMembershipsProvider(GitHubTeamsProvider):
         return TeamMembershipSnapshot(
             organization_id=organization_id,
             team_id=team_id,
+            slug=team.slug,
             revision=revision,
             members=members,
             pending=pending,

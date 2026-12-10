@@ -63,10 +63,9 @@ Set it in `.env`:
 TT_ENV=production
 ```
 
-The `dev:spoof` scope is a development affordance used by the discord-bot
-web playground to act as arbitrary Discord users. Attempting to issue such a
-key against a `TT_ENV=production` instance is refused by the CLI, and any
-request presenting one is 403'd at request time — belt-and-suspenders.
+The legacy `dev:spoof` scope grants no directory permissions. In production,
+the CLI refuses to issue keys with that scope and the API returns 403 when a
+caller presents one.
 
 The default dev bootstrap key is `dev-api-key-change-me` (set in `.env`). Pass it as `X-API-Key` on every request:
 

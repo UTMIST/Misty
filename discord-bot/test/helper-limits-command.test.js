@@ -44,7 +44,6 @@ test('dispatch treats Discord null optional fields as absent', async () => {
   };
   const result = await dispatch(
     {
-      surface: 'discord',
       commandName: 'helper-limits',
       subcommand: 'set',
       options: { max_requests: '3', window_seconds: null },
@@ -66,7 +65,6 @@ test('dispatch rejects a helper-limits set with no Discord options', async () =>
   };
   const result = await dispatch(
     {
-      surface: 'discord',
       commandName: 'helper-limits',
       subcommand: 'set',
       options: { max_requests: null, window_seconds: null },

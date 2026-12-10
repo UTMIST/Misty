@@ -146,7 +146,7 @@ def prod_env(monkeypatch, env_key):
 
 
 def test_dev_spoof_key_rejected_when_tt_env_production(client, adapter, prod_env):
-    plaintext = _issue_key_with_scopes(adapter, "playground-key", ["people:read", "dev:spoof"])
+    plaintext = _issue_key_with_scopes(adapter, "spoof-key", ["people:read", "dev:spoof"])
     resp = client.get("/role_kinds", headers={"X-API-Key": plaintext})
     assert resp.status_code == 403
     assert "dev:spoof" in resp.json()["detail"]
@@ -154,7 +154,7 @@ def test_dev_spoof_key_rejected_when_tt_env_production(client, adapter, prod_env
 
 def test_dev_spoof_key_allowed_when_tt_env_local(client, adapter):
     # No prod_env — default local
-    plaintext = _issue_key_with_scopes(adapter, "playground-key", ["role_kinds:read", "dev:spoof"])
+    plaintext = _issue_key_with_scopes(adapter, "spoof-key", ["role_kinds:read", "dev:spoof"])
     resp = client.get("/role_kinds", headers={"X-API-Key": plaintext})
     assert resp.status_code == 200
 
@@ -173,7 +173,7 @@ def test_admin_scope_does_not_bypass_dev_spoof_guard(client, adapter, prod_env):
 
 
 def test_dev_spoof_rejection_logs_warning(client, adapter, prod_env, caplog):
-    plaintext = _issue_key_with_scopes(adapter, "playground-key", ["dev:spoof"])
+    plaintext = _issue_key_with_scopes(adapter, "spoof-key", ["dev:spoof"])
     with caplog.at_level(logging.WARNING, logger="team_tracking.audit"):
         client.get("/role_kinds", headers={"X-API-Key": plaintext})
     assert any("dev:spoof" in rec.message and "production" in rec.message for rec in caplog.records)
@@ -184,7 +184,7 @@ def test_dev_spoof_rejection_warning_is_valid_json(client, adapter, prod_env, ca
     so downstream log aggregators (Loki/CloudWatch/etc.) can parse it uniformly."""
     import json
 
-    plaintext = _issue_key_with_scopes(adapter, "some-playground-key", ["dev:spoof"])
+    plaintext = _issue_key_with_scopes(adapter, "some-spoof-key", ["dev:spoof"])
     with caplog.at_level(logging.WARNING, logger="team_tracking.audit"):
         client.get("/role_kinds", headers={"X-API-Key": plaintext})
 
@@ -194,4 +194,4 @@ def test_dev_spoof_rejection_warning_is_valid_json(client, adapter, prod_env, ca
     assert parsed["event"] == "dev_spoof_key_rejected"
     assert parsed["scope"] == "dev:spoof"
     assert parsed["tt_env"] == "production"
-    assert parsed["key_name"] == "some-playground-key"
+    assert parsed["key_name"] == "some-spoof-key"

@@ -38,6 +38,7 @@ class GitHubInvitation(BaseModel):
 class GitHubRoster(BaseModel):
     organization_id: int
     team_id: int
+    slug: str = Field(pattern=r"^[A-Za-z0-9-]{1,100}$")
     revision: str = Field(pattern=r"^[0-9a-f]{64}$")
     members: list[GitHubMember] = Field(max_length=250)
     pending: list[GitHubInvitation] = Field(max_length=250)
@@ -91,6 +92,11 @@ class FirstMembershipWrite(BaseModel):
     expected_fingerprint: str
 
 
+class MembershipRetryCursor(BaseModel):
+    action: Literal["add", "remove"]
+    github_id: GitHubAccountId
+
+
 class MembershipSyncState(BaseModel):
     team_id: UUID
     enabled: bool = False
@@ -98,6 +104,7 @@ class MembershipSyncState(BaseModel):
     protected_github_ids: list[GitHubAccountId] = Field(default_factory=list)
     reviewed_fingerprint: str | None = Field(default=None, exclude=True)
     first_write: FirstMembershipWrite | None = Field(default=None, exclude=True)
+    retry_cursor: MembershipRetryCursor | None = Field(default=None, exclude=True)
     last_attempt_at: datetime | None = None
     last_success_at: datetime | None = None
     run: MembershipRun | None = None

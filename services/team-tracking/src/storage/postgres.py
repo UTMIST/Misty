@@ -945,6 +945,7 @@ class PostgresStorageAdapter:
         values["updated_by"] = actor
         values["reviewed_fingerprint"] = state.reviewed_fingerprint
         values["first_write"] = state.first_write.model_dump() if state.first_write else None
+        values["retry_cursor"] = state.retry_cursor.model_dump() if state.retry_cursor else None
         stmt = pg_insert(table).values(team_id=state.team_id, **values)
         try:
             with self._engine.begin() as conn:

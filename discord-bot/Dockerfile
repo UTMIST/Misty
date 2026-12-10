@@ -14,7 +14,7 @@ COPY . .
 
 ENV NODE_ENV=production
 
-# Env vars (DISCORD_TOKEN, DIRECTORY_BASE_URL, DIRECTORY_API_KEY, ENABLE_*) are
+# Env vars (DISCORD_TOKEN, DIRECTORY_BASE_URL, DIRECTORY_API_KEY, ENABLE_DISCORD) are
 # injected by the hosting platform. The container does NOT read a .env file, so
 # we invoke node directly rather than `npm start` (which passes --env-file=.env).
 CMD ["node", "src/index.js"]

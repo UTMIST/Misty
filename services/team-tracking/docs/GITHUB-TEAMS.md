@@ -116,12 +116,13 @@ current directory roster and verified generations, GitHub roster and roles,
 pending invitations, the proposed protected IDs, and applicable organization
 membership. The approval plan expires five minutes after it is issued.
 Changed evidence returns `409 stale_plan` during enablement. If the evidence
-has changed by the first scheduled run, reconciliation pauses the team with
+changes before the first confirmed write, reconciliation pauses the team with
 `reviewed_plan_changed`. Read a fresh preview and enable it again.
+Runs with no changes leave the approval in place.
 If the runner stops during its first write, it keeps the approval and the
 expected result of that write. On restart it can retry an unchanged plan or
-continue after confirming that only the expected change occurred. Other changes
-pause the team for a new review.
+continue after confirming that only the expected change occurred. Other changes,
+including a GitHub team rename, pause the team for a new review.
 
 Add one `protected_github_ids` query parameter per numeric account ID to preview
 preserving manually managed ordinary members. Send the same IDs with the plan
@@ -133,7 +134,8 @@ When re-enabling a paused team, include the IDs again to keep those protections.
 - Desired membership comes from current directory memberships on active teams
   with active people. A GitHub account must have a verified directory identity
   and a fresh connector status for the same numeric account and link
-  generation. An unresolved link is shown on the preview. When an active
+  generation. The runner checks that link again before each addition.
+  An unresolved link is shown on the preview. When an active
   member still has a directory identity during relinking, its matching
   provider account is protected until the link resolves or is removed.
 - Adds use the ordinary GitHub `member` role and require current membership in
@@ -159,6 +161,8 @@ When re-enabling a paused team, include the IDs again to keep those protections.
   changes. GitHub's API has no conditional membership mutation. Changes
   concurrent with a request already in flight are checked on its return and
   are reconciled from a fresh observation on the next run.
+- Scheduled runs resume after the last attempted change so repeated member
+  rejections cannot prevent later changes from getting a turn.
 
 The authorization route checks current local state and verifies the link
 before returning the numeric IDs, mapping version and link generation. Ended

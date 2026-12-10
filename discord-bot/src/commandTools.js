@@ -243,7 +243,6 @@ export function createCommandTools({ appContext }) {
         let promotionTarget;
         let promotionApplied = false;
         const intent = Object.freeze({
-          surface: 'discord',
           commandName,
           subcommand,
           get options() {

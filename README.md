@@ -49,7 +49,7 @@ Root [`VERSION`](VERSION) identifies the platform release candidate; immutable
 | [meeting](services/meeting/README.md) | Live transcription, minutes/PDF and live Q&A | `/record` and `/qna`; completed text can be handed to the catalog. One process owns live sessions. |
 | [connectors](services/connectors/README.md) | Google/GitHub fetch, Google discovery and meeting-Doc operations | Catalog consumer with separate read, discovery and writer scopes/credentials; no local database. |
 | [gateway](services/gateway/README.md) | Scoped public API backed by private services | Discord identity resolution and opt-in email login for active directory members; external consumers need an issued `gw_` key with the operation's scopes. |
-| [discord-bot](discord-bot/README.md) | Slash commands, mention/DM helper, voice recording and local web playground | Commands register globally. Live Q&A remains in progress; helper tools require explicit activation. |
+| [discord-bot](discord-bot/README.md) | Slash commands, mention/DM helper, and voice recording | Commands register globally. Live Q&A remains in progress; helper tools require explicit activation. |
 
 This is the implemented surface. Use the [deployment runbook](docs/RAILWAY-DEPLOYMENT.md)
 for environment setup and acceptance; record deployment results in the release PR.
@@ -114,9 +114,8 @@ Misty/
 │                                       scopes, FastAPI deps, audit middleware); a pure leaf
 │                                       consumed by all seven services via thin shims
 │
-├── discord-bot/                       Discord frontend + web playground
+├── discord-bot/                       Discord frontend
 │   ├── src/                           Node.js + discord.js
-│   ├── scripts/dev-web.js             Local playground orchestrator (ephemeral scratch DB)
 │   ├── docs/CONTRIBUTING.md           Adding commands, clients, and auth policies
 │   ├── Dockerfile, railway.json       Production image + Railway config
 │   └── test/                          node --test
@@ -173,9 +172,9 @@ Stand up individual services as needed:
 - **Meeting API** — [`services/meeting/README.md`](services/meeting/README.md). Port **8004**, no database, no Docker.
 - **Connectors API** — [`services/connectors/README.md`](services/connectors/README.md). Port **8005**, no database, no Docker.
 - **Gateway API** — [`services/gateway/README.md`](services/gateway/README.md). Port **8006**, Postgres **5435**; requires an issued `gw_` key.
-- **Discord bot** — [`discord-bot/README.md`](discord-bot/README.md). Two modes:
-  - `npm start` — real Discord surface (needs a bot token).
-  - `npm run dev:web` — browser-based playground on `http://localhost:3001`, no Discord token needed. Orchestrates its own scratch team-tracking + ephemeral DB, so it's fully self-contained for hacking on commands. Voice capture needs the real Discord surface; **Meetings → Preview meeting delivery** simulates stop, link delivery and recovery offline.
+- **Discord bot** — run `npm start` with a local Discord application. See the
+  [bot setup guide](discord-bot/README.md). For hosted branch testing, use
+  [Misty Dev](docs/pr-previews.md), which shares Misty Staging's databases.
 
 > ⚠️ **documentation-system and verification both bind host port 5434** for their dev Postgres, so they can't run locally at the same time as configured. Remap one to an unused host port and update its `DATABASE_URL`; gateway already uses 5435, so 5436 is an option if free. Deployments are unaffected — each has its own Neon project.
 

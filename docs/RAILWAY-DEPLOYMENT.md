@@ -33,11 +33,9 @@ one-worker limit and the compute eligibility cache unchanged.
 MCP sign-in additionally needs migration 003, `MCP_ENABLED`, and an `https`
 `GATEWAY_PUBLIC_URL`; see [MCP sign-in](../services/gateway/docs/DEPLOYMENT.md#enable-mcp-sign-in).
 
-For the optional persistent `dev` environment used to test one PR at a
-time with a dedicated Discord bot, see [PR previews](pr-previews.md). That
-runbook covers the dev application's variables, database isolation, singleton
-bot volume, and selection command. The existing staging and production
-deployment flow is unchanged.
+[Misty Dev](pr-previews.md) runs selected branch code in the persistent `dev`
+environment, uses a dedicated Discord application, and shares the Misty Staging
+databases. Its runbook covers branch selection, credentials and the bot volume.
 
 ## Prerequisites
 - A Railway account + the `railway` CLI (`railway login`).
@@ -196,7 +194,7 @@ Set these per environment (staging vs production) per service.
 | `DISCORD_TOKEN` | staging app / prod app token |
 | `DISCORD_CLIENT_ID` | per app |
 | `DISCORD_GUILD_ID` | test guild (staging) / blank (prod) |
-| `ENABLE_DISCORD` / `ENABLE_WEB` | `true` / `false` |
+| `ENABLE_DISCORD` | `true` |
 | `HELPER_USER_MAX_REQUESTS` / `HELPER_USER_WINDOW_SECONDS` | optional helper allowance overrides; see [bot configuration and reset semantics](../discord-bot/README.md#helper-bot-request-limits) |
 | `HELPER_TOOLS_ENABLED` | defaults to `false`; literal `true` enables Discord document tools after retrieval/channel setup; see [helper configuration and access checks](../discord-bot/README.md#helper-document-tools) |
 | `PORT` | Railway-injected port for the Discord readiness listener; defaults to `3002` locally |

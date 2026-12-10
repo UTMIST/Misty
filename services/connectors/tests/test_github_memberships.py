@@ -130,6 +130,7 @@ def test_pagination_roles_pending_stale_guard_and_numeric_identity(monkeypatch):
     provider = make_provider(github.handle)
     monkeypatch.setattr(provider, "_get_token", lambda **_: "test")
     snapshot = provider.snapshot(77, organization_id=123)
+    assert snapshot.slug == "flat"
     assert [(m.github_id, m.role) for m in snapshot.members] == [(1, "maintainer"), (2, "member")]
     assert ("all", "2") in github.pages
     assert snapshot.pending[0].model_dump() == {

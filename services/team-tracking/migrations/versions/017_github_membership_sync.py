@@ -28,6 +28,7 @@ def upgrade():
         sa.Column("version", sa.Integer(), nullable=False),
         sa.Column("reviewed_fingerprint", sa.Text()),
         sa.Column("first_write", JSONB()),
+        sa.Column("retry_cursor", JSONB()),
         sa.Column(
             "protected_github_ids", JSONB(), nullable=False, server_default=sa.text("'[]'::jsonb")
         ),
