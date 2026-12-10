@@ -122,7 +122,9 @@ class GoogleEmailDocWriter:
             if not isinstance(response, dict) or not isinstance(response.get("permissions"), list):
                 raise EmailDocWriteError("acl_unavailable")
             for raw in response["permissions"]:
-                if not isinstance(raw, dict) or raw.get("deleted"):
+                if not isinstance(raw, dict):
+                    raise EmailDocWriteError("acl_unavailable")
+                if raw.get("deleted"):
                     continue
                 permission_id = raw.get("id")
                 principal_type = raw.get("type")
@@ -148,7 +150,7 @@ class GoogleEmailDocWriter:
                 if principal_type not in {"user", "group", "domain", "anyone"}:
                     if raw.get("view") == "published":
                         continue
-                    continue
+                    raise EmailDocWriteError("acl_unavailable")
                 principal = (
                     raw.get("emailAddress")
                     if principal_type in {"user", "group"}
@@ -460,6 +462,7 @@ class GoogleEmailDocWriter:
             # 2. Check effective permissions and grant missing team Google Group reader shares
             # (even when a requested group is in self.admins without an existing grant).
             # Capture creation errors so requested revocations still execute below.
+            group_create_uncertain = False
             group_perm_ids_by_email: dict[str, set[str]] = {}
             for email in sorted(groups):
                 existing_group_ids = {
@@ -489,6 +492,8 @@ class GoogleEmailDocWriter:
                             raise EmailDocWriteError("sharing_incomplete")
                         existing_group_ids.add(perm_id)
                     except EmailDocWriteError as exc:
+                        if exc.uncertain:
+                            group_create_uncertain = True
                         grant_error = grant_error or exc
                 group_perm_ids_by_email[email] = existing_group_ids
 
@@ -498,31 +503,36 @@ class GoogleEmailDocWriter:
             keep_perm_ids = submitter_perm_ids | all_group_perm_ids
 
             # 3. Revoke any prior direct reader shares no longer in target set.
-            # Runs even if an unrelated grant creation failed above, so departed
-            # members and obsolete groups are never left with Drive access.
+            # Attempt every independent deletion even if one fails, and preserve
+            # existing grants whose alias lookup was inconclusive (uncertain error).
             revoked_perm_ids: set[str] = set()
+            revoke_error: EmailDocWriteError | None = None
             for p in permissions:
                 if p.role == "owner" or p.inherited:
                     continue
                 if self._is_infra_permission(p):
                     continue
-                # If an active submitter's grant lookup/create failed transiently,
-                # avoid revoking an existing user permission that may be their
-                # canonicalized alias; departed members (submitter is None) are always revoked.
                 if p.principal_type == "user" and submitter is not None and submitter_create_failed:
                     continue
+                if p.principal_type == "group" and groups and group_create_uncertain:
+                    continue
                 if p.permission_id not in keep_perm_ids:
-                    _execute(
-                        drive.permissions().delete(
-                            fileId=document_id,
-                            permissionId=p.permission_id,
-                            supportsAllDrives=True,
+                    try:
+                        _execute(
+                            drive.permissions().delete(
+                                fileId=document_id,
+                                permissionId=p.permission_id,
+                                supportsAllDrives=True,
+                            )
                         )
-                    )
-                    revoked_perm_ids.add(p.permission_id)
+                        revoked_perm_ids.add(p.permission_id)
+                    except EmailDocWriteError as exc:
+                        revoke_error = revoke_error or exc
 
             if grant_error is not None:
                 raise grant_error
+            if revoke_error is not None:
+                raise revoke_error
 
             # 4. Authoritative read-back check before returning ACL evidence.
             # Recognizes Drive-canonicalized primary addresses via preserved permission IDs

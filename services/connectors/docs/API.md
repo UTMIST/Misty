@@ -387,7 +387,7 @@ credentials as `/google/docs`, with its own admin allowlist
 | `POST /google/email-docs/search` | `email-doc-write` | Reconcile an existing Doc by `submission_id` (`EmailDocSearch`) |
 | `PUT /google/email-docs/{document_id}/sharing` | `email-doc-write` | Reconcile private submitter + reader-group permissions (`EmailDocSharing`) |
 | `POST /google/email-docs/{document_id}/fetch` | `email-doc-fetch` | Owner-read archived email Doc text |
-| `GET /google/email-docs/{document_id}/status` | `email-doc-fetch` | Check Doc status (`active`, `trashed`, `inaccessible`) |
+| `GET /google/email-docs/{document_id}/status` | `email-doc-fetch` | Check Doc status (`exists`, `trashed`, `inaccessible`) |
 | `DELETE /google/email-docs/{document_id}` | `email-doc-write` | Permanently delete an archived email Doc |
 
 Errors return `detail: {code, uncertain}` (`503` when `writer_not_configured`,

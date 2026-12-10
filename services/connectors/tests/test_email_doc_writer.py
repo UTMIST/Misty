@@ -605,3 +605,95 @@ def test_allowlisted_direct_reader_must_be_absent_on_readback_after_revocation()
     with pytest.raises(EmailDocWriteError, match="unexpected_acl"):
         w.share("doc", None, [])
     assert pres_pid in drive.revoked
+
+
+def test_partial_delete_failure_still_attempts_remaining_obsolete_revocations():
+    import httplib2
+    from googleapiclient.errors import HttpError
+
+    drive = Drive()
+    w = make_writer(drive)
+    w.share("doc", "alice@utmist.ca", ["old-team@utmist.ca"])
+    alice_pid = next(
+        p["id"] for p in drive.perms["doc"] if p.get("emailAddress") == "alice@utmist.ca"
+    )
+    group_pid = next(
+        p["id"] for p in drive.perms["doc"] if p.get("emailAddress") == "old-team@utmist.ca"
+    )
+
+    perms_api = drive.permissions()
+    orig_delete = perms_api.delete
+
+    def flaky_delete(**kwargs):
+        if kwargs.get("permissionId") == alice_pid:
+
+            def _raise_503():
+                raise HttpError(httplib2.Response({"status": "503"}), b"transient")
+
+            return Request(_raise_503)
+        return orig_delete(**kwargs)
+
+    perms_api.delete = flaky_delete
+    drive.permissions = lambda: perms_api
+
+    with pytest.raises(EmailDocWriteError, match="google_503"):
+        w.share("doc", None, [])
+
+    # Even though deleting Alice hit 503, old-team@utmist.ca was still revoked!
+    assert group_pid in drive.revoked
+    remaining = {p.get("emailAddress") for p in drive.perms["doc"]}
+    assert "old-team@utmist.ca" not in remaining
+    assert "alice@utmist.ca" in remaining
+
+
+def test_inconclusive_group_alias_lookup_preserves_existing_group_while_revoking_departed_member():
+    import httplib2
+    from googleapiclient.errors import HttpError
+
+    drive = Drive()
+    drive.canonical_emails["sponsorship-alias@utmist.ca"] = "sponsorship@utmist.ca"
+    w = make_writer(drive)
+    w.share("doc", "alice@utmist.ca", ["sponsorship-alias@utmist.ca"])
+    alice_pid = next(
+        p["id"] for p in drive.perms["doc"] if p.get("emailAddress") == "alice@utmist.ca"
+    )
+    group_pid = next(
+        p["id"] for p in drive.perms["doc"] if p.get("emailAddress") == "sponsorship@utmist.ca"
+    )
+
+    # Now Drive returns 503 when reapplying sponsorship-alias@utmist.ca while Alice departed!
+    perms_api = drive.permissions()
+    orig_create = perms_api.create
+
+    def failing_group_create(**kwargs):
+        if kwargs.get("body", {}).get("emailAddress") == "sponsorship-alias@utmist.ca":
+
+            def _raise_503():
+                raise HttpError(httplib2.Response({"status": "503"}), b"transient")
+
+            return Request(_raise_503)
+        return orig_create(**kwargs)
+
+    perms_api.create = failing_group_create
+    drive.permissions = lambda: perms_api
+
+    with pytest.raises(EmailDocWriteError, match="google_503"):
+        w.share("doc", None, ["sponsorship-alias@utmist.ca"])
+
+    # Departed Alice was revoked, and the selected group's existing primary permission was preserved!
+    assert alice_pid in drive.revoked
+    assert group_pid not in drive.revoked
+    remaining = {p.get("emailAddress") for p in drive.perms["doc"]}
+    assert "alice@utmist.ca" not in remaining
+    assert "sponsorship@utmist.ca" in remaining
+
+
+def test_unclassifiable_live_permission_fails_closed_on_folder_check():
+    drive = Drive()
+    drive.perms["email-root"].append(
+        {"id": "p_mystery", "role": "reader"}  # live entry missing `type`
+    )
+    w = make_writer(drive)
+    with pytest.raises(EmailDocWriteError, match="acl_unavailable"):
+        w.create(make_body())
+    assert drive.created == []
