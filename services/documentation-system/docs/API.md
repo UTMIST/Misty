@@ -986,11 +986,14 @@ responses and audit logs omit message bodies, `untrusted_claimed_headers`,
 
 | Method/path | Scope | Behavior |
 |---|---|---|
-| `POST /email-submissions/poll?limit=25&max_pages=5&page_token=&advance_watermark=true` | `emails:write` | Poll unseen `INBOX` messages via connectors (returning `next_page_token` to resume pagination across batches), bind active members, send due receipts, prune expired rows |
+| `POST /email-submissions/poll?limit=25&max_pages=5&page_token=&advance_watermark=true` | `emails:write` | Poll unseen `INBOX` messages via connectors (returning `next_page_token` to resume pagination across batches), archive private Google Docs, index chunks, send due receipts, prune expired rows |
+| `POST /email-submissions/retry-due?limit=25` | `emails:write` | Reconcile uncertain/pending email Docs, retry `index_pending=true`, apply member-departure revocations, and complete removals/expiry |
 | `POST /email-submissions/poll-runs/{run_id}` | `emails:write` | Acquire singleton poller guard (`200` acquired, `409` occupied) |
 | `DELETE /email-submissions/poll-runs/{run_id}` | `emails:write` | Release matching poller guard (`200` released, `409` mismatch/absent) |
-| `GET /email-submissions` | `emails:read` + `act-as-user` + `X-On-Behalf-Of` (or `emails:admin`) | List sanitized submissions (`?status=&receipt_status=`) |
+| `GET /email-submissions` | `emails:read` + `act-as-user` + `X-On-Behalf-Of` (or `emails:admin`) | List sanitized submissions (`?status=&receipt_status=`), including `search_status`, `requested_audience`, and `confirmed_audience` (`null` while `sharing_sync_pending` is `true`) |
 | `GET /email-submissions/{submission_id}` | `emails:read` + `act-as-user` + `X-On-Behalf-Of` (or `emails:admin`) | Inspect one sanitized submission (`404` when absent or owned by another person) |
+| `PUT /email-submissions/{submission_id}/sharing` | `emails:write` + `act-as-user` + `X-On-Behalf-Of` | `{team_ids: [UUID]}` or `{add_team_ids?: [UUID], remove_team_ids?: [UUID]}` (with optional `expected_version`) updates team sharing on Google Drive (`team_ids: []` revokes all team access back to private-to-submitter), fences revoked catalog grants before Drive mutation, verifies synced Google Group ACL read-back, and updates catalog `google_drive` grants |
+| `POST /email-submissions/{submission_id}/remove` | `emails:write` + `act-as-user` + `X-On-Behalf-Of` (or `emails:admin`) | Tombstone submission, fence Google IDs against replay/re-ingest, purge catalog Doc/content/chunks/grants, and permanently delete Google Doc(s) |
 | `POST /email-submissions/{submission_id}/fail` | `emails:admin` | `{error_code}` marks an accepted submission failed and queues one terminal failure notice |
 | `POST /email-submissions/{submission_id}/retry-notifications` | `emails:admin` | `?kind=receipt\|failure_notice` reconciles or retries a due/failed notification |
 
@@ -1033,3 +1036,25 @@ responses and audit logs omit message bodies, `untrusted_claimed_headers`,
    emails are never sent blindly. Notification errors are tracked in
    `notification_last_error` so sending or retrying a failure notice never
    overwrites or clears the submission's `last_error`.
+5. **Private Google Doc archival, explicit team sharing, removal, and search status (`#458`–`#460`):**
+   - Each accepted submission creates one private native Google Doc via `/google/email-docs`
+     preserving subject, received date, verified submitter attribution, forwarder note,
+     untrusted claimed quoted headers, omitted-attachment metadata, and truncation notices
+     without fetching embedded links. Ambiguous creates (`uncertain: true`) reconcile via
+     `POST /google/email-docs/search` before retrying and never overwrite an adopted canonical ID.
+   - By default, only the verified active submitter receives a `user` `reader` Drive share.
+     `PUT /email-submissions/{id}/sharing` accepts either a full `team_ids` list or atomic
+     `add_team_ids`/`remove_team_ids` deltas (plus optional optimistic `expected_version`,
+     returning `409` on concurrent edits), resolves newly added active teams and requires each
+     to have a healthy `synced` Google Group (`409` otherwise), records desired audience and
+     fences revoked catalog grants before Drive mutation, updates the Google Doc ACL, and
+     owner-reads the resulting permissions into `google_drive` `SourceGrant`s bounded by the
+     recorded audience ceiling. Ordinary catalog refreshes enforce the same recorded ceiling,
+     withholding indexing and scheduling Drive reconciliation if unexpected Drive grants appear.
+   - `search_status` reports `received`, `indexed`, `delayed`, `failed`, `removed`, or
+     `not_applicable`. Incomplete indexing (`index_pending=true`) retries against the same
+     `submission_id` and deterministic catalog `doc_id` without creating another Google Doc.
+   - `POST /email-submissions/{id}/remove` records `removed_at` before external calls,
+     purges catalog content/chunks/grants, fences all Google IDs in `removed_google_document_ids`
+     under Google insertion locks so replay or `/doc add` cannot restore them, and deletes the
+     source Google Doc while leaving independent forwards by other members untouched.

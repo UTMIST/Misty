@@ -49,6 +49,14 @@ class PurgedDocument(ValueError):
     """A permanent removal tombstone forbids creating another catalog copy."""
 
 
+class StaleEmailSubmission(Exception):
+    """Raised when an email submission changed between an owner fetch and catalog grant write."""
+
+
+class ContentStorageError(Exception):
+    """Content-free storage failure raised when writing private document content fails."""
+
+
 class ExistingGoogleDoc(Exception):
     """Discovery's insert found an existing Google identity, active or retired."""
 
@@ -210,6 +218,10 @@ class StorageAdapter(Protocol):
 
     def get_email_submission(self, submission_id: UUID) -> EmailSubmission | None: ...
 
+    def get_email_submission_by_google_id(self, document_id: str) -> EmailSubmission | None:
+        """Match a canonical Google ID or a recorded removed duplicate identity."""
+        ...
+
     def list_email_submissions(
         self,
         *,
@@ -224,6 +236,41 @@ class StorageAdapter(Protocol):
         """Bounded submission IDs with a due receipt or failure-notice slot."""
         ...
 
+    def list_due_email_pipeline_ids(
+        self,
+        *,
+        now: datetime,
+        failed_payload_days: int,
+        retention_days: int,
+        limit: int,
+    ) -> list[UUID]:
+        """Bounded submission IDs due for Doc persistence, indexing, audience sync, reconcile, or retention."""
+        ...
+
+    def fence_email_submission_grants(
+        self,
+        submission_id: UUID,
+        *,
+        allowed_person_id: UUID | None,
+        allowed_team_ids: set[UUID],
+        actor: str,
+    ) -> None:
+        """Immediately prune catalog google_drive grants outside the recorded audience ceiling."""
+        ...
+
+    def stage_email_sharing_update(
+        self,
+        submission: EmailSubmission,
+        values: dict,
+        *,
+        allowed_person_id: UUID | None,
+        allowed_team_ids: set[UUID],
+        actor: str,
+        now: datetime | None = None,
+    ) -> EmailSubmission | None:
+        """Atomically persist sharing intent and fence revoked catalog grants in one transaction."""
+        ...
+
     def change_email_submission(
         self,
         submission: EmailSubmission,
@@ -231,8 +278,35 @@ class StorageAdapter(Protocol):
         *,
         actor: str,
         now: datetime | None = None,
+        live_at: datetime | None = None,
     ) -> EmailSubmission | None:
-        """Atomic compare-and-swap on version; None on conflict or missing."""
+        """Atomic compare-and-swap on version; None on conflict or missing.
+
+        With live_at, also require the same create_attempt_id, an unexpired
+        create_lease_until, and no removal marker in the atomic write predicate."""
+        ...
+
+    def catalog_email_submission(
+        self,
+        submission: EmailSubmission,
+        result: FetchResult,
+        grants: list[SourceGrant],
+        *,
+        expires_at: datetime,
+        actor: str,
+    ) -> bool:
+        """Commit Doc, content, source grants, saved state and index_pending in one transaction.
+
+        Verify submission.version, canonical ID and absence of removal under the
+        same lock. False on conflict. No network calls inside the transaction."""
+        ...
+
+    def purge_email_submission_catalog(
+        self, submission_id: UUID, google_document_ids: list[str], *, actor: str
+    ) -> EmailSubmission:
+        """For an already marked removal, atomically fence the supplied Google
+        identities plus the canonical ID and every google_deletions identity,
+        and purge ALL matching catalog aliases and the linked doc_id."""
         ...
 
     def reserve_email_outbound_send(
@@ -389,10 +463,15 @@ class StorageAdapter(Protocol):
         synced_at: datetime,
         expires_at: datetime,
         actor: str,
+        email_submission_id: UUID | None = None,
+        expected_email_version: int | None = None,
     ) -> bool:
         """Atomically replace one source's derived grants and mark sync time.
 
         An empty list is a successful revocation. Manual grants are untouched.
+        When `email_submission_id` and `expected_email_version` are provided,
+        raises `StaleEmailSubmission` if that submission changed or was removed
+        before the grant write commits.
         Returns False only when the document does not exist.
         """
         ...

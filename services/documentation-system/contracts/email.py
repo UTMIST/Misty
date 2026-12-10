@@ -1,9 +1,11 @@
-"""Durable forwarded-email receipt models and injected Gmail connector contract."""
+"""Durable forwarded-email receipt, archival, sharing, removal, and connector contracts."""
 
 from typing import Annotated, Literal, Protocol
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+
+from contracts.fetcher import FetchResult, SourcePermission
 
 
 class StrictModel(BaseModel):
@@ -22,8 +24,28 @@ GmailClassification = Literal[
 
 AuthMechanism = Literal["dmarc_pass", "dkim_aligned_no_dmarc"]
 
-SubmissionStatus = Literal["accepted", "rejected_oversize", "failed"]
-EmailPersistenceStatus = Literal["pending", "not_applicable", "failed"]
+SubmissionStatus = Literal["accepted", "rejected_oversize", "failed", "removed"]
+EmailPersistenceStatus = Literal[
+    "pending",
+    "not_applicable",
+    "creating",
+    "create_uncertain",
+    "doc_created",
+    "shared",
+    "saved",
+    "failed",
+    "inaccessible",
+    "removing",
+    "removed",
+]
+EmailSearchStatus = Literal[
+    "not_applicable",
+    "received",
+    "indexed",
+    "delayed",
+    "failed",
+    "removed",
+]
 
 ReceiptStatus = Literal[
     "pending",
@@ -114,6 +136,24 @@ class EmailSubmission(StrictModel):
     subject: str | None = Field(default=None, max_length=1000, repr=False)
     status: SubmissionStatus = "accepted"
     persistence_status: EmailPersistenceStatus = "pending"
+    doc_id: UUID | None = None
+    google_document_id: str | None = None
+    doc_url: str | None = None
+    create_attempt_id: UUID | None = None
+    create_lease_until: AwareDatetime | None = None
+    persistence_attempts: int = 0
+    next_reconcile_at: AwareDatetime | None = None
+    index_pending: bool = False
+    sharing_sync_pending: bool = False
+    submitter_share_active: bool = True
+    audience_team_ids: list[UUID] = Field(default_factory=list)
+    audience_team_labels: list[str] = Field(default_factory=list)
+    audience_group_emails: list[str] = Field(default_factory=list)
+    google_deleted_at: AwareDatetime | None = None
+    google_deletions: dict[str, Literal["pending", "confirmed"]] = Field(default_factory=dict)
+    removed_google_document_ids: list[str] = Field(default_factory=list)
+    removed_at: AwareDatetime | None = None
+    removed_by: str | None = None
     delimiter_detected: bool = False
     truncated: bool = False
     omitted_attachment_count: int = Field(default=0, ge=0)
@@ -140,14 +180,60 @@ class EmailSubmission(StrictModel):
     created_by: str
     updated_by: str
 
+    @property
+    def search_status(self) -> EmailSearchStatus:
+        if self.status == "rejected_oversize":
+            return "not_applicable"
+        if (
+            self.removed_at is not None
+            or self.status == "removed"
+            or self.persistence_status in {"removing", "removed"}
+        ):
+            return "removed"
+        if self.status == "failed" or self.persistence_status in {"failed", "inaccessible"}:
+            return "failed"
+        if self.persistence_status == "saved":
+            return "delayed" if (self.index_pending or self.sharing_sync_pending) else "indexed"
+        if (
+            self.persistence_status == "create_uncertain"
+            or self.persistence_attempts >= 1
+            or self.last_error is not None
+        ):
+            return "delayed"
+        return "received"
+
     def public(self) -> dict:
-        return self.model_dump(
+        base = self.model_dump(
             exclude={
                 "pending_payload",
                 "verified_sender_email",
                 "outer_message_id",
+                "audience_group_emails",
             }
         )
+        teams = [
+            {
+                "team_id": tid,
+                "label": self.audience_team_labels[idx]
+                if idx < len(self.audience_team_labels)
+                else None,
+            }
+            for idx, tid in enumerate(self.audience_team_ids)
+        ]
+        base["search_status"] = self.search_status
+        requested = {
+            "private_to_submitter": self.submitter_share_active and len(teams) == 0,
+            "submitter_active": self.submitter_share_active,
+            "teams": teams,
+        }
+        base["requested_audience"] = requested
+        confirmed = (
+            not self.sharing_sync_pending
+            and self.persistence_status == "saved"
+            and self.google_document_id is not None
+        )
+        base["confirmed_audience"] = requested if confirmed else None
+        return base
 
 
 class EmailInboxState(StrictModel):
@@ -183,6 +269,26 @@ class EmailPollResult(StrictModel):
     next_page_token: str | None = Field(default=None, min_length=1, max_length=4096)
 
 
+class EmailRetryResult(StrictModel):
+    attempted: int = Field(default=0, strict=True, ge=0)
+    succeeded: int = Field(default=0, strict=True, ge=0)
+    failed: int = Field(default=0, strict=True, ge=0)
+    persistence_failed: int = Field(default=0, strict=True, ge=0)
+    index_failed: int = Field(default=0, strict=True, ge=0)
+    cleanup_failed: int = Field(default=0, strict=True, ge=0)
+
+    @model_validator(mode="after")
+    def consistent_counts(self):
+        categories = (self.persistence_failed, self.index_failed, self.cleanup_failed)
+        if (
+            self.succeeded + self.failed != self.attempted
+            or max(categories) > self.failed
+            or sum(categories) < self.failed
+        ):
+            raise ValueError("inconsistent email retry counts")
+        return self
+
+
 class EmailStorageError(Exception):
     """Content-free storage failure; never carries SQL parameters or mail content."""
 
@@ -192,6 +298,20 @@ class GmailError(Exception):
         super().__init__(code)
         self.code = code
         self.uncertain = uncertain
+
+
+class EmailDocWriteError(Exception):
+    def __init__(self, code: str, *, uncertain: bool = False):
+        super().__init__(code)
+        self.code = code
+        self.uncertain = uncertain
+
+
+class TaggedEmailDoc(StrictModel):
+    document_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,200}$")
+    attempt_id: UUID
+    created_at: AwareDatetime
+    trashed: bool
 
 
 class GmailClient(Protocol):
@@ -219,3 +339,27 @@ class GmailClient(Protocol):
         receipt_id: UUID,
         sent_after_epoch_s: int | None = None,
     ) -> str | None: ...
+
+
+class EmailDocWriter(Protocol):
+    def create(
+        self,
+        *,
+        submission_id: UUID,
+        attempt_id: UUID,
+        title: str,
+        html: str,
+    ) -> str: ...
+
+    def search(self, submission_id: UUID) -> list[TaggedEmailDoc]: ...
+
+    def share(
+        self,
+        document_id: str,
+        submitter_email: str | None,
+        reader_groups: list[str],
+    ) -> list[SourcePermission]: ...
+
+    def fetch(self, document_id: str) -> FetchResult: ...
+    def status(self, document_id: str) -> str: ...
+    def delete(self, document_id: str) -> None: ...
