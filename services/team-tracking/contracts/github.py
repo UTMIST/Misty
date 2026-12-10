@@ -38,10 +38,11 @@ class GitHubMappingRequest(BaseModel):
 
 
 class GitHubProviderError(Exception):
-    def __init__(self, code: str, *, retryable: bool = False):
+    def __init__(self, code: str, *, retryable: bool = False, uncertain: bool = False):
         super().__init__(code)
         self.code = code
         self.retryable = retryable
+        self.uncertain = uncertain
 
 
 class GitHubTeamsClient(Protocol):

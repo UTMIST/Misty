@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     # service account — see docs/DEPLOYMENT.md.
     connectors_url: str = ""
     connectors_api_key: SecretStr = SecretStr("")
+    github_membership_connectors_key: SecretStr = SecretStr("")
     github_organization_id: int = Field(default=0, ge=0)
     google_groups_customer_id: str = ""
     google_groups_domain: str = ""
@@ -79,6 +80,8 @@ def verify_production_secrets(settings: Settings | None = None) -> None:
         raise RuntimeError(
             "GitHub team mapping requires CONNECTORS_URL, CONNECTORS_API_KEY, GITHUB_ORGANIZATION_ID"
         )
+    if settings.github_membership_connectors_key and not settings.connectors_url:
+        raise RuntimeError("GITHUB_MEMBERSHIP_CONNECTORS_KEY requires GitHub team configuration")
     if settings.tt_env == "local":
         return
     insecure: list[str] = []

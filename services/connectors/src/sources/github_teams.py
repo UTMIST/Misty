@@ -1,5 +1,7 @@
 """Bounded administrative GitHub calls. Never imports FastAPI or logs payloads."""
 
+import json
+from time import monotonic
 from uuid import UUID
 
 import httpx
@@ -20,58 +22,93 @@ class GitHubTeamsProvider:
         self.token = token
         self.organization_id = organization_id
         self.organization = organization
+        self.timeout = timeout
         self.client = client or httpx.Client(base_url="https://api.github.com", timeout=timeout)
 
     def _request(self, method, path, **kwargs):
-        if not self.token or not self.organization_id:
+        return self._read_response(method, path, **kwargs)[0]
+
+    def _get_token(self, *, deadline=None):
+        return self.token
+
+    def _read_response(self, method, path, *, expected=None, deadline=None, auth=None, **kwargs):
+        if not self.organization_id:
+            raise GitHubTeamError("not_configured")
+        if deadline is not None and monotonic() >= deadline:
+            raise GitHubTeamError("provider_timeout")
+        token = auth or self._get_token(deadline=deadline)
+        if deadline is not None:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise GitHubTeamError("provider_timeout")
+            kwargs["timeout"] = min(self.timeout, remaining)
+        if not token:
             raise GitHubTeamError("not_configured")
         try:
             with self.client.stream(
                 method,
                 path,
                 headers={
-                    "Authorization": f"Bearer {self.token}",
+                    "Authorization": f"Bearer {token}",
                     "Accept": "application/vnd.github+json",
                     "X-GitHub-Api-Version": "2022-11-28",
                 },
                 follow_redirects=False,
                 **kwargs,
             ) as r:
+                if r.status_code == 429 or (
+                    r.status_code == 403
+                    and (
+                        r.headers.get("x-ratelimit-remaining") == "0" or "retry-after" in r.headers
+                    )
+                ):
+                    raise GitHubTeamError("rate_limited")
                 if r.status_code == 404:
                     raise GitHubTeamError("not_found")
                 if r.status_code in (401, 403):
                     raise GitHubTeamError("provider_forbidden")
+                if r.status_code == 422 and method in ("PUT", "DELETE"):
+                    raise GitHubTeamError("membership_rejected")
                 if not 200 <= r.status_code < 300:
                     raise GitHubTeamError(
                         "provider_unavailable", uncertain=method != "GET" and r.status_code != 422
                     )
+                if expected is not None and r.status_code != expected:
+                    raise GitHubTeamError("invalid_provider_response", uncertain=method != "GET")
+                if r.status_code == 204 and expected == 204:
+                    return None, False
                 content = bytearray()
                 for chunk in r.iter_bytes():
                     content.extend(chunk)
+                    if deadline is not None and monotonic() >= deadline:
+                        raise GitHubTeamError("provider_timeout", uncertain=method != "GET")
                     if len(content) > 65536:
                         raise GitHubTeamError(
                             "invalid_provider_response", uncertain=method != "GET"
                         )
-                import json
-
-                return json.loads(content)
+                return json.loads(content), "next" in r.links
         except httpx.HTTPError:
             raise GitHubTeamError("provider_unavailable", uncertain=method != "GET") from None
         except ValueError:
             raise GitHubTeamError("invalid_provider_response", uncertain=method != "GET") from None
 
-    def _org(self, organization_id):
-        if not self.token or not self.organization_id:
+    def _org(self, organization_id, *, deadline=None):
+        if not self.organization_id:
             raise GitHubTeamError("not_configured")
         if organization_id != self.organization_id:
             raise GitHubTeamError("organization_mismatch")
-        data = self._request("GET", f"/orgs/{self.organization}")
-        if not isinstance(data, dict) or data.get("id") != self.organization_id:
+        data = self._request("GET", f"/orgs/{self.organization}", deadline=deadline, expected=200)
+        if (
+            not isinstance(data, dict)
+            or type(data.get("id")) is not int
+            or data["id"] != self.organization_id
+        ):
             raise GitHubTeamError("organization_mismatch")
 
     def _model(self, data):
         try:
-            if data["organization"]["id"] != self.organization_id:
+            organization_id = data["organization"]["id"]
+            if type(organization_id) is not int or organization_id != self.organization_id:
                 raise GitHubTeamError("organization_mismatch")
             if data.get("parent") is not None:
                 raise GitHubTeamError("nested_team_unsupported")
@@ -85,34 +122,38 @@ class GitHubTeamsProvider:
         except (KeyError, TypeError, ValueError):
             raise GitHubTeamError("invalid_provider_response") from None
 
-    def inspect(self, team_id: int, *, organization_id: int) -> GitHubTeam:
+    def inspect(self, team_id: int, *, organization_id: int, deadline=None) -> GitHubTeam:
         try:
-            self._org(organization_id)
+            self._org(organization_id, deadline=deadline)
         except GitHubTeamError as e:
             if e.code == "not_found":
                 raise GitHubTeamError("inspection_unavailable") from None
             raise
-        return self._inspect_team(team_id, organization_id)
+        return self._inspect_team(team_id, organization_id, deadline=deadline)
 
-    def _inspect_team(self, team_id: int, organization_id: int) -> GitHubTeam:
+    def _inspect_team(self, team_id: int, organization_id: int, *, deadline=None) -> GitHubTeam:
         path = f"/organizations/{organization_id}/team/{team_id}"
-        model = self._model(self._request("GET", path))
+        model = self._model(self._request("GET", path, deadline=deadline, expected=200))
         if model.team_id != team_id:
             raise GitHubTeamError("invalid_provider_response")
         try:
-            children = self._request("GET", f"{path}/teams", params={"per_page": 1})
+            children, has_more = self._read_response(
+                "GET", f"{path}/teams", params={"per_page": 1}, deadline=deadline, expected=200
+            )
         except GitHubTeamError as e:
             if e.code == "not_found":
                 raise GitHubTeamError("inspection_unavailable") from None
             raise
         if not isinstance(children, list):
             raise GitHubTeamError("invalid_provider_response")
-        if children:
+        if children or has_more:
             raise GitHubTeamError("nested_team_unsupported")
         # Enterprise team-sync returns current IdP mappings. A 404 can also mean
         # the feature is unavailable; explicit owner review remains mandatory.
         try:
-            sync = self._request("GET", f"{path}/team-sync/group-mappings")
+            sync = self._request(
+                "GET", f"{path}/team-sync/group-mappings", deadline=deadline, expected=200
+            )
         except GitHubTeamError as e:
             if e.code != "not_found":
                 raise

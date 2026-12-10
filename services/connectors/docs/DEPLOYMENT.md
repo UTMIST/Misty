@@ -173,3 +173,29 @@ do not fall back to unaligned `*.gappssmtp.com` signing keys. Grant
 `email-read,email-send` to `documentation-system`'s connectors consumer key in
 `CONSUMER_KEYS` when enabling forwarded-email polling; see also the platform
 [Railway environment table](../../../docs/RAILWAY-DEPLOYMENT.md#3-environment-variables).
+
+## GitHub team membership sync
+
+Create a dedicated private GitHub App with organization **Members: write** and
+no repository content or administration permissions. Install it on the
+configured organization, using the minimum repository selection GitHub offers.
+Set `GITHUB_MEMBERSHIP_APP_ID`, `GITHUB_MEMBERSHIP_INSTALLATION_ID` and the PEM
+`GITHUB_MEMBERSHIP_PRIVATE_KEY` on connectors. The configured
+`GITHUB_ORGANIZATION_ID` and login must match the App installation and team.
+Connectors verifies the installation account and mints a short-lived token
+requesting Members write access. It renews the token before expiry. The
+provisioning, member OAuth and retrieval credentials have separate purposes
+and require no permission changes. See [GitHub App installation authentication](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation).
+
+Issue a dedicated connector consumer key with `github-memberships:read` and
+`github-links:read` for the directory API. Issue a separate key with both read
+scopes plus `github-memberships:write` for the scheduled runner.
+Configure the existing GitHub OAuth flow before previewing linked members.
+Keep membership scopes off public clients, bot consumers and retrieval tools.
+
+For credential rotation, pause affected teams or disable the cron, generate a
+new App private key and replace the connector secret during redeploy. Verify a
+complete preview and the expected installation before removing the old key.
+Allow cached installation tokens from the old worker to expire, or revoke
+them and drain that worker if access must stop immediately. Recover scheduled
+writes using the [directory runbook](../../team-tracking/docs/DEPLOYMENT.md#github-team-membership-sync).

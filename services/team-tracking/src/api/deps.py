@@ -72,3 +72,14 @@ def get_github_teams():
         key=s.connectors_api_key.get_secret_value(),
         organization_id=s.github_organization_id,
     )
+
+
+@lru_cache(maxsize=1)
+def get_github_memberships():
+    from src.providers.github_teams import HttpGitHubMembershipsClient
+
+    settings = get_settings()
+    return HttpGitHubMembershipsClient(
+        url=settings.connectors_url,
+        key=settings.github_membership_connectors_key.get_secret_value(),
+    )

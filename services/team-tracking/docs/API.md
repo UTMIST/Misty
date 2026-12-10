@@ -1236,3 +1236,9 @@ See [the identity/OAuth contract and operations guide](../../connectors/docs/GIT
 ## Managed GitHub team mappings (#405)
 
 See [the HTTP contract, adoption policy and recovery guide](GITHUB-TEAMS.md).
+
+## GitHub team membership
+
+For scoped preview, per-team enablement, pause, run status, and current
+membership authorization, see the
+[managed GitHub team membership contract](GITHUB-TEAMS.md#membership-preview-and-managed-writes).

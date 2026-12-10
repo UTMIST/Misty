@@ -371,3 +371,29 @@ threads with `includeSpamTrash=true` (optionally bounded by
 fallback scan hits its page limit without finding the receipt.
 Audit logs record only message counts, classification codes, or boolean receipt
 presence — never addresses, subjects, headers, or message bodies.
+
+## Managed GitHub team membership
+
+These service-to-service routes use the dedicated membership App installation.
+All require `X-API-Key`. No repository or organization membership route is
+exposed by this API.
+
+| Method and path | Scope | Result |
+|---|---|---|
+| GET `/github/teams/{id}/memberships?organization_id=<id>` | `github-memberships:read` | Complete roster with numeric IDs, the live team `slug`, member logins and roles, pending invitations, and a provider revision |
+| POST `/github/teams/membership-eligibility` | `github-memberships:read` | `{"eligible":true}` for an active organization member whose login matches the supplied numeric account ID |
+| POST `/github/teams/{id}/memberships` | `github-memberships:write` | One guarded add or remove, returning `state` of `active`, `pending` or `removed` |
+
+Eligibility accepts `organization_id`, `github_id` and `login`. A membership
+change accepts those fields plus `action` (`add` or `remove`) and
+`expected_revision` from the roster. Connectors reads GitHub's current team,
+members, maintainers and invitations before checking the revision and exact
+target. A pending invitation's numeric ID identifies the invitation, and its
+optional login and organization invitation role do not establish membership.
+GitHub may return pending from an add, so count that separately from active.
+
+Collections follow at most five 50-row pages each. Provider failures, pagination
+limits and inconsistent data return errors with no partial roster or successful
+write. A stale revision or target returns 409. A rate limit returns 429.
+Responses and logs omit GitHub bodies, tokens and invitation email addresses.
+See [GitHub's team membership endpoints](https://docs.github.com/en/rest/teams/members).

@@ -71,6 +71,9 @@ class Settings(BaseSettings):
     github_directory_api_key: SecretStr = SecretStr("")
 
     github_admin_token: SecretStr = SecretStr("")
+    github_membership_app_id: int = Field(default=0, ge=0)
+    github_membership_installation_id: int = Field(default=0, ge=0)
+    github_membership_private_key: SecretStr = SecretStr("")
     github_organization_id: int = Field(default=0, ge=0)
     github_organization: str = "UTMIST"
     max_content_chars: int = Field(default=1_200_000, gt=0)
@@ -131,8 +134,17 @@ def verify_production_secrets(settings: Settings | None = None) -> None:
         if not settings.github_oauth_vault_path.startswith("/"):
             raise RuntimeError("GitHub vault path must be absolute on a persistent volume")
 
-    fields = [settings.github_admin_token.get_secret_value(), settings.github_organization_id]
-    if any(fields) and not all(fields):
+    membership = [
+        settings.github_membership_app_id,
+        settings.github_membership_installation_id,
+        settings.github_membership_private_key,
+    ]
+    if any(membership) and (not all(membership) or not settings.github_organization_id):
+        raise RuntimeError(
+            "GitHub membership sync requires GITHUB_MEMBERSHIP_APP_ID, "
+            "GITHUB_MEMBERSHIP_INSTALLATION_ID, GITHUB_MEMBERSHIP_PRIVATE_KEY and GITHUB_ORGANIZATION_ID"
+        )
+    if settings.github_admin_token and not settings.github_organization_id:
         raise RuntimeError(
             "GitHub team management requires GITHUB_ADMIN_TOKEN and GITHUB_ORGANIZATION_ID"
         )

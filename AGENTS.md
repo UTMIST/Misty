@@ -59,7 +59,7 @@ Violating any of these is a bug even if tests pass.
 - **`down_revision` points at the current head**, and `downgrade()` must actually reverse `upgrade()` except for the explicit retirement exceptions below. Verify the round trip: `upgrade head` → `downgrade -1` → `upgrade head`.
 - **Retirement exceptions:** documentation-system [009](services/documentation-system/docs/DEPLOYMENT.md#registry-cleanup-migration-009) and team-tracking [011](services/team-tracking/docs/DEPLOYMENT.md#registry-cleanup-migration-011) intentionally preserve their data cleanup on downgrade; only the registry entries are restored. Follow the linked backup/recovery guidance and verify the round trip with existing rows, checking that unrelated data survives. These exceptions do not waive reversibility for other migrations.
 - **New columns on existing tables are nullable or have a `server_default`**, mirrored in the Pydantic model and both adapters.
-- Current heads: team-tracking **016**, documentation-system **021**, verification **001**, gateway **003**. `llm`, `meeting`, `connectors` have no schema. (Verify before relying on these — `ls services/<service>/migrations/versions/` is authoritative, this line is not.)
+- Current heads: team-tracking **017**, documentation-system **022**, verification **001**, gateway **003**. `llm`, `meeting`, `connectors` have no schema. (Verify before relying on these — `ls services/<service>/migrations/versions/` is authoritative, this line is not.)
 
 ### Configuration
 
@@ -135,6 +135,12 @@ Run what CI runs for that service — `.github/workflows/ci.yml` is authoritativ
 - **Verified GitHub identity is separate from legacy `github` identifiers.** Require a fresh successful connector linking status plus the matching directory identity before synchronization. Directory unlink must include the link generation so delayed deletes cannot clear a new link. Commit refresh uncertainty before provider calls; never retry a refresh after an interrupted rotation. GitHub identity migrations 014–016 follow the Google Groups migration 013. OAuth tokens and state live only in the connector-owned encrypted vault; never expose them as tools or put them in directory records. See [GitHub linking](services/connectors/docs/GITHUB-LINKING.md).
 
 - **Pending GitHub team creation must not be retried blindly.** Directory reservations survive timeouts; recovery is read-only and matches the deterministic team marker. Only explicit definitive no-write failures make an unbound reservation retryable; never infer retryability from a timeout or missing error metadata. Deactivation never deletes a GitHub team. See [managed GitHub teams](services/team-tracking/docs/GITHUB-TEAMS.md).
+- **GitHub membership writes require reviewed per-team approval.** Writes
+  require a complete roster. Changes to the reviewed preview before the first
+  confirmed write require a fresh review. Recheck the live GitHub link before each
+  addition and keep provider roles and invitation state distinct. Check live
+  directory membership and link generation for local team grants, including
+  when GitHub removal is failing. See the [membership contract](services/team-tracking/docs/GITHUB-TEAMS.md#membership-preview-and-managed-writes).
 - **Q&A workers must stay isolated (`meeting`).** Use the injected `qna_runner`, not `asyncio.to_thread`: audio ingestion and `/stop` share the default executor, so slow Q&A can otherwise starve them and lose the audio tail. Admission capacity stays occupied until the actual worker finishes, including after request cancellation.
 - **Completed meeting persistence is text-only.** `meeting` hands off before cleanup; documentation-system owns `meeting_records` and immutable canonical Google IDs. Use the connector OAuth writer for meeting content/ACL fetches. Never retry an ambiguous create blindly or rewrite an existing Doc body. Removal fences every known Google identity and purges all catalog aliases under the ingestion locks; ordinary ingest can leave `record.doc_id` unset. See [the persistence runbook](services/documentation-system/docs/DEPLOYMENT.md#meeting-record-persistence).
 - **`meeting` is stateful.** One process must own a session end-to-end. Its sessions live in memory and a restart drops every in-flight meeting.

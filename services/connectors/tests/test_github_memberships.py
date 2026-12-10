@@ -1,0 +1,254 @@
+import base64
+import json
+from datetime import datetime, timedelta, timezone
+
+import httpx
+import pytest
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+from contracts.github_teams import GitHubTeamError, TeamMembershipChange
+from src.sources.github_memberships import GitHubMembershipsProvider
+
+TEAM = "/organizations/123/team/77"
+
+
+class GitHub:
+    def __init__(self):
+        self.members = {1: "maintainer", 2: "member"}
+        self.pages = []
+        self.mutations = []
+        self.pending = [{"id": 42, "login": "user-3", "role": "direct_member", "email": "secret"}]
+        self.fail_page = False
+        self.rate_limit = False
+        self.wrong_identity = False
+        self.org_membership = "active"
+        self.inherited = False
+
+    def handle(self, request):
+        path = request.url.path
+        if request.method in ("PUT", "DELETE"):
+            self.mutations.append((request.method, path))
+            if request.method == "DELETE":
+                assert path == TEAM + "/memberships/user-2"
+                del self.members[2]
+                return httpx.Response(204)
+            assert json.loads(request.content) == {"role": "member"}
+            return httpx.Response(200, json={"state": "pending", "role": "member"})
+        if path == "/orgs/UTMIST":
+            return httpx.Response(200, json={"id": 123})
+        if path == TEAM:
+            return httpx.Response(
+                200,
+                json={"organization": {"id": 123}, "id": 77, "slug": "flat", "name": "Flat"},
+            )
+        if path == TEAM + "/teams":
+            return httpx.Response(200, json=[])
+        if path == TEAM + "/team-sync/group-mappings":
+            return httpx.Response(404)
+        if path == TEAM + "/invitations":
+            return httpx.Response(200, json=self.pending)
+        if path == TEAM + "/members":
+            role = request.url.params["role"]
+            page = request.url.params["page"]
+            self.pages.append((role, page))
+            if self.rate_limit:
+                return httpx.Response(403, headers={"retry-after": "60"}, text="sensitive body")
+            if role == "maintainer":
+                return httpx.Response(
+                    200,
+                    json=[
+                        {"id": member_id, "login": f"user-{member_id}"}
+                        for member_id, member_role in self.members.items()
+                        if member_role == "maintainer"
+                    ],
+                )
+            rows = [
+                {
+                    "id": mid,
+                    "login": f"user-{mid}",
+                    "role": member_role,
+                    "inherited": self.inherited and mid == 2,
+                }
+                for mid, member_role in self.members.items()
+            ]
+            if not self.fail_page and len(rows) < 2:
+                return httpx.Response(200, json=rows if page == "1" else [])
+            if page == "1":
+                # The URL in Link is deliberately hostile. Only its relation is used.
+                return httpx.Response(
+                    200,
+                    json=rows[:1],
+                    headers={"Link": '<https://example.invalid/token-leak?page=2>; rel="next"'},
+                )
+            if self.fail_page:
+                return httpx.Response(503, text="sensitive body")
+            return httpx.Response(200, json=rows[1:])
+        if path == "/users/user-2":
+            return httpx.Response(200, json={"id": 99 if self.wrong_identity else 2})
+        if path == TEAM + "/memberships/user-2":
+            return httpx.Response(200, json={"state": "active", "role": self.members[2]})
+        if path == "/orgs/UTMIST/memberships/user-4":
+            return httpx.Response(
+                200,
+                json={
+                    "organization": {"id": 123},
+                    "user": {"id": 4},
+                    "state": self.org_membership,
+                },
+            )
+        if path == TEAM + "/memberships/user-4":
+            return httpx.Response(404)
+        raise AssertionError(path)
+
+
+def make_provider(handler):
+    return GitHubMembershipsProvider(
+        app_id=11,
+        installation_id=22,
+        private_key="unused",
+        organization_id=123,
+        organization="UTMIST",
+        client=httpx.Client(
+            base_url="https://api.github.com", transport=httpx.MockTransport(handler)
+        ),
+    )
+
+
+def change(revision, github_id=2, action="remove"):
+    return TeamMembershipChange(
+        organization_id=123,
+        expected_revision=revision,
+        github_id=github_id,
+        login=f"user-{github_id}",
+        action=action,
+    )
+
+
+def test_pagination_roles_pending_stale_guard_and_numeric_identity(monkeypatch):
+    github = GitHub()
+    provider = make_provider(github.handle)
+    monkeypatch.setattr(provider, "_get_token", lambda **_: "test")
+    snapshot = provider.snapshot(77, organization_id=123)
+    assert snapshot.slug == "flat"
+    assert [(m.github_id, m.role) for m in snapshot.members] == [(1, "maintainer"), (2, "member")]
+    assert ("all", "2") in github.pages
+    assert snapshot.pending[0].model_dump() == {
+        "invitation_id": 42,
+        "login": "user-3",
+        "role": "direct_member",
+    }
+    github.members[2] = "maintainer"
+    with pytest.raises(GitHubTeamError, match="stale_roster"):
+        provider.change(77, change(snapshot.revision))
+    github.members[2] = "member"
+    github.wrong_identity = True
+    with pytest.raises(GitHubTeamError, match="stale_roster"):
+        provider.change(77, change(snapshot.revision))
+    assert github.mutations == []
+    github.wrong_identity = False
+    assert provider.change(77, change(snapshot.revision)) == "removed"
+    with pytest.raises(GitHubTeamError, match="stale_roster"):
+        provider.change(77, change(snapshot.revision))
+    assert github.mutations == [("DELETE", TEAM + "/memberships/user-2")]
+
+
+def test_partial_pagination_and_rate_limits_never_mutate(monkeypatch):
+    github = GitHub()
+    provider = make_provider(github.handle)
+    monkeypatch.setattr(provider, "_get_token", lambda **_: "test")
+    snapshot = provider.snapshot(77, organization_id=123)
+    github.fail_page = True
+    with pytest.raises(GitHubTeamError, match="^provider_unavailable$"):
+        provider.change(77, change(snapshot.revision))
+    github.rate_limit = True
+    with pytest.raises(GitHubTeamError, match="^rate_limited$"):
+        provider.change(77, change(snapshot.revision))
+    assert github.mutations == []
+
+
+def test_inherited_member_cannot_be_removed(monkeypatch):
+    github = GitHub()
+    provider = make_provider(github.handle)
+    monkeypatch.setattr(provider, "_get_token", lambda **_: "test")
+    revision = provider.snapshot(77, organization_id=123).revision
+
+    github.inherited = True
+    with pytest.raises(GitHubTeamError, match="nested_team_unsupported"):
+        provider.change(77, change(revision))
+    assert github.mutations == []
+
+
+def test_add_requires_current_org_membership_and_preserves_pending_state(monkeypatch):
+    github = GitHub()
+    provider = make_provider(github.handle)
+    monkeypatch.setattr(provider, "_get_token", lambda **_: "test")
+    revision = provider.snapshot(77, organization_id=123).revision
+    github.org_membership = "pending"
+    with pytest.raises(GitHubTeamError, match="organization_membership_required"):
+        provider.change(77, change(revision, 4, "add"))
+    assert github.mutations == []
+    github.org_membership = "active"
+    assert provider.change(77, change(revision, 4, "add")) == "pending"
+    assert github.mutations == [("PUT", TEAM + "/memberships/user-4")]
+
+
+def test_installation_mints_org_only_credentials_and_renews(monkeypatch):
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    mints = []
+
+    def handle(request):
+        if request.method == "POST":
+            assert request.url.path == "/app/installations/22/access_tokens"
+            assert json.loads(request.content) == {"permissions": {"members": "write"}}
+            header, claims, signature = request.headers["authorization"].split()[1].split(".")
+            decoded = json.loads(base64.urlsafe_b64decode(claims + "=="))
+            assert decoded["iss"] == "11"
+            key.public_key().verify(
+                base64.urlsafe_b64decode(signature + "=="),
+                f"{header}.{claims}".encode(),
+                padding.PKCS1v15(),
+                hashes.SHA256(),
+            )
+            mints.append(True)
+            return httpx.Response(
+                201,
+                json={
+                    "permissions": {"members": "write"},
+                    "token": "fixture-installation-token",
+                    "expires_at": (now + timedelta(hours=1)).isoformat(),
+                },
+            )
+        if request.url.path == "/app/installations/22":
+            return httpx.Response(
+                200,
+                json={
+                    "id": 22,
+                    "target_type": "Organization",
+                    "account": {"id": 123},
+                },
+            )
+        assert request.headers["authorization"] == "Bearer fixture-installation-token"
+        return httpx.Response(
+            200,
+            json={
+                "organization": {"id": 123},
+                "user": {"id": 4},
+                "state": "active",
+            },
+        )
+
+    provider = make_provider(handle)
+    provider.private_key = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode()
+    import src.sources.github_memberships as module
+
+    monkeypatch.setattr(module, "time", lambda: now.timestamp())
+    assert provider.eligible(123, 4, "user-4")
+    assert provider.eligible(123, 4, "user-4") and len(mints) == 1
+    provider.token_expires = now.timestamp() + 59
+    assert provider.eligible(123, 4, "user-4") and len(mints) == 2

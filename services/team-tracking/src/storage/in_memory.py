@@ -1,5 +1,7 @@
 from contracts.github_identity import VerifiedGitHubIdentity
 from contracts.github import GitHubTeamMapping
+from contracts.github_memberships import DirectoryMember, MembershipSyncState
+from contextlib import contextmanager
 import threading
 from datetime import date, datetime, timezone
 from uuid import UUID, uuid4
@@ -75,6 +77,8 @@ class InMemoryStorageAdapter:
         self._retired_github_generations: set[tuple[UUID, UUID]] = set()
         self._github_identity_lock = threading.RLock()
         self._github_mappings = {}
+        self._github_membership_sync = {}
+        self._github_membership_locks = {}
         self._github_lock = threading.RLock()
         self._people: dict[UUID, Person] = {}
         self._teams: dict[UUID, Team] = {}
@@ -654,6 +658,67 @@ class InMemoryStorageAdapter:
     def lock_team_google_group(self, team_id: UUID) -> threading.Lock:
         # One process is all that can share this storage, so one lock suffices.
         return self._google_group_lock
+
+    def github_membership_roster(self, team_id, *, as_of, limit, person_id=None):
+        team = self.get_team(team_id)
+        if team is None or not team.active:
+            return []
+        person_ids = {
+            m.person_id
+            for m in self.list_memberships(team_id=team_id, person_id=person_id, as_of=as_of)
+            if self._people[m.person_id].active
+        }
+        result = []
+        for member_id in sorted(person_ids)[:limit]:
+            identity = self.get_verified_github(member_id)
+            discord_ids = [
+                item.external_id
+                for item in self.list_person_identifiers(member_id)
+                if item.provider == "discord"
+            ]
+            result.append(
+                DirectoryMember(
+                    person_id=member_id,
+                    github_id=identity.github_id if identity else None,
+                    login=identity.login if identity else None,
+                    generation=identity.generation if identity else None,
+                    discord_id=discord_ids[0] if len(discord_ids) == 1 else None,
+                )
+            )
+        return result
+
+    @contextmanager
+    def try_lock_github_membership(self, team_id):
+        with self._github_lock:
+            lock = self._github_membership_locks.setdefault(team_id, threading.Lock())
+        acquired = lock.acquire(blocking=False)
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                lock.release()
+
+    def get_github_membership_sync(self, team_id):
+        state = self._github_membership_sync.get(team_id)
+        return state.model_copy(deep=True) if state else MembershipSyncState(team_id=team_id)
+
+    def save_github_membership_sync(self, state, *, actor):
+        if self.get_github_mapping(state.team_id) is None:
+            raise ValueError("mapping not found")
+        saved = state.model_copy(deep=True, update={"updated_by": actor})
+        self._github_membership_sync[state.team_id] = saved
+        return saved.model_copy(deep=True)
+
+    def list_due_github_membership_sync(self, *, limit):
+        states = [
+            state
+            for state in list(self._github_membership_sync.values())
+            if state.enabled and self.get_github_mapping(state.team_id).status == "active"
+        ]
+        states.sort(
+            key=lambda item: (item.last_attempt_at is not None, item.last_attempt_at, item.team_id)
+        )
+        return [state.team_id for state in states[:limit]]
 
     def get_github_mapping(self, team_id):
         with self._github_lock:

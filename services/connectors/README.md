@@ -321,6 +321,8 @@ Enabled linking fails at boot for incomplete configuration. See
 | Setting | Default | Purpose |
 |---|---|---|
 | `GITHUB_ADMIN_TOKEN` | empty | Separate secret administrative credential with organization Members write access |
+| `GITHUB_MEMBERSHIP_APP_ID`, `GITHUB_MEMBERSHIP_INSTALLATION_ID` | `0` | Dedicated organization GitHub App and installation for team membership reconciliation |
+| `GITHUB_MEMBERSHIP_PRIVATE_KEY` | empty | Secret PEM used to mint short-lived installation tokens with organization Members write access |
 | `GITHUB_ORGANIZATION_ID` | `0` | Stable UTMIST organization ID checked before provider operations |
 | `GITHUB_ORGANIZATION` | `UTMIST` | Organization login; stable ID remains authoritative |
 
