@@ -84,6 +84,7 @@ def create_app() -> FastAPI:
 
     from src.api.routers import (
         discovery,
+        email_docs,
         fetch as fetch_router,
         github_oauth,
         github_teams,
@@ -94,6 +95,7 @@ def create_app() -> FastAPI:
     app.include_router(fetch_router.router)
     app.include_router(discovery.router)
     app.include_router(meeting.router)
+    app.include_router(email_docs.router)
     app.include_router(gmail.router)
     app.include_router(github_oauth.router)
     app.include_router(github_teams.router)
