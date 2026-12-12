@@ -94,6 +94,14 @@ def get_qna_runner() -> QnaRunner:
 
 
 @lru_cache(maxsize=1)
+def get_speech_synthesizer():
+    """FastAPI dependency for the dev speech spike (#334). Tests override it."""
+    from src.tts.polly import create_polly_synthesizer
+
+    return create_polly_synthesizer(get_settings().aws_region)
+
+
+@lru_cache(maxsize=1)
 def get_session_registry() -> SessionRegistry:
     """FastAPI dependency: process-wide ``SessionRegistry`` wired to real
     Opus/AWS/LLM adapters. Tests override via

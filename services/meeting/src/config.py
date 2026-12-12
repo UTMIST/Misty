@@ -55,6 +55,14 @@ class Settings(BaseSettings):
     # discarded immediately and the bot had nothing left to claim.
     # Set DISCONNECT_GRACE_S=0 to restore the old discard-immediately behavior.
     disconnect_grace_s: float = Field(default=60.0, ge=0)
+    # Injected by Railway, never set by hand. Read only to keep the measurement
+    # spike endpoint (#334) inside the persistent dev instance.
+    railway_environment_name: str = ""
+
+
+def speech_spike_allowed(settings: Settings) -> bool:
+    """The speech spike exists on a local run and on Railway's dev instance."""
+    return settings.meeting_env == "local" or settings.railway_environment_name == "dev"
 
 
 @lru_cache(maxsize=1)

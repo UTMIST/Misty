@@ -24,6 +24,8 @@ dependencies = [
     "httpx>=0.27",
     "platform-auth",
     "av>=12",
+    # Measurement spike only (#334): Polly synthesis for the dev speech command.
+    "boto3>=1.40",
 ]
 
 [project.optional-dependencies]

@@ -530,11 +530,17 @@ class MeetingSession:
             # minutes PDF only. Nothing mixes, persists, or ships audio -- the
             # buffered PCM exists solely as transcription input and dies with
             # the session.
+            # Measurement only (#334): each stream's content-free result timing,
+            # read after the close above so finals flushed at stop are included.
+            timing = [
+                read() for buf, _, _ in snapshot if (read := getattr(buf.stream, "timing", None))
+            ]
             response = StopResponse(
                 transcript=transcript_text,
                 minutes=minutes,
                 pdf_b64=pdf_b64,
                 audio_drain=audio_drain,
+                transcribe_timing=timing or None,
             )
             if record is not None:
                 from src.contracts import RecordResult
