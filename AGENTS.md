@@ -15,7 +15,7 @@ services/meeting/               live transcription → minutes   — 8004, no DB
 services/connectors/            Google/GitHub fetch, discovery, meeting-Doc writer — 8005, optional encrypted OAuth vault
 services/gateway/               public external API            — 8006, Postgres 5435
 packages/auth/                  platform_auth — shared API-key auth library
-discord-bot/                    Discord frontend + web playground
+discord-bot/                    Discord frontend
 ```
 
 ## Before you start
@@ -59,7 +59,7 @@ Violating any of these is a bug even if tests pass.
 - **`down_revision` points at the current head**, and `downgrade()` must actually reverse `upgrade()` except for the explicit retirement exceptions below. Verify the round trip: `upgrade head` → `downgrade -1` → `upgrade head`.
 - **Retirement exceptions:** documentation-system [009](services/documentation-system/docs/DEPLOYMENT.md#registry-cleanup-migration-009) and team-tracking [011](services/team-tracking/docs/DEPLOYMENT.md#registry-cleanup-migration-011) intentionally preserve their data cleanup on downgrade; only the registry entries are restored. Follow the linked backup/recovery guidance and verify the round trip with existing rows, checking that unrelated data survives. These exceptions do not waive reversibility for other migrations.
 - **New columns on existing tables are nullable or have a `server_default`**, mirrored in the Pydantic model and both adapters.
-- Current heads: team-tracking **016**, documentation-system **021**, verification **001**, gateway **002**. `llm`, `meeting`, `connectors` have no schema. (Verify before relying on these — `ls services/<service>/migrations/versions/` is authoritative, this line is not.)
+- Current heads: team-tracking **016**, documentation-system **021**, verification **001**, gateway **003**. `llm`, `meeting`, `connectors` have no schema. (Verify before relying on these — `ls services/<service>/migrations/versions/` is authoritative, this line is not.)
 
 ### Configuration
 
@@ -96,7 +96,7 @@ Violating any of these is a bug even if tests pass.
 
 ### Run before you push
 
-`make check` from the repo root runs lint, format checks, and the fast suites across all eight Python directories plus the bot. **It is not CI-equivalent.** After storage, adapter or migration changes, follow the [database test setup](docs/DEVELOPMENT.md#database-test-setup): `make test-full` collects all suites but does not enable every database suite. Catalog/gateway Postgres tests require `RUN_PG_TESTS=1`; this already enables some destructive catalog migration tests. Additional catalog migration suites require `RUN_PG_MIGRATION_TESTS=1`, and gateway requires `GATEWAY_TEST_DATABASE_URL`. Use the documented disposable databases regardless of the second flag. `make help` lists the rest; `ci.yml` remains authoritative.
+`make check` from the repo root runs lint, format, label and documentation-link checks, and the fast suites across all eight Python directories plus the bot. **It is not CI-equivalent.** After storage, adapter or migration changes, follow the [database test setup](docs/DEVELOPMENT.md#database-test-setup): `make test-full` collects all suites but does not enable every database suite. Catalog/gateway Postgres tests require `RUN_PG_TESTS=1`; this already enables some destructive catalog migration tests. Additional catalog migration suites require `RUN_PG_MIGRATION_TESTS=1`, and gateway requires `GATEWAY_TEST_DATABASE_URL`. Use the documented disposable databases regardless of the second flag. `make help` lists the rest; `ci.yml` remains authoritative.
 
 For a single DB-backed service (team-tracking, documentation-system, verification, gateway):
 
@@ -122,7 +122,7 @@ Run what CI runs for that service — `.github/workflows/ci.yml` is authoritativ
 ## Gotchas that will cost you an hour
 
 - **Cross-worktree tests need source-path verification.** Pytest can prepend a historical tests checkout to `sys.path` and import its `contracts` instead of the edited code. Pin the target `src` and `contracts` packages before collection and verify imported modules' `__file__` paths; passing against the wrong checkout is not verification.
-- **`uv --project` is mandatory for the key CLIs.** Both `services/team-tracking` and `services/documentation-system` declare a top-level `src` package with a console script at `src.cli:main`. In the shared workspace venv they collide, so a bare `team-tracking-keys …` can resolve documentation-system's CLI and mint a `doc_`-envelope key that team-tracking rejects. Always `uv --project services/<service> run <service>-keys …`, and verify the token's prefix. The same applies to every other team-tracking console script (`team-tracking-seed`, `team-tracking-groups`).
+- **Pin both directory and module for Python CLIs.** Shared-workspace services all export `src`; `--project` alone can import the wrong service. From the repo root use `uv --directory services/<service> --project . run python -m <module> …` and verify the key prefix. See [Python service CLIs](docs/DEVELOPMENT.md#python-service-clis) for the module mapping, including seed/groups commands.
 - **Gateway provisioning must pin the import path too.** After installing all workspace members, `uv --project` alone can still import another service's `src.cli`. From the repo root use `uv --directory services/gateway --project . run python -m src.cli ...` (and the team-tracking directory for its internal key). The isolated containers can use their installed key CLI directly.
 - **Gateway is the public entry point.** It accepts only issued `gw_` keys, has no env-bootstrap `API_KEY`, and owns its key registry plus durable login challenges/abuse counters. Compute-platform data access must use explicit scoped HTTP operations; see `services/gateway/docs/ARCHITECTURE.md`. Run one replica/worker for its process-local rate limits. Size `LOGIN_STATUS_PER_MINUTE` and `EDGE_REQUESTS_PER_MINUTE` together. Only verification’s explicit pre-send cooldown permits a bounded delivery retry; never retry an ambiguous send.
 - **Gateway email login stays on Misty.** Verification owns code generation/send/check; gateway owns eligibility, consumer-bound challenges, durable quotas, and atomic single-use redemption. Preserve Discord’s existing correct-code replay. The compute backend attests `client_ip` from trusted ingress and must bind challenges to browser sessions; it never gets a verification key. See `services/gateway/docs/API.md#email-login`.
@@ -132,16 +132,16 @@ Run what CI runs for that service — `.github/workflows/ci.yml` is authoritativ
 - **Discovery imports; refresh repairs.** `doc-discover` enumerates new Google file identities over authenticated HTTP, with a persistent checkpoint volume and `discover` connector scope. It never grants access from listing metadata, reactivates retired docs, or refetches existing docs. See [discovery operations](services/documentation-system/docs/DISCOVERY.md); keep #292 refresh separate.
 - **documentation-system's Swagger is at `/swagger`, not `/docs`** — `/docs` is a real docs-resource router on that service.
 - **Source refresh guards do not expire.** Time-budget exhaustion releases the runner's exact guard even if API work is still finishing; completed documents keep their progress, and disconnected refresh requests stop between documents. Other crashes or uncertain failures can retain the guard. Confirm its process and API work have stopped before manual release; see the [recovery runbook](services/documentation-system/docs/DEPLOYMENT.md#recovery-credential-rotation-and-disablerollback). A new container must not bypass the guard or reuse the old ID.
-- **Verified GitHub identity is separate from legacy `github` identifiers.** Require a fresh successful connector linking status plus the matching directory identity before synchronization. Directory unlink must include the link generation so delayed deletes cannot clear a new link. Commit refresh uncertainty before provider calls; never retry a refresh after an interrupted rotation. Persona-based web linking is fake-only. GitHub identity migrations 014–016 follow the Google Groups migration 013. OAuth tokens and state live only in the connector-owned encrypted vault; never expose them as tools or put them in directory records. See [GitHub linking](services/connectors/docs/GITHUB-LINKING.md).
+- **Verified GitHub identity is separate from legacy `github` identifiers.** Require a fresh successful connector linking status plus the matching directory identity before synchronization. Directory unlink must include the link generation so delayed deletes cannot clear a new link. Commit refresh uncertainty before provider calls; never retry a refresh after an interrupted rotation. GitHub identity migrations 014–016 follow the Google Groups migration 013. OAuth tokens and state live only in the connector-owned encrypted vault; never expose them as tools or put them in directory records. See [GitHub linking](services/connectors/docs/GITHUB-LINKING.md).
 
 - **Pending GitHub team creation must not be retried blindly.** Directory reservations survive timeouts; recovery is read-only and matches the deterministic team marker. Only explicit definitive no-write failures make an unbound reservation retryable; never infer retryability from a timeout or missing error metadata. Deactivation never deletes a GitHub team. See [managed GitHub teams](services/team-tracking/docs/GITHUB-TEAMS.md).
-- **`npm run dev:web` occupies port 8001 and 5433**, and needs Docker. Stop documentation-system first.
 - **Q&A workers must stay isolated (`meeting`).** Use the injected `qna_runner`, not `asyncio.to_thread`: audio ingestion and `/stop` share the default executor, so slow Q&A can otherwise starve them and lose the audio tail. Admission capacity stays occupied until the actual worker finishes, including after request cancellation.
 - **Completed meeting persistence is text-only.** `meeting` hands off before cleanup; documentation-system owns `meeting_records` and immutable canonical Google IDs. Use the connector OAuth writer for meeting content/ACL fetches. Never retry an ambiguous create blindly or rewrite an existing Doc body. Removal fences every known Google identity and purges all catalog aliases under the ingestion locks; ordinary ingest can leave `record.doc_id` unset. See [the persistence runbook](services/documentation-system/docs/DEPLOYMENT.md#meeting-record-persistence).
 - **`meeting` is stateful.** One process must own a session end-to-end. Its sessions live in memory and a restart drops every in-flight meeting.
-- **Discord PR testing uses one persistent `dev` slot.** Automatic Railway
+- **Discord PR testing uses the persistent Misty Dev (`dev`) slot.** Automatic Railway
   PR copies must skip gateway login and command registration. The selected PR
-  runs the real gateway/voice code with a separate dev application; see
+  runs the real gateway/voice code with a separate Discord application and
+  shares databases with Misty Staging. See
   [`docs/pr-previews.md`](docs/pr-previews.md). Keep its bot volume attached:
   it prevents overlapping gateway connections during Railway rollouts.
 - **No `ffmpeg` binary is needed anywhere**, including `meeting` — PyAV bundles its own libraries and nothing shells out.

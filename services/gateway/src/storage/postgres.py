@@ -3,21 +3,37 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
-from sqlalchemy import delete, insert, select, text, update
+from sqlalchemy import and_, delete, insert, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from contracts.types import ApiKey
 from contracts.login import LoginChallenge
+from contracts.mcp import McpAuthRequest, McpRefreshMatch, McpSession
 from src import login_policy as policy
-from src.storage.schema import api_keys, login_challenges, login_limits
+from src.storage.schema import (
+    api_keys,
+    login_challenges,
+    login_limits,
+    mcp_auth_requests,
+    mcp_sessions,
+    mcp_spent_refresh,
+)
 
 logger = logging.getLogger("gateway.storage")
 
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+_SESSION_COLUMNS = [c for c in mcp_sessions.c if c.name in McpSession.model_fields]
+_REQUEST_COLUMNS = [c for c in mcp_auth_requests.c if c.name in McpAuthRequest.model_fields]
+
+
+def _session(row) -> McpSession | None:
+    return McpSession.model_validate(dict(row._mapping)) if row is not None else None
 
 
 def _api_key_row_to_model(row) -> ApiKey:
@@ -155,6 +171,182 @@ class PostgresStorageAdapter:
                 == 1
             )
 
+    # --- MCP sign-in -------------------------------------------------------
+    # Each state change is one conditional UPDATE/DELETE ... RETURNING, so two
+    # concurrent redemptions or rotations of the same value cannot both win.
+
+    def create_mcp_auth_request(self, request: McpAuthRequest, handle_hash: str) -> None:
+        now = request.created_at
+        with self._engine.begin() as conn:
+            conn.execute(delete(mcp_auth_requests).where(mcp_auth_requests.c.expires_at <= now))
+            conn.execute(
+                delete(mcp_sessions).where(
+                    or_(
+                        mcp_sessions.c.expires_at <= now,
+                        and_(
+                            mcp_sessions.c.access_hash.is_(None),
+                            mcp_sessions.c.code_expires_at <= now,
+                        ),
+                    )
+                )
+            )
+            conn.execute(
+                insert(mcp_auth_requests).values(**request.model_dump(), handle_hash=handle_hash)
+            )
+
+    def get_mcp_auth_request(self, handle_hash, now):
+        with self._engine.connect() as conn:
+            row = conn.execute(
+                select(*_REQUEST_COLUMNS).where(
+                    mcp_auth_requests.c.handle_hash == handle_hash,
+                    mcp_auth_requests.c.expires_at > now,
+                )
+            ).one_or_none()
+        return McpAuthRequest.model_validate(dict(row._mapping)) if row is not None else None
+
+    def rekey_mcp_auth_request(self, handle_hash, new_handle_hash, now):
+        with self._engine.begin() as conn:
+            return (
+                conn.execute(
+                    update(mcp_auth_requests)
+                    .where(
+                        mcp_auth_requests.c.handle_hash == handle_hash,
+                        mcp_auth_requests.c.expires_at > now,
+                    )
+                    .values(handle_hash=new_handle_hash)
+                ).rowcount
+                == 1
+            )
+
+    def attach_mcp_challenge(self, handle_hash, challenge_id, now):
+        with self._engine.begin() as conn:
+            return (
+                conn.execute(
+                    update(mcp_auth_requests)
+                    .where(
+                        mcp_auth_requests.c.handle_hash == handle_hash,
+                        mcp_auth_requests.c.expires_at > now,
+                    )
+                    .values(challenge_id=challenge_id)
+                ).rowcount
+                == 1
+            )
+
+    def complete_mcp_auth_request(self, handle_hash, session, code_hash, now):
+        with self._engine.begin() as conn:
+            consumed = conn.execute(
+                delete(mcp_auth_requests)
+                .where(
+                    mcp_auth_requests.c.handle_hash == handle_hash,
+                    mcp_auth_requests.c.expires_at > now,
+                )
+                .returning(mcp_auth_requests.c.id)
+            ).one_or_none()
+            if consumed is None:
+                return False
+            conn.execute(insert(mcp_sessions).values(**session.model_dump(), code_hash=code_hash))
+            return True
+
+    def get_mcp_code(self, code_hash, now):
+        with self._engine.connect() as conn:
+            row = conn.execute(
+                select(*_SESSION_COLUMNS).where(
+                    mcp_sessions.c.code_hash == code_hash,
+                    mcp_sessions.c.code_expires_at > now,
+                )
+            ).one_or_none()
+        return _session(row)
+
+    def redeem_mcp_code(self, code_hash, access_hash, refresh_hash, access_expires_at, now):
+        with self._engine.begin() as conn:
+            row = conn.execute(
+                update(mcp_sessions)
+                .where(
+                    mcp_sessions.c.code_hash == code_hash,
+                    mcp_sessions.c.code_expires_at > now,
+                )
+                .values(
+                    code_hash=None,
+                    code_challenge=None,
+                    code_expires_at=None,
+                    access_hash=access_hash,
+                    refresh_hash=refresh_hash,
+                    access_expires_at=access_expires_at,
+                )
+                .returning(*_SESSION_COLUMNS)
+            ).one_or_none()
+        return _session(row)
+
+    def get_mcp_session_by_access(self, access_hash, environment, now):
+        with self._engine.connect() as conn:
+            row = conn.execute(
+                select(*_SESSION_COLUMNS).where(
+                    mcp_sessions.c.access_hash == access_hash,
+                    mcp_sessions.c.environment == environment,
+                    mcp_sessions.c.expires_at > now,
+                    mcp_sessions.c.access_expires_at > now,
+                )
+            ).one_or_none()
+        return _session(row)
+
+    def find_mcp_refresh(self, refresh_hash, environment, now):
+        live = (mcp_sessions.c.environment == environment, mcp_sessions.c.expires_at > now)
+        with self._engine.connect() as conn:
+            row = conn.execute(
+                select(*_SESSION_COLUMNS).where(mcp_sessions.c.refresh_hash == refresh_hash, *live)
+            ).one_or_none()
+            if row is not None:
+                return McpRefreshMatch(session=_session(row))
+            row = conn.execute(
+                select(*_SESSION_COLUMNS, mcp_spent_refresh.c.spent_at)
+                .join(mcp_spent_refresh, mcp_spent_refresh.c.session_id == mcp_sessions.c.id)
+                .where(mcp_spent_refresh.c.refresh_hash == refresh_hash, *live)
+            ).one_or_none()
+        if row is None:
+            return None
+        fields = {k: v for k, v in row._mapping.items() if k != "spent_at"}
+        return McpRefreshMatch(session=McpSession.model_validate(fields), spent_at=row.spent_at)
+
+    def rotate_mcp_refresh(
+        self, session_id, refresh_hash, new_access_hash, new_refresh_hash, access_expires_at, now
+    ):
+        with self._engine.begin() as conn:
+            row = conn.execute(
+                update(mcp_sessions)
+                .where(
+                    mcp_sessions.c.id == session_id,
+                    mcp_sessions.c.refresh_hash == refresh_hash,
+                    mcp_sessions.c.expires_at > now,
+                )
+                .values(
+                    access_hash=new_access_hash,
+                    refresh_hash=new_refresh_hash,
+                    access_expires_at=access_expires_at,
+                )
+                .returning(*_SESSION_COLUMNS)
+            ).one_or_none()
+            if row is not None:
+                # Same transaction: the winner's spent token is recorded or nothing is.
+                conn.execute(
+                    insert(mcp_spent_refresh).values(
+                        refresh_hash=refresh_hash, session_id=session_id, spent_at=now
+                    )
+                )
+        return _session(row)
+
+    def revoke_mcp_session(self, session_id):
+        with self._engine.begin() as conn:
+            return (
+                conn.execute(delete(mcp_sessions).where(mcp_sessions.c.id == session_id)).rowcount
+                == 1
+            )
+
+    def revoke_mcp_person_sessions(self, person_id):
+        with self._engine.begin() as conn:
+            return conn.execute(
+                delete(mcp_sessions).where(mcp_sessions.c.person_id == person_id)
+            ).rowcount
+
     def is_ready(self) -> bool:
         try:
             with self._engine.connect() as conn:
@@ -162,6 +354,9 @@ class PostgresStorageAdapter:
                 conn.execute(select(api_keys.c.id).limit(1))
                 conn.execute(select(login_challenges.c.id).limit(1))
                 conn.execute(select(login_limits.c.bucket).limit(1))
+                conn.execute(select(mcp_sessions.c.id).limit(1))
+                conn.execute(select(mcp_auth_requests.c.id).limit(1))
+                conn.execute(select(mcp_spent_refresh.c.refresh_hash).limit(1))
         except SQLAlchemyError:
             return False
         return True

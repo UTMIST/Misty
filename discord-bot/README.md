@@ -18,11 +18,11 @@ gating commands and helper mentions.
 Neon staging branch in a private test guild; production runs globally against
 the prod branch. See [`docs/RAILWAY-DEPLOYMENT.md`](../docs/RAILWAY-DEPLOYMENT.md).
 
-For real Discord and recording tests against a PR, the optional persistent
-`dev` preview slot runs one selected PR using the same dev bot identity.
-Use `npm run preview -- <pr>` or GitHub Actions → **Preview Discord PR** after
-the [one-time setup](../docs/pr-previews.md). Automatic Railway PR copies keep
-Discord disabled, skip command registration, and use a liveness health check.
+[Misty Dev](../docs/pr-previews.md) is a separate Railway deployment with a
+dedicated Discord bot for testing branch code against Misty Staging's shared
+databases. Use `npm run preview -- <pr>` or GitHub Actions → **Preview Discord
+PR** after one-time setup. Automatic Railway PR copies keep Discord disabled,
+skip command registration, and use a liveness health check.
 
 Preview configuration (bot credentials belong only in `dev`; the selector
 override is optional in your shell):
@@ -40,32 +40,29 @@ shutdown, timeout options, and GitHub Actions setup.
 
 ## Complete startup (from cold)
 
-Two modes, one shared foundation. Pick which mode you need:
-
-- **Discord surface** — the bot connects to Discord and users invoke slash
-  commands in your test server. Needs a Discord app + token.
-- **Web playground** — a Misty-branded browser workspace that hits the same
-  handlers without going through Discord. No Discord token required. Isolated
-  ephemeral scratch DB. This is the recommended dev loop.
-
 ### First-time setup (once per machine)
 
-```bash
-# In services/team-tracking/
-cp .env.example .env
-docker compose up -d postgres            # named volume — survives reboots
-uv sync --extra dev                      # installs the Python env
-uv run alembic upgrade head              # migrations against the main DB
+From the repository root, with Docker running, initialize the local directory schema. Keep existing `.env` files when
+repeating setup.
 
-# In discord-bot/
-cp .env.example .env
-npm install
+```bash
+(set -e
+ cd services/team-tracking
+ test -f .env || cp .env.example .env
+ docker compose up -d --wait postgres
+ uv sync --extra dev
+ uv run python -m alembic upgrade head)
+
+(set -e
+ cd discord-bot
+ test -f .env || cp .env.example .env
+ npm ci)
 ```
 
-Then seed at least one identity into main so `/link` has something to match:
+Seed at least one local identity so `/link` can match an email address:
 
 ```bash
-# Start main team-tracking briefly to seed via HTTP
+# Start local team-tracking briefly to seed via HTTP
 cd services/team-tracking && uv run uvicorn src.api.app:app --port 8000
 # In another shell:
 curl -X POST http://localhost:8000/people \
@@ -75,46 +72,30 @@ curl -X POST http://localhost:8000/people \
 # Ctrl+C the uvicorn when done.
 ```
 
-Also issue an API key for the Discord bot (only if you'll use Discord mode):
+### Directory key for Discord mode
+
+From the repository root, issue a key against the migrated local directory
+database. The CLI writes directly to Postgres; port 8000 need not be running.
+It reads `services/team-tracking/.env`, with exported variables taking precedence.
 
 ```bash
-cd services/team-tracking
-uv --project . run team-tracking-keys issue --name discord-bot \
+uv --directory services/team-tracking --project . run python -m src.cli issue --name discord-bot \
   --scopes people:read people:write people:elevate identifiers:read identifiers:write \
            teams:read teams:write memberships:read memberships:write role_kinds:read \
            channels:read channels:write
 # Copy the tt_... key into discord-bot/.env as DIRECTORY_API_KEY.
-# IMPORTANT: this key must be issued against MAIN (port 8000), not scratch.
 # Verify the token starts with tt_ — a doc_-prefixed key means the shared venv
 # resolved documentation-system's CLI instead, and team-tracking will reject it.
 # scripts/provision-directory-key.sh is the source of truth for the bot's scopes
 # (people:elevate lets /seed create new people at admin/superuser level).
 ```
 
+The directory-pinned module form avoids shared-workspace import collisions;
+see [Python service CLIs](../docs/DEVELOPMENT.md#python-service-clis).
+
 ### Daily startup
 
-Depends on which mode you want.
-
-#### Playground mode (browser, recommended for feature dev)
-
-```bash
-cd discord-bot
-npm run dev:web
-```
-
-That single command boots the whole stack: postgres (if not up) → clone main
-→ scratch DB → spawn scratch team-tracking on 8001 → issue scratch key →
-seed Dev Superuser/Admin/Member → start Fastify on `http://127.0.0.1:3001`.
-
-Open the URL, paste `100000000000000000` into "Acting as", pick a command, run.
-Ctrl+C tears the whole thing down and drops the scratch DB.
-
-**You do NOT need main team-tracking (port 8000) running for playground mode.**
-The orchestrator manages its own team-tracking on port 8001 against the scratch DB.
-
-#### Discord mode (real bot in a Discord server)
-
-Discord mode reads `.env` and hits main team-tracking, so main needs to be up:
+Start the local directory and bot in separate terminals:
 
 ```bash
 # Terminal 1
@@ -126,57 +107,40 @@ cd discord-bot
 npm start
 ```
 
-Before starting Discord mode, enable **Message Content Intent** under Discord
+Before starting the bot, enable **Message Content Intent** under Discord
 Developer Portal → your application → **Bot** → **Privileged Gateway Intents**.
 The bot requests this intent so it can include recent user questions in helper
 requests, including messages that did not mention Misty. Old bot answers are
 omitted because they have no verifiable source provenance; document follow-ups
 retrieve their evidence again.
 
-Wait for `Logged in as <bot name>` in terminal 2, then use the slash commands
+Wait for `Bot ready as <bot name>` in terminal 2, then use the slash commands
 in whichever Discord server you invited the bot to.
 
-Discord mode always starts a health listener; it does not require `PORT` or
-production configuration. It serves unauthenticated `GET /health/ready` on
+The bot starts a health listener with local defaults. It serves unauthenticated `GET /health/ready` on
 `0.0.0.0:$PORT` (default `3002` locally). It returns `503` until the Discord
 gateway is ready (and again after a disconnect), or `{"status":"ok"}` with
 HTTP 200 while connected. Railway supplies `PORT` and uses this route for
 deployment health checks. Locally, request
-`http://localhost:3002/health/ready` to inspect the gateway state. This
-listener is separate from the playground's default `WEB_PORT=3001`.
+`http://localhost:3002/health/ready` to inspect the gateway state.
+
 `GET /health/live` returns 200 while the process serves requests, including an
 idle PR copy (`{"status":"ok","discord":"disabled"}`). Railway's ephemeral
 PR override checks this route; persistent environments keep `/health/ready`.
 
-**Requires that `DIRECTORY_API_KEY` in `.env` is a valid key against main
-team-tracking**, not a scratch key. If Discord returns "directory is
-temporarily unavailable," check the key with:
+If Discord returns "directory is temporarily unavailable," verify the
+`DIRECTORY_API_KEY` against the configured directory:
 
 ```bash
 curl http://localhost:8000/api-keys/self -H "X-API-Key: <the-key-from-.env>"
 ```
 
-A 401 means the key was invalidated (probably was originally issued against
-a scratch DB that got wiped). Issue a fresh one against main and update `.env`,
-then restart the bot process.
-
-#### Both at once (rarely useful)
-
-```bash
-cd discord-bot
-npm run dev                              # ENABLE_DISCORD=true ENABLE_WEB=true
-```
-
-Both surfaces share the configured directory and application context; this
-command does not create a scratch DB. The directory key must include `dev:spoof`
-and target a non-production directory. Web edits affect the same data as Discord
-commands. For directory isolation, run `npm start` and `npm run dev:web` in
-separate terminals; only `dev:web` orchestrates the scratch directory.
+A 401 means the directory rejected the key. Issue a fresh key against that
+directory and restart the bot with the updated `.env`.
 
 ### Stopping everything
 
 - **Ctrl+C** in each running terminal. That's it.
-- The scratch DB is dropped automatically by `npm run dev:web` on shutdown.
 - The main DB in the postgres volume is durable — it survives Docker restarts
   and machine reboots. It's only wiped by `docker compose down -v`.
 
@@ -236,8 +200,6 @@ and skips them.
   The bot defers replies privately and gives the backend request a 75-second
   deadline, including response-body reading. If the dedicated Q&A capacity is
   full, it replies privately that Q&A is busy and asks you to retry shortly.
-  The playground only explains where
-  to invoke the command; it does not simulate an active recording.
 
 - `/link email:<your UTMIST email>` (public) — starts linking your Discord account
   to your directory record. Your email must already be in the directory (execs seed
@@ -291,8 +253,7 @@ and skips them.
 - `/channel-access show` (admin) — show which teams' documents Misty may use in this
   channel. In a thread, the setting applies to the parent channel. Drive access stays
   personal; this only scopes Misty's answers. Backed by team-tracking's
-  `/channels/{guild}/{channel}/teams` API. The playground uses fixed guild/channel
-  snowflakes (`111…` / `222…`) so the command works without Discord.
+  `/channels/{guild}/{channel}/teams` API.
 - `/channel-access set team:<> [team2:<> … team5:<>]` (admin) — replace the channel's
   team list (up to five). Team options use slug autocomplete.
 - `/channel-access append team:<> [team2:<> … team5:<>]` (admin) — add teams to the
@@ -414,29 +375,9 @@ parallel to team-tracking's scoped-key auth.
      exclusively here; stable commands are always global. Required only if you
      have testing-guild-only commands (see "Registration scope" above).
    - `DIRECTORY_BASE_URL` (e.g. `http://localhost:8000`).
-   - `DIRECTORY_API_KEY` — issue one from team-tracking:
-     ```bash
-     cd ../services/team-tracking
-     uv --project . run team-tracking-keys issue --name discord-bot \
-       --scopes people:read people:write people:elevate identifiers:read identifiers:write \
-                teams:read teams:write memberships:read memberships:write role_kinds:read \
-                channels:read channels:write
-     # The token must start with tt_ (a doc_-prefixed key means the shared venv
-     # resolved documentation-system's CLI). scripts/provision-directory-key.sh
-     # is the source of truth for these scopes — people:elevate is required so
-     # /seed can promote people to admin/superuser (without it, /seed to a
-     # privileged level returns 403). channels:read/write power /channel-access.
-     ```
-     **Important:** the CLI writes to whichever DB `.env`'s `DATABASE_URL` points
-     at, which is your main `team_tracking` DB by default. Do NOT issue this key
-     against the scratch playground DB (`team_tracking_playground`) — the scratch
-     DB gets dropped every time the playground shuts down or resets, taking any
-     keys issued against it with it. If your bot suddenly starts replying
-     "directory temporarily unavailable" after you ran the playground, check
-     with `curl http://localhost:8000/api-keys/self -H "X-API-Key: $KEY"` — a
-     401 means the key was on scratch and got wiped; issue a fresh one against
-     main and update `.env`.
-3. `npm install`
+   - `DIRECTORY_API_KEY` — follow [Directory key for Discord mode](#directory-key-for-discord-mode)
+     for the database, import path and full scope list.
+3. `npm ci`
 4. `npm run register` — registers the slash commands (run once, or whenever
    command definitions change). **Stable** commands go global (can take ~1h to
    propagate); **testing-guild-only** commands go only to that guild. See
@@ -456,7 +397,7 @@ ready. `DOC_API_KEY` needs `docs:read`, literal `act-as-user` for DMs, and liter
 The bot checks source access during generation and immediately before sending,
 appends source links, and withholds an answer if those checks fail. Previous user
 questions remain available for follow-ups; earlier bot answers are not replayed,
-even after the flag is disabled. The web playground remains text-only.
+even after the flag is disabled.
 
 Search tools supply the returned source passages, rather than cutting each to a
 400-character preview. Each passage is capped at 48 KiB of UTF-8 text and marked
@@ -497,8 +438,8 @@ clarification, send the full name and exact email together to Misty in a DM.
 Candidates and email details are not sent to the model or shared channel.
 All requested targets must resolve, and references selecting the same member/team
 are rejected together. No resolvable subset is submitted automatically.
-Slash commands and the playground retain their existing mention-based options;
-name/email targets are available through helper chat when its tools are enabled.
+Slash commands accept mentions.
+Name and email targets are available through helper chat when its tools are enabled.
 Lookup never creates, links or reactivates accounts. The bot's directory key needs
 `people:read` and, for email filters, `identifiers:read` (already in its documented
 scope set). Deploy the directory search API from #359 before enabling this path.
@@ -656,170 +597,6 @@ allowance. Other users remain independent, including in the same thread.
 See [helper limits](docs/helper-limits.md) for accounting, failure behavior,
 reset semantics, deployment limitations, and offline verification.
 
-## Web playground (local dev)
-
-For iterating on commands without going through Discord, the bot ships a
-Misty-branded web playground. It runs against an **ephemeral scratch copy** of
-your local team-tracking DB — commands you run in the playground never touch
-your working directory data.
-
-### One command to start
-
-```bash
-npm run dev:web
-```
-
-The launcher loads `discord-bot/.env` itself. Set `LLM_BASE_URL` and
-`LLM_API_KEY` there (or start the local LLM service on port 8002) before using
-**DM Misty**; the scratch directory settings are created automatically. The
-launcher carries the same LLM settings through every **Reset DB**
-reconfiguration, so a reset does not silently disable helper answers.
-
-That boots an orchestrator (`scripts/dev-web.js`) which:
-
-1. Ensures the team-tracking docker-compose Postgres is up (starts it if not).
-2. Clones your main dev DB (`team_tracking`) into a scratch DB
-   (`team_tracking_playground`) via `pg_dump | psql` (with `set -e -o pipefail`
-   so a failed dump surfaces immediately instead of silently leaving the scratch
-   DB empty).
-3. Logs the row count: `scratch has N people from main` — if that's 0 but you
-   expected people, your main DB is empty (see "Seeding your main DB" below).
-4. Spawns a second team-tracking `uvicorn` on port 8001 against the scratch DB.
-5. Issues a `dev:spoof`-scoped API key against that scratch instance.
-6. **Seeds three default personas into scratch** so the playground is usable
-   even if your main DB is empty:
-   | Acting as | Role | Purpose |
-   |---|---|---|
-   | `100000000000000000` | Dev Superuser | Test admin-of-admin flows |
-   | `100000000000000001` | Dev Admin | Test admin-gated commands |
-   | `100000000000000002` | Dev Member | Baseline user |
-7. Starts the web server on `http://127.0.0.1:3001` pointed at the scratch DB.
-8. On Ctrl-C, tears everything down and drops the scratch DB.
-
-### Using the playground
-
-The **DM Misty** composer exercises the same linked-only helper flow as a
-Discord DM. Its history is kept separately per selected Discord ID, so switching
-the Acting as picker cannot leak one person's conversation into another's.
-
-Open `http://127.0.0.1:3001`, paste one of the three Dev IDs above into
-"Acting as" (or pick from the datalist). Choose a quick-start task or browse
-commands under Conversations, Your account, Teams & people, Documents,
-Meetings, Administration, and Help & support. Search matches command names, descriptions,
-and categories. New uncategorized commands remain available under Other commands.
-
-Forms share labeled controls, help text, and Required/Optional indicators.
-Leaving an optional select at **Use default** preserves the command's server
-default; selecting **No** explicitly sends false. Permission badges describe
-the command policy; the server still authorizes every request. Run a command
-to see its reply in **Activity**. Pending requests disable repeat submission.
-
-The layout adapts to narrow screens and supports keyboard navigation. On phones,
-**Commands** opens the category menu; selecting a command closes it.
-**Clear activity** only clears the visible replies; it does not reset Misty's
-thread context. UTMIST's existing astronaut logo and cobalt accent are reused
-locally, with no external font, icon, or image requests.
-
-Click **Reset DB** beside the identity picker to re-clone from your main DB
-whenever you want a clean slate — no restart required. The default personas are re-seeded
-after every reset.
-
-Choose **Reply to Misty** under **Conversations** to simulate a Discord reply. Toggle
-**Ping @Misty** to test both reply-ping settings: Misty answers only when it is on,
-while ping-off messages remain part of the simulated thread history. The playground
-sends that history with every triggered follow-up. **Reset thread** clears only this
-helper transcript; **Reset DB** also clears it.
-
-### Picker only shows *linked* people
-
-The "Acting as" datalist only surfaces people whose Discord identifier is
-already linked. A person you've seeded via `POST /people` without a Discord
-identifier lives in the DB but doesn't appear in the dropdown. The simplest
-local setup is to [seed the identifier in main](#seeding-your-main-db) and reset
-the scratch DB. To exercise email linking instead, run a separate verification
-service with a working email backend and configure `VERIFICATION_BASE_URL` and
-`VERIFICATION_API_KEY`. `dev:web` does not start that service; its default fake
-sender has no manual code inbox (see
-[verification local setup](../services/verification/docs/CONTRIBUTING.md#local-setup)).
-
-1. Type any placeholder Discord snowflake into "Acting as" (any numeric string
-   works — e.g., your real snowflake with Developer Mode on).
-2. Run `/link email:<their-email>`.
-3. Run `/verify-code code:<emailed-code>` with the same acting Discord ID.
-4. Refresh (Cmd+R). The person now appears in the datalist tied to that
-   Discord ID.
-
-### Seeding your main DB
-
-The playground clones from `team_tracking`. If that's empty, the picker will
-only show the three Dev personas. To seed a durable identity (yours), use the
-env-bootstrap API key that ships in `services/team-tracking/.env`:
-
-```bash
-curl -X POST http://localhost:8000/people \
-  -H "X-API-Key: dev-api-key-change-me" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "display_name": "Your Name",
-    "primary_email": "you@example.com",
-    "access_level": "superuser"
-  }'
-```
-
-That requires the **main** team-tracking uvicorn to be running on port 8000:
-
-```bash
-cd ../services/team-tracking && uv run uvicorn src.api.app:app --port 8000
-```
-
-Once seeded, click **Reset DB** in the playground to copy the person into
-scratch; the picker still needs a Discord identifier. Only the `people` row is
-durable at this point. Completing `/link` and `/verify-code` in the playground
-writes the identifier to scratch, so both steps are needed again after a reset.
-To include the link in every clone, seed the Discord identifier in main directly:
-
-```bash
-# Get the person's id first
-PERSON_ID=$(curl -s http://localhost:8000/people/by-email/you@example.com \
-  -H "X-API-Key: dev-api-key-change-me" | python3 -c "import sys, json; print(json.load(sys.stdin)['id'])")
-
-# Then attach a discord identifier
-curl -X POST http://localhost:8000/people/$PERSON_ID/identifiers \
-  -H "X-API-Key: dev-api-key-change-me" \
-  -H "Content-Type: application/json" \
-  -d '{"provider":"discord","external_id":"YOUR_DISCORD_SNOWFLAKE","handle":"you"}'
-```
-
-Now every scratch clone includes you AND your Discord link — no `/link` step
-needed.
-
-### Prerequisites
-
-- **`docker compose`** — the Postgres container.
-- **`uv`** — spawns the scratch team-tracking Python process.
-- **`services/team-tracking/`** — expected at `../services/team-tracking` relative to `discord-bot/`.
-
-If any are missing the orchestrator errors out at startup with a clear message.
-
-### DB persistence
-
-The `team_tracking` main DB lives in the `team_tracking_pg` Docker named
-volume. It survives `docker compose down`, `docker compose restart`, machine
-reboots, and Docker Desktop restarts. It's only wiped by `docker compose down -v`
-or `docker volume rm`.
-
-The `team_tracking_playground` scratch DB is dropped on Ctrl-C by the
-orchestrator; on next `npm run dev:web` it's re-cloned from main.
-
-### When to use `dev:web:plain` instead
-
-If you've already provisioned a team-tracking instance manually (specific
-version, remote host, whatever) and just want to run the bot's web server
-against it, use `npm run dev:web:plain` — same web UI, no orchestration, no
-scratch DB, reads `DIRECTORY_BASE_URL` and `DIRECTORY_API_KEY` from your
-local `.env`. The directory must be non-production and the key must include
-`dev:spoof`; web edits go directly to that configured directory.
-
 ## Architecture
 
 | File | Responsibility |
@@ -838,7 +615,7 @@ local `.env`. The directory must be non-production and the key must include
 | `src/messages/*.js` | Pure reply rendering grouped by feature; shared fallback strings in `common.js`. |
 | `src/commands/*.js` | Surface-neutral command handlers + registry. |
 | `src/index.js` | Client setup + interaction routing. |
-| `src/helperFlow.js` | Shared helper-bot authorization and answer handling used by Discord and the web playground. |
+| `src/helperFlow.js` | Helper-bot authorization and answer handling. |
 | `src/toolExecutor.js` | Bounded document tool loop, requester revalidation, and terminal command-action handoff. |
 | `src/commandTools.js` | Explicit command-tool allowlist, strict arguments, current-user authorization, and private action previews. |
 | `src/services/personResolver.js` | Shared bounded name/email/mention resolution and stable person lookup for team actions. |
@@ -855,19 +632,9 @@ local `.env`. The directory must be non-production and the key must include
 | `src/adapters/discord/qna.js` | Shared in-progress meeting Q&A runner; the helper adds requester authentication before invoking it. |
 | `src/adapters/discord/voice.js` | Voice occupancy, meeting prompts, and recording auto-stop. |
 | `src/adapters/discord/meetingPosts.js` | Meeting notifications and minutes attachments. |
-| `scripts/dev-web.js` | Orchestrator: ephemeral scratch DB + scratch team-tracking + web server. |
 | `scripts/preview.js` | Compose the preview selector with CLI access and operator confirmation. |
 | `scripts/lib/previewCli.js` | Parse selector options and adapt GitHub/Railway CLI output to metadata, with command and API error handling. |
 | `scripts/lib/preview.js` | Validate and sequence preview deployments through injected API, clock, and confirmation functions; independent of bot runtime and backend internals. |
-| `scripts/lib/snapshotDb.js` | Pipes `pg_dump` from main into `psql` on scratch, under `set -e -o pipefail`. |
-| `scripts/lib/spawnTeamTracking.js` | Spawns a scratch uvicorn subprocess; polls `/openapi.json` for readiness. |
-| `scripts/lib/issueDevSpoofKey.js` | Runs `team-tracking-keys issue --scopes ... dev:spoof` against scratch. |
-| `scripts/lib/seedDefaultPersonas.js` | Idempotently seeds Dev Superuser/Admin/Member into scratch. |
-| `src/web/server.js` | Fastify web playground (see "Web playground" above). |
-| `src/web/public/catalog.js` | Presentation labels, categories, search, and option serialization; command definitions stay in the registry. |
-| `src/web/public/utmist-logo.png` | Unmodified copy of the meeting service's UTMIST brand asset, served within the bot image. |
-| `src/web/public/mentions.js` | Client-side `<@id>` → user pill rendering. |
-| `src/startupGuard.js` | Refuses web-mode boot if the directory key lacks `dev:spoof`. |
 
 `discord.js` imports belong in the Discord adapter modules and the startup and
 registration entrypoints. Commands, reply renderers, and application services
@@ -944,8 +711,7 @@ suffice. Deploy #360's resolver before this dependent change.
 ### Verified GitHub accounts (#406)
 
 `/github action:connect|reconnect|confirm|status|unlink` uses the existing linked-member
-command authorization in Discord. Responses are private. Both web entry points
-use a fake GitHub simulation; persona selection cannot access real accounts.
+command authorization in Discord and responds privately.
 Connect/reconnect opens GitHub's browser authorization, not a personal App
 installation. Finish with `action:confirm code:<browser completion code>` from
 the same Misty session; the callback alone does not verify a link. Reconnect verifies the same numeric account ID; unlink first to

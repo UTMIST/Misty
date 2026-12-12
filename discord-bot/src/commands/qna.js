@@ -1,7 +1,7 @@
 import { defineCommand } from '../defineCommand.js';
 
 // Registration metadata, like /record: the Discord adapter supplies the live
-// guild/channel context. The neutral playground has no active voice meeting.
+// guild/channel context.
 export default defineCommand({
   name: 'qna',
   description: 'In progress: Ask about the last 15 minutes of the current recorded meeting',

@@ -100,14 +100,8 @@ stalled catalog response bodies. Lost-receipt/restart coverage also models
 missing history permission returning an empty list after nonce expiry, then
 restored access recovering the original message without another requester ping.
 
-In the local playground choose **Meetings → Preview meeting delivery**. Pick
-explicit stop, automatic stop, failed delivery then recovery, Discord failure,
-pending save, failed save or admin-only. Scenarios use the real lifecycle and
-delivery orchestration with in-memory fakes and show persistence and delivery
-state separately. They make no audio, Discord, Google, directory or catalog
-calls and require no acting identity selection. Ordinary commands still require
-an identity, and the preview cannot be submitted while a request is running.
-Voice capture still requires the real Discord adapter.
+Use [Misty Dev](../../docs/pr-previews.md) for a live recording and delivery
+round trip in the dev Discord server.
 
 ## Investigate one recording
 

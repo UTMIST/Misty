@@ -18,7 +18,6 @@ const DEV = {
   DISCORD_CLIENT_ID: 'inherited-app',
   DISCORD_GUILD_ID: 'inherited-guild',
   ENABLE_DISCORD: 'true',
-  ENABLE_WEB: 'true',
 };
 
 test('local, production, and staging retain their normal runtime', () => {
@@ -105,84 +104,39 @@ test('direct registration in idle environments fails before config validation or
   assert.match(stdout, /Skipping Discord registration/);
 });
 
-function idleWebProcess(enableDiscord, scopes = ['dev:spoof']) {
-  // Exercise the real entrypoint and web server. Never allow gateway login or
-  // a real backend request, including if startup regresses.
-  const code = `
-    import { Client } from 'discord.js';
-    Client.prototype.login = async () => { throw new Error('Unexpected gateway login'); };
-    globalThis.fetch = async (url) => {
-      if (url !== 'http://directory.test/api-keys/self') throw new Error('Unexpected backend request');
-      return new Response(JSON.stringify({ scopes: ${JSON.stringify(scopes)} }));
-    };
-    await import('./src/index.js');
-  `;
-  return {
-    args: ['--input-type=module', '-e', code],
-    options: {
-      cwd: fileURLToPath(new URL('..', import.meta.url)),
-      env: {
-        PATH: process.env.PATH,
-        PORT: '0',
-        WEB_PORT: '0',
-        RAILWAY_ENVIRONMENT_ID: 'copy',
-        RAILWAY_ENVIRONMENT_NAME: 'pr-123',
-        ENABLE_DISCORD: enableDiscord,
-        ENABLE_WEB: 'true',
-        DISCORD_TOKEN: 'unused-test-token',
-        DISCORD_CLIENT_ID: 'unused-test-id',
-        ...Object.fromEntries(
-          ['DIRECTORY', 'DOC', 'LLM', 'VERIFICATION'].flatMap((service) => [
-            [`${service}_BASE_URL`, `http://${service.toLowerCase()}.test`],
-            [`${service}_API_KEY`, 'unused-test-key'],
-          ]),
-        ),
-      },
+test('an idle Railway environment starts liveness without Discord or backend configuration', async () => {
+  const script = fileURLToPath(new URL('../src/index.js', import.meta.url));
+  const child = spawn(process.execPath, [script], {
+    env: {
+      PATH: process.env.PATH,
+      PORT: '0',
+      RAILWAY_ENVIRONMENT_NAME: 'pr-123',
+      ENABLE_DISCORD: 'true',
     },
-  };
-}
-
-for (const enableDiscord of ['false', 'true']) {
-  test(`an idle Railway environment starts its requested playground with ENABLE_DISCORD=${enableDiscord}`, async () => {
-    const { args, options } = idleWebProcess(enableDiscord);
-    const child = spawn(process.execPath, args, options);
-    const closed = new Promise((resolve) => child.once('close', resolve));
-    let stdout = '';
-    let stderr = '';
-    let timer;
-    try {
-      await new Promise((resolve, reject) => {
-        timer = setTimeout(
-          () => reject(new Error(`Web startup timed out: ${stdout}\n${stderr}`)),
-          10_000,
-        );
-        child.stdout.on('data', (data) => {
-          stdout += data;
-          if (stdout.includes('Web playground:')) resolve();
-        });
-        child.stderr.on('data', (data) => {
-          stderr += data;
-        });
-        child.once('error', reject);
-        child.once('exit', (code) =>
-          reject(new Error(`Boot exited ${code}: ${stdout}\n${stderr}`)),
-        );
-      });
-      assert.equal(stderr, '');
-    } finally {
-      clearTimeout(timer);
-      child.kill();
-      await closed;
-    }
   });
-}
-
-test('the idle playground still refuses a directory key without dev:spoof', async () => {
-  const { args, options } = idleWebProcess('false', []);
-  await assert.rejects(
-    promisify(execFile)(process.execPath, args, { ...options, timeout: 10_000 }),
-    (error) => error.code === 2 && /dev:spoof/.test(error.stderr),
-  );
+  const closed = new Promise((resolve) => child.once('close', resolve));
+  let stdout = '';
+  let stderr = '';
+  let timer;
+  try {
+    await new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error(`Idle startup timed out: ${stderr}`)), 10_000);
+      child.stdout.on('data', (data) => {
+        stdout += data;
+        if (stdout.includes('Liveness is available')) resolve();
+      });
+      child.stderr.on('data', (data) => {
+        stderr += data;
+      });
+      child.once('error', reject);
+      child.once('exit', (code) => reject(new Error(`Boot exited ${code}: ${stderr}`)));
+    });
+    assert.equal(stderr, '');
+  } finally {
+    clearTimeout(timer);
+    child.kill();
+    await closed;
+  }
 });
 
 test('preview boot refuses to connect without a volume', async () => {

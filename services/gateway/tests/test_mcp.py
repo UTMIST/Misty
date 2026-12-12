@@ -10,7 +10,9 @@ from pydantic import SecretStr
 from contracts.documents import DocumentsClient, DocumentsUnavailable
 from fake_documents import FakeDocumentsClient
 from src.api.app import create_app
-from src.api.deps import get_documents
+from src.api.deps import get_documents, get_storage
+from src.storage.in_memory import InMemoryStorageAdapter
+from mcp_sessions import issue_tokens
 from src.config import DEFAULT_DEV_API_KEY, Settings, get_settings, verify_production_secrets
 from src.documents.http_client import HttpDocumentsClient
 
@@ -33,12 +35,18 @@ MCP_HEADERS = {"Accept": "application/json, text/event-stream"}
 
 @pytest.fixture
 def mcp_app(monkeypatch):
+    store = InMemoryStorageAdapter()
+
     def build(enabled: bool):
+        monkeypatch.setitem(Settings.model_config, "env_file", None)
         monkeypatch.setenv("GATEWAY_ENV", "local")
         monkeypatch.setenv("MCP_ENABLED", "true" if enabled else "false")
         get_settings.cache_clear()
-        return create_app()
+        app = create_app()
+        app.dependency_overrides[get_storage] = lambda: store
+        return app
 
+    build.store = store
     yield build
     get_settings.cache_clear()
 
@@ -61,7 +69,7 @@ def test_mcp_is_off_by_default():
     [{}, {"Authorization": "Bearer anything"}, {"Authorization": "Basic Zm9vOmJhcg=="}],
     ids=["no-token", "bearer", "not-bearer"],
 )
-def test_mcp_rejects_every_request_until_sign_in_exists(mcp_app, headers):
+def test_mcp_rejects_requests_without_a_live_token(mcp_app, headers):
     with TestClient(mcp_app(True)) as client:
         for method in ("GET", "POST", "DELETE"):
             response = client.request(
@@ -71,19 +79,13 @@ def test_mcp_rejects_every_request_until_sign_in_exists(mcp_app, headers):
             assert response.headers["www-authenticate"].startswith("Bearer ")
 
 
-def test_mcp_transport_serves_once_a_token_verifies(mcp_app, monkeypatch):
-    # No token can verify until #440. Stand one in to prove the mounted SDK
-    # transport actually answers the MCP handshake, and lists no tools yet.
-    from mcp.server.auth.provider import AccessToken
-
-    async def accept(self, token):
-        if token == "synthetic-good":
-            return AccessToken(token=token, client_id="test", scopes=[])
-        return None
-
-    monkeypatch.setattr("src.mcp_server.endpoint._NoTokensYet.verify_token", accept)
-    headers = {**MCP_HEADERS, "Authorization": "Bearer synthetic-good"}
-    with TestClient(mcp_app(True)) as client:
+def test_mcp_transport_serves_once_a_token_verifies(mcp_app):
+    # A real session token proves the mounted SDK transport answers the MCP
+    # handshake, and lists no tools yet (#442 adds them).
+    app = mcp_app(True)
+    access, _, _ = issue_tokens(mcp_app.store)
+    headers = {**MCP_HEADERS, "Authorization": f"Bearer {access}"}
+    with TestClient(app) as client:
         response = client.post("/mcp", json=INITIALIZE, headers=headers)
         assert response.status_code == 200
         assert response.json()["result"]["serverInfo"]["name"] == "misty"
@@ -100,32 +102,24 @@ def test_mcp_transport_serves_once_a_token_verifies(mcp_app, monkeypatch):
         assert bad.status_code == 401
 
 
-def test_mcp_refuses_the_get_stream_even_with_a_token(mcp_app, monkeypatch):
+def test_mcp_refuses_the_get_stream_even_with_a_token(mcp_app):
     # The SDK would hold an idle SSE stream open forever; stateless /mcp never
     # pushes anything, so GET is a 405 rather than a dangling connection.
-    from mcp.server.auth.provider import AccessToken
-
-    async def accept(self, token):
-        return AccessToken(token=token, client_id="test", scopes=[])
-
-    monkeypatch.setattr("src.mcp_server.endpoint._NoTokensYet.verify_token", accept)
-    headers = {"Accept": "text/event-stream", "Authorization": "Bearer synthetic-good"}
-    with TestClient(mcp_app(True)) as client:
+    app = mcp_app(True)
+    access, _, _ = issue_tokens(mcp_app.store)
+    headers = {"Accept": "text/event-stream", "Authorization": f"Bearer {access}"}
+    with TestClient(app) as client:
         response = client.get("/mcp", headers=headers)
         assert response.status_code == 405
         assert response.headers["allow"] == "POST"
         assert response.headers["content-type"].startswith("application/json")
 
 
-def test_mcp_advertises_no_subscriptions_and_refuses_listen(mcp_app, monkeypatch):
+def test_mcp_advertises_no_subscriptions_and_refuses_listen(mcp_app):
     # A stateless server sends no events; the SDK's default bus would otherwise
     # hold a subscriptions/listen SSE stream open, like the GET stream above.
-    from mcp.server.auth.provider import AccessToken
-
-    async def accept(self, token):
-        return AccessToken(token=token, client_id="test", scopes=[])
-
-    monkeypatch.setattr("src.mcp_server.endpoint._NoTokensYet.verify_token", accept)
+    app = mcp_app(True)
+    access, _, _ = issue_tokens(mcp_app.store)
     version = "2026-07-28"  # subscriptions/listen exists only from this version
     meta = {
         "io.modelcontextprotocol/protocolVersion": version,
@@ -138,13 +132,13 @@ def test_mcp_advertises_no_subscriptions_and_refuses_listen(mcp_app, monkeypatch
             json={"jsonrpc": "2.0", "id": 1, "method": method, "params": {**params, "_meta": meta}},
             headers={
                 **MCP_HEADERS,
-                "Authorization": "Bearer synthetic-good",
+                "Authorization": f"Bearer {access}",
                 "MCP-Protocol-Version": version,
                 "Mcp-Method": method,
             },
         )
 
-    with TestClient(mcp_app(True)) as client:
+    with TestClient(app) as client:
         # Checked first so a regression fails here rather than hanging on the stream.
         capabilities = call(client, "server/discover", {}).json()["result"]["capabilities"]
         assert capabilities["tools"]["listChanged"] is False
@@ -226,7 +220,39 @@ def test_mcp_off_ignores_doc_key():
 
 
 def test_mcp_on_accepts_a_real_doc_key():
-    verify_production_secrets(_prod(mcp_enabled=True, doc_api_key=SecretStr("doc_real")))
+    verify_production_secrets(
+        _prod(
+            mcp_enabled=True,
+            doc_api_key=SecretStr("doc_real"),
+            gateway_public_url="https://gateway.example.org",
+        )
+    )
+
+
+def test_mcp_on_refuses_a_non_https_public_url():
+    # The OAuth issuer and /mcp resource are built from it; agents need https.
+    with pytest.raises(RuntimeError, match="GATEWAY_PUBLIC_URL"):
+        verify_production_secrets(
+            _prod(
+                mcp_enabled=True,
+                doc_api_key=SecretStr("doc_real"),
+                gateway_public_url="http://gateway.example.org",
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "configured, origin",
+    [
+        ("https://Gateway.Example.org:443/", "https://gateway.example.org"),
+        ("http://localhost:80", "http://localhost"),
+        ("https://gateway.example.org:8443", "https://gateway.example.org:8443"),
+        ("http://[::1]:8006", "http://[::1]:8006"),
+    ],
+)
+def test_public_url_is_spelled_like_a_browser_origin(configured, origin):
+    # The login page compares it with the Origin header byte for byte.
+    assert _prod(gateway_public_url=configured).gateway_public_url == origin
 
 
 def test_local_tolerates_dev_doc_key():

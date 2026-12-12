@@ -6,7 +6,7 @@ import { authMessages } from './messages/auth.js';
 import { checkOnce } from './helperChecks.js';
 
 /**
- * Select the commands registered on the surface where an intent originated.
+ * Select the commands available in the Discord guild where an intent originated.
  *
  * @param {Map<string, object>} commands Full application command registry.
  * @param {object} intent Surface-neutral invocation intent.
@@ -14,7 +14,6 @@ import { checkOnce } from './helperChecks.js';
  * @returns {Map<string, object>} Registry available to the current invocation.
  */
 function commandsAvailableToIntent(commands, intent, appContext) {
-  if (intent.surface !== 'discord') return commands;
   const includeBeta = Boolean(
     appContext.discordGuildId && intent.discordGuildId === appContext.discordGuildId,
   );

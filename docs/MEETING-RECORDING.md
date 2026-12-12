@@ -282,7 +282,7 @@ Only a pointer is posted, with link previews suppressed and no document text.
 Retries edit a known message; recent-history recovery and a deterministic nonce
 cover interrupted sends. Delivery failures leave persistence untouched. See
 the bot's [delivery/recovery runbook](../discord-bot/docs/meeting-delivery.md)
-for permissions, duplicate-recovery limits and offline playground scenarios.
+for permissions, duplicate-recovery limits and offline verification.
 
 ### Metadata schema (documentation-system, migration `012`)
 

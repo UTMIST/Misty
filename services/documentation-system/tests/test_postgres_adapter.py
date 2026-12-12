@@ -23,6 +23,7 @@ from tests.chunk_storage_cases import ChunkStorageCases, make_chunk, make_doc
 from tests.ingestion_retrieval_cases import IngestionRetrievalCases
 from tests.retrieval_cases import RetrievalCases
 from tests.fake_embedder import FAKE_MODEL
+from tests.email_submission_cases import EmailSubmissionCases
 from tests.meeting_record_cases import MeetingRecordCases
 
 pytestmark = pytest.mark.skipif(
@@ -31,6 +32,10 @@ pytestmark = pytest.mark.skipif(
 
 
 class TestDocChunks(ChunkStorageCases):
+    pass
+
+
+class TestEmailSubmissions(EmailSubmissionCases):
     pass
 
 
@@ -396,7 +401,10 @@ def adapter(request):
     with engine.begin() as conn:
         conn.execute(
             text(
-                "TRUNCATE doc_grants, doc_tags, docs, api_keys, vocabulary_runs RESTART IDENTITY CASCADE"
+                "TRUNCATE doc_grants, doc_tags, docs, api_keys, vocabulary_runs, "
+                "email_outbound_sends, email_processed_messages, "
+                "email_submissions, email_inbox_state, email_poll_run "
+                "RESTART IDENTITY CASCADE"
             )
         )
     return PostgresStorageAdapter(engine)
@@ -999,3 +1007,59 @@ class TestDocIdentity(DocIdentityCases):
 
 class TestReembedIntegration(ReembedIntegrationCases):
     pass
+
+
+def test_email_submission_storage_error_omits_private_mail_parameters(adapter):
+    import traceback
+
+    from contracts.email import EmailStorageError, EmailSubmission
+
+    now = datetime.now(timezone.utc)
+    sub = EmailSubmission(
+        submission_id=uuid4(),
+        mailbox_identity="misty@utmist.ca",
+        gmail_message_id="msg_lock_timeout",
+        gmail_thread_id="thr_lock_timeout",
+        outer_message_id="<lock-timeout@utoronto.ca>",
+        submitter_person_id=uuid4(),
+        submitter_label="Private Member",
+        verified_sender_email="secret-sender@utoronto.ca",
+        auth_mechanism="dmarc_pass",
+        received_at=now,
+        subject="Confidential Sponsor Subject",
+        pending_payload={"forwarder_note": "TOP-SECRET-FORWARDER-NOTE", "forwarded_body": "BODY"},
+        created_at=now,
+        updated_at=now,
+        created_by="email-poller",
+        updated_by="email-poller",
+    )
+
+    blocker = create_engine(get_settings().database_url, future=True)
+    timed = create_engine(
+        get_settings().database_url,
+        future=True,
+        connect_args={"options": "-c lock_timeout=50ms"},
+    )
+    try:
+        with blocker.begin() as conn:
+            # EXCLUSIVE allows the preliminary SELECT (ACCESS SHARE) to finish
+            # and blocks the INSERT (ROW EXCLUSIVE) carrying private mail fields.
+            conn.execute(text("LOCK TABLE email_submissions IN EXCLUSIVE MODE"))
+            timed_adapter = PostgresStorageAdapter(timed)
+            try:
+                timed_adapter.put_email_submission(sub)
+                pytest.fail("expected EmailStorageError on Postgres lock timeout")
+            except EmailStorageError as exc:
+                tb = traceback.format_exc()
+                assert exc.__cause__ is None
+                assert exc.__suppress_context__ is True
+                for secret in (
+                    "secret-sender@utoronto.ca",
+                    "Confidential Sponsor Subject",
+                    "TOP-SECRET-FORWARDER-NOTE",
+                ):
+                    assert secret not in str(exc)
+                    assert secret not in tb
+    finally:
+        timed.dispose()
+        blocker.dispose()
