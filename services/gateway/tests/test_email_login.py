@@ -3,12 +3,14 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import pytest
+import httpx
 from fastapi.testclient import TestClient
 
 from src.api import deps
 from src.api.app import create_app
 from src.api.hashing import generate_key
 from src.config import Settings, get_settings
+from src.directory.http_client import HttpDirectoryClient
 from src.storage.in_memory import InMemoryStorageAdapter
 from src import login_policy as policy
 
@@ -80,6 +82,45 @@ def confirm(client, challenge, code="123456", **extra):
         "/v1/auth/email/confirm",
         json={"challenge_id": challenge, "code": code, "client_ip": "192.0.2.1", **extra},
     )
+
+
+def test_recruitment_access_requires_own_scope_and_fails_closed(login):
+    client, store, _, _ = login
+    requested = []
+    upstream = {"active": True, "department_ids": ["engineering"]}
+
+    def respond(request):
+        requested.append(request)
+        return httpx.Response(200, json=upstream)
+
+    directory = HttpDirectoryClient(
+        "http://directory", "tt_demo", httpx.Client(transport=httpx.MockTransport(respond))
+    )
+    client.app.dependency_overrides[deps.get_directory] = lambda: directory
+    path = f"/v1/auth/people/{PERSON_ID}/recruitment-access"
+    try:
+        assert client.get(path).status_code == 403
+        assert requested == []
+        key, prefix, key_hash = generate_key()
+        store.create_api_key(
+            name="website",
+            prefix=prefix,
+            key_hash=key_hash,
+            scopes=["recruitment:read"],
+            actor="test",
+        )
+        headers = {"X-API-Key": key}
+        result = client.get(path, headers=headers)
+        assert result.json() == {**upstream, "issuer": "misty:local"}
+        assert result.headers["Cache-Control"] == "no-store"
+        assert requested[0].url.path == f"/recruitment-access/people/{PERSON_ID}"
+        assert requested[0].headers["X-API-Key"] == "tt_demo"
+        upstream.update(active=False)
+        assert client.get(path, headers=headers).status_code == 503
+        upstream["department_ids"] = []
+        assert client.get(path, headers=headers).json() == {**upstream, "issuer": "misty:local"}
+    finally:
+        directory.close()
 
 
 @pytest.mark.parametrize(

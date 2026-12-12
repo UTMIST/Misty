@@ -101,6 +101,8 @@ TT_DATABASE_URL="<team-tracking Neon branch>" \
 | `identifiers:write` | POST / PATCH / DELETE /people/{id}/identifiers[/{provider}] |
 | `channels:read` | GET /channels/{guild_id}/{channel_id}/teams |
 | `channels:write` | PUT / DELETE /channels/{guild_id}/{channel_id}/teams, POST .../teams/append |
+| `recruitment:read` | GET /recruitment-access/people/{person_id} (internal gateway key) |
+| `recruitment:write` | PATCH /recruitment-access/assignments (trusted Discord bot key) |
 | `dev:spoof` | Legacy marker with no directory permissions. Refused when `TT_ENV=production`. |
 | `admin` | Wildcard — grants every scope. Use only for trusted operators / migrations. |
 

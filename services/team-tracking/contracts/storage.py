@@ -30,6 +30,7 @@ from contracts.types import (
 
 
 from contracts.github import GitHubTeamMapping
+from contracts.recruitment import RecruitmentAccess, RecruitmentAccessChange
 
 
 class StorageAdapter(Protocol):
@@ -50,6 +51,11 @@ class StorageAdapter(Protocol):
 
     def is_ready(self) -> bool:
         """Return whether the backing store can answer a trivial query."""
+        ...
+
+    def get_recruitment_access(self, person_id: UUID) -> RecruitmentAccess: ...
+    def change_recruitment_access(self, change: RecruitmentAccessChange, *, actor: str) -> bool:
+        """Only active superusers may write. Return whether the grant changed."""
         ...
 
     # People

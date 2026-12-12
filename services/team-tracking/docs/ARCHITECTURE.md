@@ -216,7 +216,16 @@ from an older API or cron also invalidates it.
 
 **Concurrency.** `sync_team` holds a per-team lock from reading membership until it records the result, so a slow sync started before a membership ended can't finish after a newer sync and re-add the person. The lock is `StorageAdapter.lock_team_google_group`: in Postgres a session-level `pg_advisory_lock(hashtext('google-group:<team id>'))` on a dedicated connection, which covers every API worker *and* the separately running `team-tracking-groups sync` cron. A process-local lock in front of it keeps queued syncs in one process from each holding a pool connection while they wait. Both processes must use a direct database endpoint: [Neon's transaction pooler does not support session advisory locks](https://neon.com/docs/connect/connection-pooling#connection-pooling-in-transaction-mode). SQLAlchemy's application connection pool is compatible because the dedicated connection remains checked out for the whole sync.
 
-## The data model (9 tables)
+## The data model
+
+### `recruitment_access`
+
+Each row belongs to one person and one website-owned hiring department ID.
+Revocation timestamps the row and a new grant clears that timestamp. A write
+records the attested API key and Discord requester's person ID. Reads require an
+active person and an explicit current grant. Directory admin level and team
+memberships do not imply grants. The website assigns department IDs to its
+postings and owns all applicant data.
 
 All tables carry the four audit columns (`created_at`, `updated_at` as `timestamptz`; `created_by`, `updated_by` as text). Only the distinguishing columns are shown below.
 

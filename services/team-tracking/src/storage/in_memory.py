@@ -1,5 +1,12 @@
 from contracts.github_identity import VerifiedGitHubIdentity
 from contracts.github import GitHubTeamMapping
+from contracts.recruitment import (
+    RecruitmentAccess,
+    RecruitmentAccessChange,
+    RecruitmentAccessForbidden,
+    RecruitmentGrant,
+    RecruitmentMemberNotFound,
+)
 import threading
 from datetime import date, datetime, timezone
 from uuid import UUID, uuid4
@@ -77,6 +84,8 @@ class InMemoryStorageAdapter:
         self._github_mappings = {}
         self._github_lock = threading.RLock()
         self._people: dict[UUID, Person] = {}
+        self._recruitment_access: dict[tuple[UUID, str], RecruitmentGrant] = {}
+        self._recruitment_lock = threading.Lock()
         self._teams: dict[UUID, Team] = {}
         self._role_kinds: dict[str, RoleKind] = {rk.id: rk for rk in (seed_role_kinds or [])}
         self._memberships: dict[UUID, TeamMembership] = {}
@@ -90,6 +99,41 @@ class InMemoryStorageAdapter:
         self._channel_teams_lock = threading.RLock()
         self._google_groups: dict[UUID, TeamGoogleGroup] = {}
         self._google_group_lock = threading.Lock()
+
+    def get_recruitment_access(self, person_id: UUID) -> RecruitmentAccess:
+        with self._recruitment_lock:
+            person = self._people.get(person_id)
+            active = person is not None and person.active
+            departments = sorted(
+                department_id
+                for (member_id, department_id), grant in self._recruitment_access.items()
+                if active and member_id == person_id and grant.revoked_at is None
+            )
+            return RecruitmentAccess(active=active, department_ids=departments)
+
+    def change_recruitment_access(self, change: RecruitmentAccessChange, *, actor: str) -> bool:
+        with self._recruitment_lock:
+            requester = self._people.get(change.requester_id)
+            if requester is None or not requester.active or requester.access_level != "superuser":
+                raise RecruitmentAccessForbidden
+            target = self._people.get(change.person_id)
+            if target is None or (change.grant and not target.active):
+                raise RecruitmentMemberNotFound
+
+            key = (change.person_id, change.department_id)
+            previous = self._recruitment_access.get(key)
+            if (previous is not None and previous.revoked_at is None) == change.grant:
+                return False
+            now = _now()
+            self._recruitment_access[key] = RecruitmentGrant(
+                changed_by_person_id=requester.id,
+                revoked_at=None if change.grant else now,
+                created_at=previous.created_at if previous else now,
+                created_by=previous.created_by if previous else actor,
+                updated_at=now,
+                updated_by=actor,
+            )
+            return True
 
     # --- People ---
 
@@ -155,6 +199,12 @@ class InMemoryStorageAdapter:
         )
 
     def update_person(self, person_id: UUID, payload: PersonUpdate, *, actor: str) -> Person | None:
+        with self._recruitment_lock:
+            return self._update_person(person_id, payload, actor=actor)
+
+    def _update_person(
+        self, person_id: UUID, payload: PersonUpdate, *, actor: str
+    ) -> Person | None:
         existing = self._people.get(person_id)
         if existing is None:
             return None

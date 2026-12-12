@@ -270,6 +270,11 @@ mapping supplied by team-tracking. Re-running issues a fresh key and
 repoints the consumer; the previous key stays active until you revoke it
 manually (`team-tracking-keys revoke <id>`).
 
+Website recruitment access also needs `recruitment:write` on the bot's
+directory key and `recruitment:read` on the gateway's directory key. Follow
+the [gateway provisioning steps](../services/gateway/docs/DEPLOYMENT.md#website-recruitment-access)
+for the website's consumer key.
+
 The dedicated staging `doc-source-refresh` cron uses
 `/services/documentation-system/railway.source-refresh.json` and the same deployed
 revision as documentation-system. Its staging command uses `--meeting-records`

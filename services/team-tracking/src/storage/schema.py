@@ -53,6 +53,23 @@ teams = Table(
     Column("updated_by", Text, nullable=False),
 )
 
+recruitment_access = Table(
+    "recruitment_access",
+    metadata,
+    Column("person_id", UUID(as_uuid=True), ForeignKey("people.id"), primary_key=True),
+    Column("department_id", Text, primary_key=True),
+    Column("changed_by_person_id", UUID(as_uuid=True), ForeignKey("people.id"), nullable=False),
+    Column("revoked_at", DateTime(timezone=True), nullable=True),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
+    Column("updated_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
+    Column("created_by", Text, nullable=False),
+    Column("updated_by", Text, nullable=False),
+    CheckConstraint(
+        "length(department_id) <= 64 AND department_id ~ '^[a-z0-9]+(-[a-z0-9]+)*$'",
+        name="recruitment_access_department_id_format",
+    ),
+)
+
 role_kinds = Table(
     "role_kinds",
     metadata,

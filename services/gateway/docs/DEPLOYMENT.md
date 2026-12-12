@@ -83,6 +83,16 @@ key. The CLI rejects missing scopes, unknown scopes, and `admin`.
 The compute backend receives `auth:email` and `auth:status` for email login.
 `resolve:discord` remains independent; never grant unused scopes.
 
+### Website recruitment access
+
+Deploy the directory migration before enabling reviewer access. Rotate the
+gateway's internal `DIRECTORY_API_KEY` to retain its existing scopes and add
+`recruitment:read`. Rotate the website's `MISTY_GATEWAY_API_KEY` to retain
+`auth:email` and `auth:status` and add `recruitment:read`. Keep these keys
+environment-specific. The gateway has no recruitment write permission.
+Verify an explicit grant and its revocation using a synthetic linked account.
+See the [recruitment API contract](API.md#website-recruitment-access).
+
 ## Verify the deployment
 
 Check that the deployment reports success and that `/health/ready` returns 200.

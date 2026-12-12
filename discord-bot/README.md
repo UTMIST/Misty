@@ -209,6 +209,13 @@ and skips them.
   completes the link.
 - `/whoami` (linked) — shows which directory record you're linked to. Requires you
   to be linked; the auth layer handles the "not linked" case.
+- `/recruitment-access grant user:<@mention> department:<id>` and
+  `/recruitment-access revoke user:<@mention> department:<id>` let active Misty
+  superusers manage explicit website recruitment grants. Use the permanent
+  department ID supplied by the website, such as `research`. The linked
+  reviewer also needs website admin access. The bot replies privately and
+  requires `recruitment:write` on its directory key.
+  [Directory contract](../services/team-tracking/docs/API.md#recruitment-access)
 - `/seed email:<> name:<> [level:member|admin|superuser]` (admin) — add a member to
   the directory. Gated to admins; you can only grant a level at or below your own
   (`superuser` > `admin` > `member`). Creating a person above `member` needs

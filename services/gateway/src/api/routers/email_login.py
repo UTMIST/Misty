@@ -19,6 +19,7 @@ from contracts.login import (
     IssuerOut,
     LoginChallenge,
     PersonStatusOut,
+    RecruitmentAccessOut,
     VerificationCheckRejected,
     VerificationClient,
     VerificationRateLimited,
@@ -315,3 +316,18 @@ def status(
         if not active:
             call.outcome("ineligible")
     return PersonStatusOut(active=active, issuer=_issuer())
+
+
+@router.get("/people/{person_id}/recruitment-access", response_model=RecruitmentAccessOut)
+@_operation("recruitment_access")
+def recruitment_access(
+    person_id: UUID,
+    response: Response,
+    key: AuthedKey = Depends(_login_key("recruitment:read")),
+    storage: StorageAdapter = Depends(get_storage),
+    directory: DirectoryClient = Depends(get_directory),
+) -> RecruitmentAccessOut:
+    _quota(storage, key.name, "status")
+    response.headers["Cache-Control"] = "no-store"
+    access = directory.get_recruitment_access(str(person_id))
+    return RecruitmentAccessOut(issuer=_issuer(), **access.model_dump())

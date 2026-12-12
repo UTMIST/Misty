@@ -105,6 +105,24 @@ the response to change. `/health` does no database work.
 Readiness checks only the gateway's own database, not team-tracking. A resolver
 smoke request separately verifies the internal URL, internal key, and directory data.
 
+## Website recruitment access
+
+`GET /v1/auth/people/{person_id}/recruitment-access` accepts a Misty person
+UUID and requires a website backend key with the dedicated `recruitment:read`
+scope. Pass the person ID from the current website session's verified,
+environment-bound Misty link. The request shares the issuer/status quota and
+requires email login to be enabled. A successful response is uncached.
+
+```json
+{"issuer":"misty:staging","active":true,"department_ids":["research"]}
+```
+
+An active person without grants receives an empty list. Unknown or inactive
+people return `active:false` with an empty list. A failed or malformed
+directory response returns an upstream error. The website must check its own
+admin guard and require the posting's department in the response for each
+applicant operation.
+
 ## Email login
 
 These are server-to-server routes for the compute backend. They require an issued

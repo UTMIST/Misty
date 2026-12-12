@@ -6,6 +6,7 @@ import verifyEmail from './verify-email.js';
 import whoami from './whoami.js';
 import seed from './seed.js';
 import promote from './promote.js';
+import recruitmentAccess from './recruitment-access.js';
 import team from './team.js';
 import myTeams from './my-teams.js';
 import doc from './doc.js';
@@ -28,6 +29,7 @@ export const commands = new Map([
   [whoami.name, whoami],
   [seed.name, seed],
   [promote.name, promote],
+  [recruitmentAccess.name, recruitmentAccess],
   [team.name, team],
   [myTeams.name, myTeams],
   [doc.name, doc],

@@ -115,6 +115,26 @@ literal scope.
 
 ---
 
+## Recruitment access
+
+| Request | Scope | Success |
+|---|---|---|
+| `GET /recruitment-access/people/{person_id}` | `recruitment:read` | `{"active":true,"department_ids":["research"]}` |
+| `PATCH /recruitment-access/assignments` | `recruitment:write` | `{"changed":true}` or `{"changed":false}` |
+
+The read returns sorted, current grants for an active person. Inactive and
+unknown people return `{"active":false,"department_ids":[]}`. Responses use
+`Cache-Control: no-store`.
+
+The write body accepts `requester_id` and `person_id` (directory UUIDs),
+`department_id` (the website's stable lowercase slug, up to 64 characters), and
+`grant` (a boolean). The bot attests the requester from a linked Discord
+session. The directory requires that requester to be an active Misty superuser.
+It returns 403 for an ineligible requester and 404 for a missing target or a
+grant to an inactive target. Revoke can clear an inactive person's grant.
+Repeated grants or revokes return `changed:false`. The API key identifies the
+audit actor. Keep the write scope on the trusted bot only.
+
 ## People
 
 ### POST /people

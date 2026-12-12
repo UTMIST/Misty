@@ -9,6 +9,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 
 from person_search_contract import check_person_search_contract
+from test_recruitment_access import check_recruitment_access
 from contracts.types import (
     PendingGroupChange,
     PersonCreate,
@@ -35,6 +36,10 @@ def test_readiness_query(adapter):
 
 def test_person_search_contract(adapter):
     check_person_search_contract(adapter)
+
+
+def test_recruitment_access_contract(adapter):
+    check_recruitment_access(adapter)
 
 
 def test_create_and_get_person(adapter):

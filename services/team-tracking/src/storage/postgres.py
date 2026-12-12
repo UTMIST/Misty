@@ -1,6 +1,12 @@
 from contracts.github_identity import VerifiedGitHubIdentity
 from src.storage.schema import retired_github_generations, verified_github_identities
 from contracts.github import GitHubTeamMapping
+from contracts.recruitment import (
+    RecruitmentAccess,
+    RecruitmentAccessChange,
+    RecruitmentAccessForbidden,
+    RecruitmentMemberNotFound,
+)
 from src.storage.schema import team_github_mappings
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -43,6 +49,7 @@ from src.storage.schema import (
     people,
     person_identifiers,
     providers,
+    recruitment_access,
     role_kinds,
     team_google_groups,
     team_memberships,
@@ -200,6 +207,79 @@ class PostgresStorageAdapter:
         except SQLAlchemyError:
             return False
         return True
+
+    def get_recruitment_access(self, person_id: UUID) -> RecruitmentAccess:
+        stmt = (
+            select(recruitment_access.c.department_id)
+            .select_from(
+                people.outerjoin(
+                    recruitment_access,
+                    and_(
+                        recruitment_access.c.person_id == people.c.id,
+                        recruitment_access.c.revoked_at.is_(None),
+                    ),
+                )
+            )
+            .where(people.c.id == person_id, people.c.active.is_(True))
+        )
+        with self._engine.connect() as conn:
+            departments = conn.scalars(stmt).all()
+        return RecruitmentAccess(
+            active=bool(departments),
+            department_ids=sorted(
+                department for department in departments if department is not None
+            ),
+        )
+
+    def change_recruitment_access(self, change: RecruitmentAccessChange, *, actor: str) -> bool:
+        with self._engine.begin() as conn:
+            # Lock the requester and target in a stable order so authorization
+            # and concurrent changes to the same grant hold through commit.
+            members = conn.execute(
+                select(people.c.id, people.c.active, people.c.access_level)
+                .where(people.c.id.in_((change.requester_id, change.person_id)))
+                .order_by(people.c.id)
+                .with_for_update(key_share=True)
+            ).all()
+            by_id = {member.id: member for member in members}
+            requester = by_id.get(change.requester_id)
+            if requester is None or not requester.active or requester.access_level != "superuser":
+                raise RecruitmentAccessForbidden
+            target = by_id.get(change.person_id)
+            if target is None or (change.grant and not target.active):
+                raise RecruitmentMemberNotFound
+
+            now = _now()
+            audit = dict(changed_by_person_id=requester.id, updated_by=actor, updated_at=now)
+            if change.grant:
+                stmt = (
+                    pg_insert(recruitment_access)
+                    .values(
+                        person_id=target.id,
+                        department_id=change.department_id,
+                        created_by=actor,
+                        **audit,
+                    )
+                    .on_conflict_do_update(
+                        index_elements=[
+                            recruitment_access.c.person_id,
+                            recruitment_access.c.department_id,
+                        ],
+                        set_={**audit, "revoked_at": None},
+                        where=recruitment_access.c.revoked_at.is_not(None),
+                    )
+                )
+            else:
+                stmt = (
+                    update(recruitment_access)
+                    .where(
+                        recruitment_access.c.person_id == target.id,
+                        recruitment_access.c.department_id == change.department_id,
+                        recruitment_access.c.revoked_at.is_(None),
+                    )
+                    .values(revoked_at=now, **audit)
+                )
+            return conn.scalar(stmt.returning(recruitment_access.c.person_id)) is not None
 
     # --- People ---
 

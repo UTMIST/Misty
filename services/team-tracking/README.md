@@ -268,7 +268,7 @@ Machine-readable OpenAPI schema: `GET /openapi.json`. Interactive Swagger UI: `G
 
 ## Status
 
-The directory has two storage adapters, scoped API-key auth, identity mapping, and optional managed Google Groups. See the [API reference](docs/API.md), [data model](docs/ARCHITECTURE.md#the-data-model-9-tables), and [migration inventory](docs/ARCHITECTURE.md#migrations-layout) for the current surface.
+The directory has two storage adapters, scoped API-key auth, identity mapping, and optional managed Google Groups. See the [API reference](docs/API.md), [data model](docs/ARCHITECTURE.md#the-data-model), and [migration inventory](docs/ARCHITECTURE.md#migrations-layout) for the current surface.
 
 **Not implemented (by design):**
 
