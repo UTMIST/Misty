@@ -54,6 +54,14 @@ def check_cms_access(adapter):
     assert adapter.get_cms_access(uuid4()).model_dump() == {"active": False, "roles": []}
     assert adapter.get_cms_access(vp.id).model_dump() == {"active": True, "roles": []}
 
+    assert adapter.list_manageable_cms_roles(vp.id, "page", grant=True) == ["engineering-page"]
+    assert adapter.list_manageable_cms_roles(other_vp.id, "", grant=True) == ["events"]
+    assert adapter.list_manageable_cms_roles(admin.id, "", grant=True) == []
+    assert adapter.list_manageable_cms_roles(superuser.id, "", grant=True) == [
+        "engineering-page",
+        "events",
+    ]
+
     def change(requester, *, grant=True, role_id="engineering-page"):
         payload = CmsAccessChange(requester_id=requester.id, person_id=editor.id, role_id=role_id)
         return adapter.change_cms_access(payload, grant=grant, actor="discord-bot")
@@ -80,9 +88,15 @@ def check_cms_access(adapter):
     )
     with pytest.raises(CmsAccessForbidden):
         change(vp, grant=False)
+    assert adapter.list_manageable_cms_roles(vp.id, "", grant=False) == []
 
     adapter.update_team(engineering.id, TeamUpdate(active=False), actor="fixture")
     assert adapter.get_cms_access(editor.id).roles == ["events"]
+    assert adapter.list_manageable_cms_roles(superuser.id, "", grant=True) == ["events"]
+    assert adapter.list_manageable_cms_roles(superuser.id, "", grant=False) == [
+        "engineering-page",
+        "events",
+    ]
     assert change(superuser, grant=False) is True
     assert change(superuser, grant=False) is False
     adapter.update_team(engineering.id, TeamUpdate(active=True), actor="fixture")
@@ -94,3 +108,13 @@ def check_cms_access(adapter):
     assert change(superuser, grant=False) is True
     adapter.update_person(editor.id, PersonUpdate(active=True), actor="fixture")
     assert adapter.get_cms_access(editor.id).roles == ["events"]
+
+    for index in range(26):
+        adapter.create_cms_role(
+            CmsRoleCreate(id=f"role-{index:02}", team_id=events.id), actor="operator"
+        )
+    assert adapter.list_manageable_cms_roles(superuser.id, "role-", grant=True) == [
+        f"role-{index:02}" for index in range(25)
+    ]
+    adapter.update_person(superuser.id, PersonUpdate(active=False), actor="fixture")
+    assert adapter.list_manageable_cms_roles(superuser.id, "", grant=False) == []

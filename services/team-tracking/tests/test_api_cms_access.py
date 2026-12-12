@@ -54,9 +54,14 @@ def test_cms_access_scopes_and_writes():
         assert created.status_code == 201
         assert created.json()["created_by"] == "cms:configure"
         assert client.post("/cms-access/roles", json=role, headers=configure).status_code == 409
-        assert (
-            client.patch("/cms-access/assignments", json=grant, headers=reader).status_code == 403
-        )
+        query = {"requester_id": str(requester.id), "q": "ENGINEERING"}
+        assert client.get("/cms-access/roles", params=query, headers=writer).status_code == 403
+        roles = client.get("/cms-access/roles", params=query, headers=reader)
+        assert roles.headers["cache-control"] == "no-store"
+        assert roles.json() == ["engineering-page"]
+        denied = client.patch("/cms-access/assignments", json=grant, headers=reader)
+        assert denied.status_code == 403
+        assert denied.json() == {"detail": "missing scope: cms:write"}
         assert (
             client.patch(
                 "/cms-access/assignments", json={**grant, "actor": "operator"}, headers=writer

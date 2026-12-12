@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import StrictBool
 
 from contracts.cms import (
@@ -11,6 +11,7 @@ from contracts.cms import (
     CmsRole,
     CmsRoleCreate,
     CmsRoleExists,
+    CmsRoleId,
 )
 from contracts.storage import StorageAdapter
 from src.api.auth import AuthedKey, get_actor, require_scope
@@ -21,6 +22,19 @@ router = APIRouter(prefix="/cms-access", tags=["CMS access"])
 
 class ChangeAssignment(CmsAccessChange):
     grant: StrictBool
+
+
+@router.get("/roles", response_model=list[CmsRoleId])
+def list_roles(
+    requester_id: UUID,
+    response: Response,
+    q: str = Query("", max_length=64, pattern=r"^[a-zA-Z0-9 -]*$"),
+    grant: bool = True,
+    _: AuthedKey = Depends(require_scope("cms:read")),
+    storage: StorageAdapter = Depends(get_storage),
+) -> list[str]:
+    response.headers["Cache-Control"] = "no-store"
+    return storage.list_manageable_cms_roles(requester_id, q.strip().lower(), grant=grant)
 
 
 @router.post("/roles", response_model=CmsRole, status_code=201)

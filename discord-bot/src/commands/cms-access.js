@@ -1,14 +1,24 @@
 import { DirectoryUnavailable } from '../clients/directoryClient.js';
 import { defineCommand } from '../defineCommand.js';
 import { renderCmsAccess } from '../messages/cmsAccess.js';
+import { AUTOCOMPLETE_TIMEOUT_MS } from './teamAutocomplete.js';
 
-const options = [
+const optionsFor = (grant) => [
   { name: 'user', type: 'user', required: true, description: 'Linked Discord member' },
   {
     name: 'role',
     type: 'string',
     required: true,
-    description: 'CMS role ID, e.g. engineering-page',
+    description: 'Choose a CMS role you can manage',
+    async autocomplete({ typed, principal, ctx }) {
+      const roles = await ctx.directory.listManageableCmsRoles({
+        requesterId: principal.person.id,
+        query: typed.slice(0, 64),
+        grant,
+        signal: AbortSignal.timeout(AUTOCOMPLETE_TIMEOUT_MS),
+      });
+      return roles.map((role) => ({ name: role, value: role }));
+    },
   },
 ];
 
@@ -44,8 +54,18 @@ export default defineCommand({
   description: 'Manage website CMS roles for linked members',
   auth: 'linked',
   subcommands: [
-    { name: 'grant', description: 'Grant a CMS role', options, handler: changeAccess },
-    { name: 'revoke', description: 'Revoke a CMS role', options, handler: changeAccess },
+    {
+      name: 'grant',
+      description: 'Grant a CMS role',
+      options: optionsFor(true),
+      handler: changeAccess,
+    },
+    {
+      name: 'revoke',
+      description: 'Revoke a CMS role',
+      options: optionsFor(false),
+      handler: changeAccess,
+    },
   ],
   async handler(intent) {
     const sub = this.subcommands.find(({ name }) => name === intent.subcommand);

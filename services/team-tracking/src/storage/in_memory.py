@@ -125,6 +125,30 @@ class InMemoryStorageAdapter:
             self._cms_roles[role.id] = role
             return role
 
+    def _cms_executive_team_ids(self, person_id: UUID) -> set[UUID]:
+        return {
+            membership.team_id
+            for membership in self.list_memberships(person_id=person_id, as_of=date.today())
+            if membership.role_kind_id == "executive"
+        }
+
+    def list_manageable_cms_roles(
+        self, requester_id: UUID, query: str, *, grant: bool
+    ) -> list[str]:
+        with self._cms_lock:
+            requester = self._people.get(requester_id)
+            if requester is None or not requester.active:
+                return []
+            superuser = requester.access_level == "superuser"
+            executive_teams = self._cms_executive_team_ids(requester_id) if not superuser else set()
+            return sorted(
+                role.id
+                for role in self._cms_roles.values()
+                if query in role.id
+                and (self._teams[role.team_id].active or (superuser and not grant))
+                and (superuser or role.team_id in executive_teams)
+            )[:25]
+
     def get_cms_access(self, person_id: UUID) -> CmsAccess:
         with self._cms_lock:
             person = self._people.get(person_id)
@@ -149,13 +173,7 @@ class InMemoryStorageAdapter:
             if requester is None or not requester.active:
                 raise CmsAccessForbidden("requester cannot manage this CMS role")
             if requester.access_level != "superuser" and not (
-                active_team
-                and any(
-                    membership.role_kind_id == "executive"
-                    for membership in self.list_memberships(
-                        team_id=role.team_id, person_id=requester.id, as_of=date.today()
-                    )
-                )
+                active_team and role.team_id in self._cms_executive_team_ids(requester.id)
             ):
                 raise CmsAccessForbidden("requester cannot manage this CMS role")
             person = self._people.get(payload.person_id)

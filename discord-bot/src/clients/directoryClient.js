@@ -122,6 +122,18 @@ export function createDirectoryClient({ baseUrl, apiKey, fetchImpl = fetch }) {
       return getByPath(`/people/by-identifier/discord/${encodeURIComponent(snowflake)}`);
     },
 
+    async listManageableCmsRoles({ requesterId, query, grant, signal }) {
+      const params = new URLSearchParams({ requester_id: requesterId, q: query, grant });
+      return send(`/cms-access/roles?${params}`, { signal }, async (resp, parseJson) => {
+        if (!resp.ok) throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+        const roles = await parseJson(resp);
+        if (!Array.isArray(roles) || roles.some((role) => typeof role !== 'string' || !role)) {
+          throw new DirectoryUnavailable('malformed directory CMS role list');
+        }
+        return roles;
+      });
+    },
+
     async changeCmsAccess({ requesterId, personId, roleId, grant }) {
       return send(
         '/cms-access/assignments',
@@ -135,7 +147,11 @@ export function createDirectoryClient({ baseUrl, apiKey, fetchImpl = fetch }) {
           }),
         },
         async (resp, parseJson) => {
-          if (resp.status === 403) return 'FORBIDDEN';
+          if (resp.status === 403) {
+            const body = await parseJson(resp).catch(() => null);
+            return body?.detail === 'missing scope: cms:write' ? 'MISSING_SCOPE' : 'FORBIDDEN';
+          }
+          if (resp.status === 401) return 'DIRECTORY_KEY_REFUSED';
           if (resp.status === 404) return 'NOT_FOUND';
           if (resp.status === 422) return 'INVALID';
           if (resp.status === 200) {

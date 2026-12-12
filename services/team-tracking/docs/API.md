@@ -86,6 +86,7 @@ Error responses always include a `detail` field in the JSON body describing the 
 
 | Operation | Scope | Result |
 |---|---|---|
+| `GET /cms-access/roles` | `cms:read` | `200` with up to 25 manageable role IDs |
 | `POST /cms-access/roles` | `cms:configure` | `201` with the registered role and audit fields |
 | `PATCH /cms-access/assignments` | `cms:write` | `200` with `{"changed":true}` or `{"changed":false}` |
 | `GET /cms-access/people/{person_id}` | `cms:read` | `200` with `{"active":true,"roles":["engineering-page"]}` |
@@ -94,6 +95,13 @@ To register a role, send `{"id":"engineering-page","team_id":"<team UUID>"}`.
 Role IDs are lowercase letters and digits separated by hyphens, up to 64
 characters. A missing or retired team returns `400`. A duplicate role ID
 returns `409`. Coordinate the ID and its CMS meaning with the website backend.
+
+The Discord role picker calls `GET /cms-access/roles` with the authenticated
+`requester_id`, optional `q` for a case-insensitive substring, and `grant=false`
+when revoking. Active executives can select roles for the active teams they
+lead. Active superusers can select every active team's roles for grants and all
+registered roles for revocation. The lookup returns role IDs only, and the write
+endpoint checks authority again when the command runs.
 
 To change an assignment, send
 `{"requester_id":"<VP UUID>","person_id":"<editor UUID>","role_id":"engineering-page","grant":true}`.

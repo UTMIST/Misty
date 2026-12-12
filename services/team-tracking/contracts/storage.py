@@ -57,6 +57,12 @@ class StorageAdapter(Protocol):
         """Register an immutable role for an active team. Reject duplicate IDs."""
         ...
 
+    def list_manageable_cms_roles(
+        self, requester_id: UUID, query: str, *, grant: bool
+    ) -> list[str]:
+        """Find up to 25 sorted role IDs the active requester can manage for this operation."""
+        ...
+
     def get_cms_access(self, person_id: UUID) -> CmsAccess:
         """Return active status and sorted current roles owned by active teams."""
         ...

@@ -66,6 +66,10 @@ compatibility, not the correctness of arbitrary changes inside that file.
 
    Set the existing backend URL/key variables using the deployment runbook,
    including `MEETING_BASE_URL` and `MEETING_API_KEY` for recording tests.
+   For CMS role tests, give the dev bot its own directory key with `cms:read`
+   and `cms:write` alongside its existing scopes, and register the test roles
+   in the shared directory database. Keep a staging bot key active if staging
+   still uses it. [CMS role provisioning](../services/team-tracking/docs/DEPLOYMENT.md#provision-website-cms-roles)
    Missing dev credentials never fall back to staging credentials. The
    selector does not read or copy Discord credentials.
 

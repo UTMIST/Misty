@@ -82,7 +82,7 @@ It reads `services/team-tracking/.env`, with exported variables taking precedenc
 uv --directory services/team-tracking --project . run python -m src.cli issue --name discord-bot \
   --scopes people:read people:write people:elevate identifiers:read identifiers:write \
            teams:read teams:write memberships:read memberships:write role_kinds:read \
-           channels:read channels:write cms:write
+           channels:read channels:write cms:read cms:write
 # Copy the tt_... key into discord-bot/.env as DIRECTORY_API_KEY.
 # Verify the token starts with tt_ — a doc_-prefixed key means the shared venv
 # resolved documentation-system's CLI instead, and team-tracking will reject it.
@@ -263,8 +263,9 @@ and skips them.
 - `/cms-access grant user:<@mention> role:<role-id>` and
   `/cms-access revoke user:<@mention> role:<role-id>` — manage website CMS access.
   The role's owning team executives and Misty superusers can change assignments
-  for linked members. A role ID looks like `engineering-page`. The bot's directory
-  key requires `cms:write`. See [CMS role provisioning](../services/team-tracking/docs/DEPLOYMENT.md#provision-website-cms-roles).
+  for linked members. The `role` dropdown shows registered roles you can manage
+  and filters as you type. The bot's directory key requires `cms:read` for the
+  dropdown and `cms:write` for assignments. See [CMS role provisioning](../services/team-tracking/docs/DEPLOYMENT.md#provision-website-cms-roles).
 - `/doc <add|list|remove>` (linked; `remove` is admin) — catalog and look up UTMIST documents and links.
 - `/doc search query:<text>` (linked) — search the documents you can access and get the top matches
   as titles and links. Replies are always private, because results include your own Drive shares.

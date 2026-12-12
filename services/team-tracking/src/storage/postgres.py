@@ -65,6 +65,17 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _cms_executive_seat(team_id, requester_id: UUID):
+    today = func.current_date()
+    return select(team_memberships.c.id).where(
+        team_memberships.c.team_id == team_id,
+        team_memberships.c.person_id == requester_id,
+        team_memberships.c.role_kind_id == "executive",
+        team_memberships.c.started_at <= today,
+        or_(team_memberships.c.ended_at.is_(None), team_memberships.c.ended_at > today),
+    )
+
+
 def _constraint_name(e: IntegrityError) -> str | None:
     return getattr(getattr(getattr(e, "orig", None), "diag", None), "constraint_name", None)
 
@@ -239,6 +250,32 @@ class PostgresStorageAdapter:
                 raise CmsRoleExists("CMS role already exists")
             return CmsRole.model_validate(row)
 
+    def list_manageable_cms_roles(
+        self, requester_id: UUID, query: str, *, grant: bool
+    ) -> list[str]:
+        stmt = (
+            select(cms_roles.c.id)
+            .join(teams, teams.c.id == cms_roles.c.team_id)
+            .join(people, people.c.id == requester_id)
+            .where(
+                people.c.active.is_(True),
+                or_(
+                    people.c.access_level == "superuser",
+                    and_(
+                        teams.c.active.is_(True),
+                        _cms_executive_seat(teams.c.id, requester_id).exists(),
+                    ),
+                ),
+                func.strpos(cms_roles.c.id, query) > 0,
+            )
+            .order_by(cms_roles.c.id.collate("C"))
+            .limit(25)
+        )
+        if grant:
+            stmt = stmt.where(teams.c.active.is_(True))
+        with self._engine.connect() as conn:
+            return list(conn.scalars(stmt))
+
     def get_cms_access(self, person_id: UUID) -> CmsAccess:
         visible_roles = (
             select(cms_grants.c.person_id, cms_grants.c.role_id)
@@ -286,20 +323,8 @@ class PostgresStorageAdapter:
             if requester is None or not requester.active:
                 raise CmsAccessForbidden("requester cannot manage this CMS role")
             if requester.access_level != "superuser":
-                today = func.current_date()
                 executive = role.active and conn.scalar(
-                    select(team_memberships.c.id)
-                    .where(
-                        team_memberships.c.team_id == role.team_id,
-                        team_memberships.c.person_id == requester.id,
-                        team_memberships.c.role_kind_id == "executive",
-                        team_memberships.c.started_at <= today,
-                        or_(
-                            team_memberships.c.ended_at.is_(None),
-                            team_memberships.c.ended_at > today,
-                        ),
-                    )
-                    .with_for_update(read=True)
+                    _cms_executive_seat(role.team_id, requester.id).with_for_update(read=True)
                 )
                 if not executive:
                     raise CmsAccessForbidden("requester cannot manage this CMS role")
