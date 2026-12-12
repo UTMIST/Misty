@@ -30,6 +30,7 @@ from contracts.types import (
 
 
 from contracts.github import GitHubTeamMapping
+from contracts.cms import CmsAccess, CmsAccessChange, CmsRole, CmsRoleCreate
 
 
 class StorageAdapter(Protocol):
@@ -50,6 +51,28 @@ class StorageAdapter(Protocol):
 
     def is_ready(self) -> bool:
         """Return whether the backing store can answer a trivial query."""
+        ...
+
+    def create_cms_role(self, payload: CmsRoleCreate, *, actor: str) -> CmsRole:
+        """Register an immutable role for an active team. Reject duplicate IDs."""
+        ...
+
+    def list_manageable_cms_roles(
+        self, requester_id: UUID, query: str, *, grant: bool
+    ) -> list[str]:
+        """Find up to 25 sorted role IDs the active requester can manage for this operation."""
+        ...
+
+    def get_cms_access(self, person_id: UUID) -> CmsAccess:
+        """Return active status and sorted current roles owned by active teams."""
+        ...
+
+    def change_cms_access(self, payload: CmsAccessChange, *, grant: bool, actor: str) -> bool:
+        """Check current role-management authority and apply a grant or soft revocation.
+
+        Return whether the assignment changed. A current executive of the owning
+        team or a superuser may manage it. Only active people may receive new grants.
+        """
         ...
 
     # People

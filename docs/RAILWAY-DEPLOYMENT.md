@@ -270,6 +270,11 @@ mapping supplied by team-tracking. Re-running issues a fresh key and
 repoints the consumer; the previous key stays active until you revoke it
 manually (`team-tracking-keys revoke <id>`).
 
+Website CMS access also requires `cms:read` and `cms:write` on the Discord bot's
+directory key and `cms:read` on the gateway's directory key. Follow the
+[CMS access rollout](../services/gateway/docs/DEPLOYMENT.md#website-cms-access)
+to provision the roles and website backend credential for each environment.
+
 The dedicated staging `doc-source-refresh` cron uses
 `/services/documentation-system/railway.source-refresh.json` and the same deployed
 revision as documentation-system. Its staging command uses `--meeting-records`

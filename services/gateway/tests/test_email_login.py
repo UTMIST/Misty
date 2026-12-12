@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -9,6 +10,7 @@ from src.api import deps
 from src.api.app import create_app
 from src.api.hashing import generate_key
 from src.config import Settings, get_settings
+from src.directory.http_client import HttpDirectoryClient
 from src.storage.in_memory import InMemoryStorageAdapter
 from src import login_policy as policy
 
@@ -80,6 +82,79 @@ def confirm(client, challenge, code="123456", **extra):
         "/v1/auth/email/confirm",
         json={"challenge_id": challenge, "code": code, "client_ip": "192.0.2.1", **extra},
     )
+
+
+def test_cms_access_requires_its_own_key_and_shares_the_status_budget(login, monkeypatch):
+    client, store, _, _ = login
+    monkeypatch.setenv("LOGIN_STATUS_PER_MINUTE", "2")
+    get_settings.cache_clear()
+    key, prefix, key_hash = generate_key()
+    store.create_api_key(
+        name="website",
+        prefix=prefix,
+        key_hash=key_hash,
+        scopes=["auth:status", "cms:read"],
+        actor="test",
+    )
+    calls = []
+
+    def upstream(request):
+        assert request.url.path == f"/cms-access/people/{PERSON_ID}"
+        assert request.headers["X-API-Key"] == "test-directory-key"
+        calls.append(request)
+        return httpx.Response(200, json={"active": True, "roles": ["engineering-page"]})
+
+    with httpx.Client(transport=httpx.MockTransport(upstream)) as http:
+        directory = HttpDirectoryClient("http://directory", "test-directory-key", client=http)
+        client.app.dependency_overrides[deps.get_directory] = lambda: directory
+        path = f"/v1/auth/people/{PERSON_ID}/cms-access"
+        assert client.get(path).status_code == 403
+        assert client.get(path, headers={"X-API-Key": ""}).status_code == 401
+        assert not calls
+        headers = {"X-API-Key": key}
+        response = client.get(path, headers=headers)
+        assert response.status_code == 200
+        assert response.headers["Cache-Control"] == "no-store"
+        assert response.json() == {
+            "active": True,
+            "roles": ["engineering-page"],
+            "issuer": "misty:local",
+        }
+        assert client.get("/v1/auth/issuer", headers=headers).status_code == 200
+        assert client.get(path, headers=headers).status_code == 429
+        assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("upstream_status", "upstream_body", "status"),
+    [
+        (200, {"active": False, "roles": []}, 200),
+        (200, {"active": "true", "roles": ["engineering-page"]}, 503),
+        (200, {"active": False, "roles": ["engineering-page"]}, 503),
+        (200, {"active": True, "roles": ["*"], "primary_email": EMAIL}, 503),
+        (404, {}, 503),
+        (503, {}, 503),
+    ],
+)
+def test_cms_access_fails_closed_on_upstream_errors(login, upstream_status, upstream_body, status):
+    client, store, _, _ = login
+    key, prefix, key_hash = generate_key()
+    store.create_api_key(
+        name="website", prefix=prefix, key_hash=key_hash, scopes=["cms:read"], actor="test"
+    )
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(upstream_status, json=upstream_body)
+    )
+    with httpx.Client(transport=transport) as http:
+        directory = HttpDirectoryClient("http://directory", "test-directory-key", client=http)
+        client.app.dependency_overrides[deps.get_directory] = lambda: directory
+        response = client.get(f"/v1/auth/people/{PERSON_ID}/cms-access", headers={"X-API-Key": key})
+    assert response.status_code == status
+    assert response.headers["Cache-Control"] == "no-store"
+    if status == 200:
+        assert response.json() == {"active": False, "roles": [], "issuer": "misty:local"}
+    else:
+        assert response.json() == {"detail": "directory temporarily unavailable"}
 
 
 @pytest.mark.parametrize(

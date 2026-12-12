@@ -38,6 +38,7 @@ Each endpoint requires a specific scope. A key only reaches an endpoint if its s
 | Providers | `providers:read` |
 | Identifiers | `identifiers:read`, `identifiers:write` |
 | Channels | `channels:read`, `channels:write` |
+| CMS access | `cms:read`, `cms:write`, `cms:configure` |
 | Dev-only | `dev:spoof` — legacy marker; refused against `TT_ENV=production` at both issuance and request time |
 | Wildcard | `admin` — grants every scope, but does NOT satisfy the `dev:spoof` guard |
 
@@ -78,6 +79,48 @@ curl -sS -X POST http://localhost:8000/people \
 Error responses always include a `detail` field in the JSON body describing the problem.
 
 > The curl examples below use the dev bootstrap key `dev-api-key-change-me` so they work against a fresh local `.env`. In production, substitute a real issued `tt_<prefix>_<secret>` key with the scope the endpoint requires.
+
+---
+
+## CMS access
+
+| Operation | Scope | Result |
+|---|---|---|
+| `GET /cms-access/roles` | `cms:read` | `200` with up to 25 manageable role IDs |
+| `POST /cms-access/roles` | `cms:configure` | `201` with the registered role and audit fields |
+| `PATCH /cms-access/assignments` | `cms:write` | `200` with `{"changed":true}` or `{"changed":false}` |
+| `GET /cms-access/people/{person_id}` | `cms:read` | `200` with `{"active":true,"roles":["engineering-page"]}` |
+
+To register a role, send `{"id":"engineering-page","team_id":"<team UUID>"}`.
+Role IDs are lowercase letters and digits separated by hyphens, up to 64
+characters. A missing or retired team returns `400`. A duplicate role ID
+returns `409`. Coordinate the ID and its CMS meaning with the website backend.
+
+The Discord role picker calls `GET /cms-access/roles` with the authenticated
+`requester_id`, optional `q` for a case-insensitive substring, and `grant=false`
+when revoking. Active executives can select roles for the active teams they
+lead. Active superusers can select every active team's roles for grants and all
+registered roles for revocation. The lookup returns role IDs only, and the write
+endpoint checks authority again when the command runs.
+
+To change an assignment, send
+`{"requester_id":"<VP UUID>","person_id":"<editor UUID>","role_id":"engineering-page","grant":true}`.
+Use `grant:false` to revoke. Only a trusted service that authenticates the human
+requester may hold `cms:write`. Misty's Discord bot supplies `requester_id` from
+its authenticated principal. Team-tracking checks that person against the
+owning team at write time. A requester must be active and either hold a current
+`executive` membership on that active team or be a directory `superuser`.
+An unauthorized requester gets `403`. An unknown role or target gets `404`.
+New grants also require an active target and owning team. Superusers can revoke
+grants for retired teams, and an authorized requester can revoke a retired
+person's grant. Repeating a change when access is already in the requested state
+returns `changed:false`. The API key supplies `created_by` and `updated_by`.
+
+Reads return the sorted current role IDs backed by active teams. Missing and
+retired people both return `{"active":false,"roles":[]}`. Active people with
+no current grants receive `{"active":true,"roles":[]}`. Reactivation makes
+unrevoked grants eligible again. Revoke grants that should stay closed. See the
+[website gateway contract](../../gateway/docs/API.md#website-cms-access).
 
 ---
 

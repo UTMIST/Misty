@@ -83,6 +83,25 @@ key. The CLI rejects missing scopes, unknown scopes, and `admin`.
 The compute backend receives `auth:email` and `auth:status` for email login.
 `resolve:discord` remains independent; never grant unused scopes.
 
+### Website CMS access
+
+Provision the [directory roles and grants](../../team-tracking/docs/DEPLOYMENT.md#provision-website-cms-roles)
+in the matching environment. Rotate the gateway's team-tracking consumer key
+to include `cms:read` along with its existing scopes. With email login enabled,
+issue a separate gateway backend key for the website:
+
+```bash
+uv --directory services/gateway --project . run python -m src.cli issue \
+  --name website --scopes auth:email auth:status cms:read
+```
+
+Store the key in the website backend's secret store. Include expected CMS
+lookups in the sizing for `LOGIN_STATUS_PER_MINUTE` and
+`EDGE_REQUESTS_PER_MINUTE`. Using an approved test member, link a website
+session, grant the test role in Discord, and verify the intended Payload edit
+and draft access. Revoke the role and verify the next protected request is
+denied. Follow the [website CMS access contract](API.md#website-cms-access).
+
 ## Verify the deployment
 
 Check that the deployment reports success and that `/health/ready` returns 200.

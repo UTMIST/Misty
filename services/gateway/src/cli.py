@@ -120,7 +120,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--scopes",
         nargs="+",
         required=True,
-        choices=["resolve:discord", "auth:email", "auth:status"],
+        choices=["resolve:discord", "auth:email", "auth:status", "cms:read"],
     )
     pi.set_defaults(func=cmd_issue)
     pl = subs.add_parser("list")
