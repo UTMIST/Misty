@@ -101,8 +101,25 @@ TT_DATABASE_URL="<team-tracking Neon branch>" \
 | `identifiers:write` | POST / PATCH / DELETE /people/{id}/identifiers[/{provider}] |
 | `channels:read` | GET /channels/{guild_id}/{channel_id}/teams |
 | `channels:write` | PUT / DELETE /channels/{guild_id}/{channel_id}/teams, POST .../teams/append |
+| `cms:read` | GET /cms-access/people/{person_id} |
+| `cms:write` | PATCH /cms-access/assignments (trusted Discord bot) |
+| `cms:configure` | POST /cms-access/roles (role provisioning) |
 | `dev:spoof` | Legacy marker with no directory permissions. Refused when `TT_ENV=production`. |
 | `admin` | Wildcard — grants every scope. Use only for trusted operators / migrations. |
+
+### Provision website CMS roles
+
+Apply directory migration **017**. It starts with an empty role registry and
+grant table. For each role agreed with the website team, use
+[`POST /cms-access/roles`](API.md#cms-access) with a `cms:configure` key, the
+role ID, and the owning team's UUID in that environment. Confirm the team's
+VPs have current `executive` memberships. Directory superusers can issue the
+first editor grants through Discord. The bot key needs `cms:write` and the
+gateway directory key needs `cms:read` alongside their existing scopes.
+For an existing bot, issue a new uniquely named key with the full bot scope
+list, update `DIRECTORY_API_KEY`, then revoke the old key after verifying a grant.
+Follow the [gateway provisioning guide](../../gateway/docs/DEPLOYMENT.md#website-cms-access)
+for the website credential and verification steps.
 
 ### List keys
 

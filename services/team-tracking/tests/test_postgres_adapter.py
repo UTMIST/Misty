@@ -1,6 +1,7 @@
 import contextlib
 import logging
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from uuid import uuid4
 
@@ -9,6 +10,8 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 
 from person_search_contract import check_person_search_contract
+from cms_access_cases import check_cms_access
+from contracts.cms import CmsAccessChange, CmsRoleCreate
 from contracts.types import (
     PendingGroupChange,
     PersonCreate,
@@ -35,6 +38,47 @@ def test_readiness_query(adapter):
 
 def test_person_search_contract(adapter):
     check_person_search_contract(adapter)
+
+
+def test_cms_access_contract(adapter):
+    check_cms_access(adapter)
+
+
+def test_concurrent_cms_grants_preserve_history(adapter, clean_db):
+    team = adapter.create_team(TeamCreate(slug="engineering", label="Engineering"), actor="test")
+    adapter.create_cms_role(CmsRoleCreate(id="engineering-page", team_id=team.id), actor="test")
+    operator = adapter.create_person(
+        PersonCreate(
+            display_name="Operator", primary_email="op@example.com", access_level="superuser"
+        ),
+        actor="test",
+    )
+    target = adapter.create_person(
+        PersonCreate(display_name="Editor", primary_email="editor@example.com"), actor="test"
+    )
+    change = CmsAccessChange(
+        requester_id=operator.id, person_id=target.id, role_id="engineering-page"
+    )
+    synchronized = threading.Barrier(2)
+
+    def grant():
+        synchronized.wait(timeout=5)
+        return adapter.change_cms_access(change, grant=True, actor="discord-bot")
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        attempts = [executor.submit(grant) for _ in range(2)]
+        assert sorted(attempt.result(timeout=5) for attempt in attempts) == [False, True]
+
+    assert adapter.change_cms_access(change, grant=False, actor="revoke-key")
+    assert adapter.change_cms_access(change, grant=True, actor="regrant-key")
+    with clean_db.connect() as conn:
+        rows = conn.execute(text("SELECT * FROM cms_grants ORDER BY revoked_at NULLS LAST")).all()
+    assert len(rows) == 2
+    assert rows[0].revoked_at is not None
+    assert rows[0].revoked_by_person_id == operator.id
+    assert rows[0].created_by == "discord-bot" and rows[0].updated_by == "revoke-key"
+    assert rows[1].revoked_at is None
+    assert rows[1].created_by == "regrant-key"
 
 
 def test_create_and_get_person(adapter):

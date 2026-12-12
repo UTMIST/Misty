@@ -12,6 +12,15 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
+from contracts.cms import (
+    CmsAccess,
+    CmsAccessChange,
+    CmsAccessForbidden,
+    CmsAccessNotFound,
+    CmsRole,
+    CmsRoleCreate,
+    CmsRoleExists,
+)
 from contracts.types import (
     ApiKey,
     ChannelTeams,
@@ -40,6 +49,8 @@ from src.storage.errors import UnknownParentTeamError
 from src.storage.schema import (
     api_keys,
     channel_team_access,
+    cms_grants,
+    cms_roles,
     people,
     person_identifiers,
     providers,
@@ -200,6 +211,134 @@ class PostgresStorageAdapter:
         except SQLAlchemyError:
             return False
         return True
+
+    # --- CMS access ---
+
+    def create_cms_role(self, payload: CmsRoleCreate, *, actor: str) -> CmsRole:
+        with self._engine.begin() as conn:
+            active = conn.scalar(
+                select(teams.c.active)
+                .where(teams.c.id == payload.team_id)
+                .with_for_update(read=True)
+            )
+            if not active:
+                raise ValueError("CMS role must belong to an active team")
+            row = (
+                conn.execute(
+                    pg_insert(cms_roles)
+                    .values(
+                        id=payload.id, team_id=payload.team_id, created_by=actor, updated_by=actor
+                    )
+                    .on_conflict_do_nothing(index_elements=[cms_roles.c.id])
+                    .returning(cms_roles)
+                )
+                .mappings()
+                .one_or_none()
+            )
+            if row is None:
+                raise CmsRoleExists("CMS role already exists")
+            return CmsRole.model_validate(row)
+
+    def get_cms_access(self, person_id: UUID) -> CmsAccess:
+        visible_roles = (
+            select(cms_grants.c.person_id, cms_grants.c.role_id)
+            .join(cms_roles, cms_roles.c.id == cms_grants.c.role_id)
+            .join(teams, teams.c.id == cms_roles.c.team_id)
+            .where(
+                cms_grants.c.person_id == person_id,
+                cms_grants.c.revoked_at.is_(None),
+                teams.c.active.is_(True),
+            )
+            .subquery()
+        )
+        stmt = (
+            select(visible_roles.c.role_id)
+            .select_from(people.outerjoin(visible_roles, visible_roles.c.person_id == people.c.id))
+            .where(people.c.id == person_id, people.c.active.is_(True))
+        )
+        with self._engine.connect() as conn:
+            roles = conn.scalars(stmt).all()
+        return CmsAccess(
+            active=bool(roles), roles=sorted(role for role in roles if role is not None)
+        )
+
+    def change_cms_access(self, payload: CmsAccessChange, *, grant: bool, actor: str) -> bool:
+        with self._engine.begin() as conn:
+            role = conn.execute(
+                select(cms_roles.c.team_id, teams.c.active)
+                .join(teams, teams.c.id == cms_roles.c.team_id)
+                .where(cms_roles.c.id == payload.role_id)
+                .with_for_update(read=True, of=teams)
+            ).one_or_none()
+            if role is None:
+                raise CmsAccessNotFound("CMS role not found")
+
+            # Lock in a stable order. The target lock serializes grant/revoke,
+            # and the requester lock holds active status and rank through commit.
+            users = conn.execute(
+                select(people.c.id, people.c.active, people.c.access_level)
+                .where(people.c.id.in_([payload.requester_id, payload.person_id]))
+                .order_by(people.c.id)
+                .with_for_update(key_share=True)
+            ).all()
+            by_id = {row.id: row for row in users}
+            requester = by_id.get(payload.requester_id)
+            if requester is None or not requester.active:
+                raise CmsAccessForbidden("requester cannot manage this CMS role")
+            if requester.access_level != "superuser":
+                today = func.current_date()
+                executive = role.active and conn.scalar(
+                    select(team_memberships.c.id)
+                    .where(
+                        team_memberships.c.team_id == role.team_id,
+                        team_memberships.c.person_id == requester.id,
+                        team_memberships.c.role_kind_id == "executive",
+                        team_memberships.c.started_at <= today,
+                        or_(
+                            team_memberships.c.ended_at.is_(None),
+                            team_memberships.c.ended_at > today,
+                        ),
+                    )
+                    .with_for_update(read=True)
+                )
+                if not executive:
+                    raise CmsAccessForbidden("requester cannot manage this CMS role")
+
+            person = by_id.get(payload.person_id)
+            if person is None or (grant and (not person.active or not role.active)):
+                raise CmsAccessNotFound("active target or CMS role not found")
+            if grant:
+                stmt = (
+                    pg_insert(cms_grants)
+                    .values(
+                        person_id=person.id,
+                        role_id=payload.role_id,
+                        granted_by_person_id=requester.id,
+                        created_by=actor,
+                        updated_by=actor,
+                    )
+                    .on_conflict_do_nothing(
+                        index_elements=[cms_grants.c.person_id, cms_grants.c.role_id],
+                        index_where=cms_grants.c.revoked_at.is_(None),
+                    )
+                )
+            else:
+                now = _now()
+                stmt = (
+                    update(cms_grants)
+                    .where(
+                        cms_grants.c.person_id == person.id,
+                        cms_grants.c.role_id == payload.role_id,
+                        cms_grants.c.revoked_at.is_(None),
+                    )
+                    .values(
+                        revoked_at=now,
+                        revoked_by_person_id=requester.id,
+                        updated_at=now,
+                        updated_by=actor,
+                    )
+                )
+            return conn.scalar(stmt.returning(cms_grants.c.id)) is not None
 
     # --- People ---
 

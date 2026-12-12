@@ -16,6 +16,7 @@ def create_app() -> FastAPI:
     from src.api.routers import (
         api_keys,
         channels,
+        cms_access,
         identifiers,
         memberships,
         people,
@@ -69,6 +70,7 @@ def create_app() -> FastAPI:
     app.include_router(providers.router)
     app.include_router(identifiers.router)
     app.include_router(channels.router)
+    app.include_router(cms_access.router)
     app.include_router(api_keys.router)
     return app
 

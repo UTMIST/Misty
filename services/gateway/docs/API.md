@@ -183,6 +183,30 @@ Neither a person ID nor email is returned on failure.
 false. Directory failures return 503, never an assumed active result. This scope
 permits status checks by UUID; it is not a public email lookup.
 
+### Website CMS access
+
+`GET /v1/auth/people/{person_id}/cms-access` requires a website backend key
+with `cms:read`. It returns `200` with
+`{"active":true,"roles":["engineering-page"],"issuer":"misty:production"}`.
+Retired and missing people return `active:false` and an empty role list. A
+linked active account with no grants returns `active:true` and an empty list.
+Directory errors and invalid upstream responses return `503`. This endpoint
+sends `Cache-Control: no-store` and shares the login status quota. It is
+available when `EMAIL_LOGIN_ENABLED=true`.
+
+To link an existing website account, require an authenticated website session
+and a successful [email confirmation](#confirm) bound to that same
+session. Persist the returned Misty person UUID and issuer with the website
+account. Pin the gateway origin and issuer to the environment. Use the linked
+UUID from the current server session for the lookup.
+
+The website backend maps the returned IDs to specific Payload collections,
+globals, or page records. Use that mapping both to show editable content and
+to enforce server-side access to private drafts, versions, and write/publish
+operations. Resolve permissions fresh for protected requests and deny on an
+inactive account, missing grant, issuer mismatch, or lookup failure. Public
+published-content access follows the website's own publication policy.
+
 ### Limits and failures
 
 Login limits are persistent and atomic across concurrent requests and restarts.
@@ -192,7 +216,7 @@ Windows start on the first admitted request and expire after the duration below.
 |---|---|
 | App start requests | 30/minute, 300/hour |
 | App confirm requests | 60/minute |
-| App status/issuer requests | `LOGIN_STATUS_PER_MINUTE` (default 600/minute), separate from login admission |
+| App status/issuer/CMS access requests | `LOGIN_STATUS_PER_MINUTE` (default 600/minute), separate from login admission |
 | Backend-attested client IP | 5 starts/minute, 20 starts/hour, 30 confirms/minute, shared across apps |
 | Mailbox sends | 1/minute, 5/hour, 20/day, shared across apps |
 | Challenge guesses | 3, reserved before calling verification |

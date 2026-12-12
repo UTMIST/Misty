@@ -335,6 +335,16 @@ Written before settings and membership calls and after every sync attempt (upser
 
 UTMIST has titles like "President", "VP Partnerships", "Treasurer". The schema models these through `team_memberships`, not a `positions` table. A **team-scoped** seat (VP Partnerships) is a membership on that team with `role_kind_id = 'executive'`; an **org-wide** seat (President) is a membership on a top-level `leadership` team. The title is derived from the `(role_kind, team)` composite — the string is never stored — so adding a position is a data operation, not a migration.
 
+### Website CMS roles
+
+`cms_roles` binds each agreed CMS role ID to an owning team UUID. `cms_grants`
+records editor assignments separately from team membership. The owning team's
+current executives manage the role, and directory superusers can manage any
+registered role. Editors receive each permission through an explicit grant.
+Revocation closes the assignment and records the requester alongside the
+attested API-key actor. A partial unique index permits one open grant per
+person and role while retaining history across regrants.
+
 ## Migrations layout
 
 Alembic manages the Postgres schema; migrations are written by hand and kept in sync with `schema.py`:

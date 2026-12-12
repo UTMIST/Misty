@@ -51,6 +51,56 @@ def wait_for(check):
     raise RuntimeError("local smoke service did not become ready")
 
 
+def check_cms_access(directory_url, gateway_url, bootstrap, website_key, editor_id, issuer):
+    status, vp = http(
+        directory_url,
+        "/people",
+        key=bootstrap,
+        payload={"display_name": "CMS smoke VP", "primary_email": "cms-vp@example.test"},
+    )
+    assert status == 201
+    status, team = http(
+        directory_url, "/teams", key=bootstrap, payload={"slug": "cms_smoke", "label": "CMS smoke"}
+    )
+    assert status == 201
+    assert (
+        http(
+            directory_url,
+            "/memberships",
+            key=bootstrap,
+            payload={"person_id": vp["id"], "team_id": team["id"], "role_kind_id": "executive"},
+        )[0]
+        == 201
+    )
+    assert (
+        http(
+            directory_url,
+            "/cms-access/roles",
+            key=bootstrap,
+            payload={"id": "engineering-page", "team_id": team["id"]},
+        )[0]
+        == 201
+    )
+
+    path = f"/v1/auth/people/{editor_id}/cms-access"
+    no_roles = (200, {"active": True, "roles": [], "issuer": issuer})
+    assert http(gateway_url, path, key=website_key) == no_roles
+    assignment = {"person_id": editor_id, "requester_id": vp["id"], "role_id": "engineering-page"}
+    for grant in (True, False):
+        assert http(
+            directory_url,
+            "/cms-access/assignments",
+            key=bootstrap,
+            method="PATCH",
+            payload={**assignment, "grant": grant},
+        ) == (200, {"changed": True})
+        expected_roles = ["engineering-page"] if grant else []
+        assert http(gateway_url, path, key=website_key) == (
+            200,
+            {"active": True, "roles": expected_roles, "issuer": issuer},
+        )
+
+
 def main():
     network = f"gateway-smoke-{uuid4().hex[:12]}"
     containers = []
@@ -170,6 +220,7 @@ def main():
             "--scopes",
             "identifiers:read",
             "people:read",
+            "cms:read",
         )
         assert internal_key.startswith("tt_")
         gateway_url = start(
@@ -398,6 +449,13 @@ def main():
             200,
             {"active": True, "issuer": "misty:staging"},
         )
+        website_key = docker(
+            "exec", gateway, "gateway-keys", "issue", "--name", "website", "--scopes", "cms:read"
+        )
+        check_cms_access(
+            directory_url, gateway_url, bootstrap, website_key, person["id"], "misty:staging"
+        )
+        print("PASS: CMS grants and revocations reach the scoped website lookup", flush=True)
         assert (
             http(
                 directory_url,

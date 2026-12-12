@@ -12,6 +12,7 @@ from platform_auth.telemetry import active_span, span, trace_headers
 
 from contracts.directory import DirectoryClient, DirectoryTimeout, DirectoryUnavailable
 from contracts.login import (
+    CmsAccessOut,
     EmailConfirmIn,
     EmailConfirmOut,
     EmailStartIn,
@@ -315,3 +316,15 @@ def status(
         if not active:
             call.outcome("ineligible")
     return PersonStatusOut(active=active, issuer=_issuer())
+
+
+@router.get("/people/{person_id}/cms-access", response_model=CmsAccessOut)
+def cms_access(
+    person_id: UUID,
+    key: AuthedKey = Depends(_login_key("cms:read")),
+    storage: StorageAdapter = Depends(get_storage),
+    directory: DirectoryClient = Depends(get_directory),
+) -> CmsAccessOut:
+    _quota(storage, key.name, "status")
+    access = directory.get_cms_access(str(person_id))
+    return CmsAccessOut(active=access.active, roles=access.roles, issuer=_issuer())

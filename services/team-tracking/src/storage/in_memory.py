@@ -4,6 +4,16 @@ import threading
 from datetime import date, datetime, timezone
 from uuid import UUID, uuid4
 
+from contracts.cms import (
+    CmsAccess,
+    CmsAccessChange,
+    CmsAccessForbidden,
+    CmsAccessNotFound,
+    CmsGrant,
+    CmsRole,
+    CmsRoleCreate,
+    CmsRoleExists,
+)
 from contracts.types import (
     ApiKey,
     ChannelTeams,
@@ -80,6 +90,9 @@ class InMemoryStorageAdapter:
         self._teams: dict[UUID, Team] = {}
         self._role_kinds: dict[str, RoleKind] = {rk.id: rk for rk in (seed_role_kinds or [])}
         self._memberships: dict[UUID, TeamMembership] = {}
+        self._cms_roles: dict[str, CmsRole] = {}
+        self._cms_grants: dict[UUID, CmsGrant] = {}
+        self._cms_lock = threading.Lock()
         self._api_keys: dict[UUID, ApiKey] = {}
         self._api_key_hashes: dict[UUID, str] = {}
         self._providers: dict[str, Provider] = {pr.id: pr for pr in (seed_providers or [])}
@@ -90,6 +103,95 @@ class InMemoryStorageAdapter:
         self._channel_teams_lock = threading.RLock()
         self._google_groups: dict[UUID, TeamGoogleGroup] = {}
         self._google_group_lock = threading.Lock()
+
+    # --- CMS access ---
+
+    def create_cms_role(self, payload: CmsRoleCreate, *, actor: str) -> CmsRole:
+        with self._cms_lock:
+            team = self._teams.get(payload.team_id)
+            if team is None or not team.active:
+                raise ValueError("CMS role must belong to an active team")
+            if payload.id in self._cms_roles:
+                raise CmsRoleExists("CMS role already exists")
+            now = _now()
+            role = CmsRole(
+                id=payload.id,
+                team_id=payload.team_id,
+                created_at=now,
+                updated_at=now,
+                created_by=actor,
+                updated_by=actor,
+            )
+            self._cms_roles[role.id] = role
+            return role
+
+    def get_cms_access(self, person_id: UUID) -> CmsAccess:
+        with self._cms_lock:
+            person = self._people.get(person_id)
+            if person is None or not person.active:
+                return CmsAccess(active=False, roles=[])
+            roles = sorted(
+                grant.role_id
+                for grant in self._cms_grants.values()
+                if grant.person_id == person_id
+                and grant.revoked_at is None
+                and self._teams[self._cms_roles[grant.role_id].team_id].active
+            )
+            return CmsAccess(active=True, roles=roles)
+
+    def change_cms_access(self, payload: CmsAccessChange, *, grant: bool, actor: str) -> bool:
+        with self._cms_lock:
+            role = self._cms_roles.get(payload.role_id)
+            if role is None:
+                raise CmsAccessNotFound("CMS role not found")
+            requester = self._people.get(payload.requester_id)
+            active_team = self._teams[role.team_id].active
+            if requester is None or not requester.active:
+                raise CmsAccessForbidden("requester cannot manage this CMS role")
+            if requester.access_level != "superuser" and not (
+                active_team
+                and any(
+                    membership.role_kind_id == "executive"
+                    for membership in self.list_memberships(
+                        team_id=role.team_id, person_id=requester.id, as_of=date.today()
+                    )
+                )
+            ):
+                raise CmsAccessForbidden("requester cannot manage this CMS role")
+            person = self._people.get(payload.person_id)
+            if person is None or (grant and (not person.active or not active_team)):
+                raise CmsAccessNotFound("active target or CMS role not found")
+            assignment = next(
+                (
+                    row
+                    for row in self._cms_grants.values()
+                    if row.person_id == person.id
+                    and row.role_id == role.id
+                    and row.revoked_at is None
+                ),
+                None,
+            )
+            if grant == (assignment is not None):
+                return False
+            now = _now()
+            if assignment is None:
+                row = CmsGrant(
+                    id=uuid4(),
+                    person_id=person.id,
+                    role_id=role.id,
+                    granted_by_person_id=requester.id,
+                    created_at=now,
+                    updated_at=now,
+                    created_by=actor,
+                    updated_by=actor,
+                )
+                self._cms_grants[row.id] = row
+            else:
+                assignment.revoked_at = now
+                assignment.revoked_by_person_id = requester.id
+                assignment.updated_at = now
+                assignment.updated_by = actor
+            return True
 
     # --- People ---
 
