@@ -64,6 +64,14 @@ def _check_plan_age(issued_at):
         raise MembershipConflict("stale_plan")
 
 
+def _pause_sync(state):
+    state.enabled = False
+    state.version += 1
+    state.reviewed_fingerprint = None
+    state.first_write = None
+    state.retry_cursor = None
+
+
 class GitHubMembershipSync:
     def __init__(self, storage: StorageAdapter, provider: GitHubMembershipClient):
         self.storage = storage
@@ -218,11 +226,7 @@ class GitHubMembershipSync:
             if self.storage.get_github_mapping(team_id) is None:
                 raise MembershipConflict("mapping_not_found")
             state = self.storage.get_github_membership_sync(team_id)
-            state.enabled = False
-            state.version += 1
-            state.reviewed_fingerprint = None
-            state.first_write = None
-            state.retry_cursor = None
+            _pause_sync(state)
             return self.storage.save_github_membership_sync(state, actor=actor)
 
     def authorize(self, team_id, person_id):
@@ -288,11 +292,7 @@ class GitHubMembershipSync:
                     not (matches_review or recovered)
                     or self.provider.snapshot(mapping).revision != roster.revision
                 ):
-                    state.enabled = False
-                    state.version += 1
-                    state.reviewed_fingerprint = None
-                    state.first_write = None
-                    state.retry_cursor = None
+                    _pause_sync(state)
                     raise MembershipConflict("reviewed_plan_changed")
                 self._confirm_directory(mapping, members)
                 if recovered:
@@ -314,6 +314,9 @@ class GitHubMembershipSync:
                             github_id=member.github_id, action=action, code="link_not_current"
                         )
                     )
+                    if state.reviewed_fingerprint is not None:
+                        _pause_sync(state)
+                        raise MembershipConflict("reviewed_plan_changed")
                     self.storage.save_github_membership_sync(state, actor=actor)
                     continue
                 if state.reviewed_fingerprint is not None:
@@ -326,14 +329,21 @@ class GitHubMembershipSync:
                     _check_time(deadline)
                     result = self.provider.change(mapping, roster.revision, member, action)
                 except (GitHubProviderError, MembershipConflict) as error:
-                    if isinstance(error, MembershipConflict) or not error.uncertain:
+                    code = str(error)
+                    definitive = isinstance(error, MembershipConflict) or not error.uncertain
+                    if definitive:
                         state.first_write = None
                     run.failures.append(
-                        MembershipFailure(
-                            github_id=member.github_id, action=action, code=str(error)
-                        )
+                        MembershipFailure(github_id=member.github_id, action=action, code=code)
                     )
-                    if str(error) in ("organization_membership_required", "membership_rejected"):
+                    if not definitive:
+                        raise
+                    if code == "organization_membership_required":
+                        if state.reviewed_fingerprint is not None:
+                            _pause_sync(state)
+                            raise MembershipConflict("reviewed_plan_changed") from error
+                        continue
+                    if code == "membership_rejected":
                         continue
                     raise
                 if result == "pending":

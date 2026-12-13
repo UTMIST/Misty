@@ -117,7 +117,10 @@ pending invitations, the proposed protected IDs, and applicable organization
 membership. The approval plan expires five minutes after it is issued.
 Changed evidence returns `409 stale_plan` during enablement. If the evidence
 changes before the first confirmed write, reconciliation pauses the team with
-`reviewed_plan_changed`. Read a fresh preview and enable it again.
+`reviewed_plan_changed`. This includes losing a current GitHub link or active
+organization membership during an addition's preflight checks. Read a fresh
+preview and enable it again. After the first confirmed write, these member
+failures are recorded and reconciliation continues with the remaining changes.
 Runs with no changes leave the approval in place.
 If the runner stops during its first write, it keeps the approval and the
 expected result of that write. On restart it can retry an unchanged plan or
