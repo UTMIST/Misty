@@ -271,9 +271,11 @@ repoints the consumer; the previous key stays active until you revoke it
 manually (`team-tracking-keys revoke <id>`).
 
 Website CMS access also requires `cms:read` and `cms:write` on the Discord bot's
-directory key and `cms:read` on the gateway's directory key. Follow the
-[CMS access rollout](../services/gateway/docs/DEPLOYMENT.md#website-cms-access)
-to provision the roles and website backend credential for each environment.
+directory key and `cms:read` on the gateway's directory key. Run the
+[CMS role provisioning command](../services/team-tracking/docs/DEPLOYMENT.md#provision-website-cms-roles)
+against each migrated directory before enabling CMS access. Follow the
+[gateway rollout](../services/gateway/docs/DEPLOYMENT.md#website-cms-access)
+to provision the website backend credential.
 
 The dedicated staging `doc-source-refresh` cron uses
 `/services/documentation-system/railway.source-refresh.json` and the same deployed

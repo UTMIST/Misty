@@ -110,10 +110,31 @@ TT_DATABASE_URL="<team-tracking Neon branch>" \
 ### Provision website CMS roles
 
 Apply directory migration **017**. It starts with an empty role registry and
-grant table. For each role agreed with the website team, use
-[`POST /cms-access/roles`](API.md#cms-access) with a `cms:configure` key, the
-role ID, and the owning team's UUID in that environment. Active directory
-admins and superusers can issue the first editor grants through Discord.
+grant table. Put the website team's approved role IDs and owning team slugs
+in a TOML manifest:
+
+```toml
+[roles]
+engineering-page = "engineering"
+```
+
+With the target environment's directory `DATABASE_URL` loaded securely, run
+the preview from the repository root. After reviewing the output, rerun the
+same command with `--apply` after the filename.
+
+```bash
+uv --directory services/team-tracking --project . run python -m src.seed_cli \
+  --actor cms-rollout provision-cms-roles /path/to/cms-roles.toml
+```
+
+The command resolves active teams by slug, adds missing roles in one transaction,
+and skips roles that already have the same owner. An unknown or inactive team or
+an ownership conflict rejects the batch. Use the same approved manifest in each
+environment. For a single role, the [CMS API](API.md#cms-access) also supports
+registration with a `cms:configure` key and the owning team's UUID.
+
+Active directory admins and superusers grant access to editors through Discord
+after role registration.
 The bot directory key needs `cms:read`
 for the role dropdown and `cms:write` for grants and revocations. The gateway
 directory key needs `cms:read` alongside its existing scopes.
