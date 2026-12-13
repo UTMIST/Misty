@@ -17,7 +17,6 @@ WebsiteCmsRoleId = Literal[
     "partners",
     "people",
     "posts",
-    "proofs",
     "site-settings",
     "startups",
     "website-pages",

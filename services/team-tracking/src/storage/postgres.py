@@ -237,14 +237,11 @@ class PostgresStorageAdapter:
     def assign_cms_role_owner(
         self, role_id: WebsiteCmsRoleId, team_slug: str, *, requester_id: UUID, actor: str
     ) -> bool:
+        owner_query = select(cms_roles.c.team_id).where(cms_roles.c.id == role_id)
         with self._engine.begin() as conn:
             _require_cms_superuser(conn, requester_id, lock=False)
             # Acquire the role lock before locking any people, as grant/revoke does.
-            existing_owner = conn.scalar(
-                select(cms_roles.c.team_id)
-                .where(cms_roles.c.id == role_id)
-                .with_for_update(key_share=True)
-            )
+            existing_owner = conn.scalar(owner_query.with_for_update(key_share=True))
             new_owner = conn.scalar(
                 select(teams.c.id)
                 .where(teams.c.slug == team_slug, teams.c.active.is_(True))
@@ -263,6 +260,8 @@ class PostgresStorageAdapter:
                     .returning(cms_roles.c.id)
                 )
                 if inserted is None:
+                    if conn.scalar(owner_query) == new_owner:
+                        return False
                     raise CmsRoleExists("CMS role was registered concurrently")
             else:
                 conn.execute(

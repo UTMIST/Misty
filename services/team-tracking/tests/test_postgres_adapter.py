@@ -6,7 +6,7 @@ from datetime import date
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
 
 from person_search_contract import check_person_search_contract
@@ -78,6 +78,30 @@ def test_cms_owner_transfer_preserves_creation_audit(adapter, clean_db, cms_prov
             "initial-bot",
             "current-bot",
         )
+
+
+def test_concurrent_cms_owner_assignments_to_same_team_are_idempotent(
+    adapter, clean_db, cms_provisioner
+):
+    team = adapter.create_team(TeamCreate(slug="engineering", label="Engineering"), actor="test")
+    initial_insert = threading.Barrier(2)
+
+    def synchronize_inserts(conn, cursor, statement, parameters, context, executemany):
+        if statement.startswith("INSERT INTO cms_roles"):
+            initial_insert.wait(timeout=5)
+
+    def assign():
+        return adapter.assign_cms_role_owner(
+            "engineering-page", team.slug, requester_id=cms_provisioner.id, actor="discord-bot"
+        )
+
+    event.listen(clean_db, "before_cursor_execute", synchronize_inserts)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            attempts = [executor.submit(assign) for _ in range(2)]
+            assert sorted(attempt.result(timeout=10) for attempt in attempts) == [False, True]
+    finally:
+        event.remove(clean_db, "before_cursor_execute", synchronize_inserts)
 
 
 def test_concurrent_cms_grants_preserve_history(adapter, clean_db, cms_provisioner):

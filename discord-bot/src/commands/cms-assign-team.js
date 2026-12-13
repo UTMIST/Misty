@@ -7,7 +7,6 @@ const collectionLabels = new Map([
   ['engineering-page', 'Projects'],
   ['website-pages', 'Pages'],
   ['partners', 'Sponsors and Partners'],
-  ['proofs', 'CMS Proofs'],
 ]);
 
 function collectionLabel(role) {

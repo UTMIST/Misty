@@ -82,7 +82,7 @@ It reads `services/team-tracking/.env`, with exported variables taking precedenc
 uv --directory services/team-tracking --project . run python -m src.cli issue --name discord-bot \
   --scopes people:read people:write people:elevate identifiers:read identifiers:write \
            teams:read teams:write memberships:read memberships:write role_kinds:read \
-           channels:read channels:write cms:read cms:write
+           channels:read channels:write cms:read cms:write cms:configure:delegated
 # Copy the tt_... key into discord-bot/.env as DIRECTORY_API_KEY.
 # Verify the token starts with tt_ — a doc_-prefixed key means the shared venv
 # resolved documentation-system's CLI instead, and team-tracking will reject it.

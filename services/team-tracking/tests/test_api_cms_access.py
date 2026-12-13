@@ -70,7 +70,19 @@ def test_cms_access_scopes_and_writes():
         assert client.get(options_path, headers=delegated).status_code == 400
         options = client.get(options_path, headers=delegated_superuser)
         assert options.status_code == 200
-        assert "events" in options.json()
+        assert options.json() == [
+            "careers",
+            "content-sections",
+            "engineering-page",
+            "events",
+            "media",
+            "partners",
+            "people",
+            "posts",
+            "site-settings",
+            "startups",
+            "website-pages",
+        ]
         assert client.put(owner_path, json=owner, headers=delegated_admin).status_code == 403
         assert (
             client.put(
@@ -82,7 +94,7 @@ def test_cms_access_scopes_and_writes():
         )
         assert (
             client.put(
-                "/cms-access/roles/extra-role/owner", json=owner, headers=delegated_superuser
+                "/cms-access/roles/proofs/owner", json=owner, headers=delegated_superuser
             ).status_code
             == 422
         )
@@ -102,6 +114,12 @@ def test_cms_access_scopes_and_writes():
         denied = client.patch("/cms-access/assignments", json=grant, headers=reader)
         assert denied.status_code == 403
         assert denied.json() == {"detail": "missing scope: cms:write"}
+        assert (
+            client.patch(
+                "/cms-access/assignments", json={**grant, "role_id": "proofs"}, headers=writer
+            ).status_code
+            == 422
+        )
         assert (
             client.patch(
                 "/cms-access/assignments", json={**grant, "actor": "operator"}, headers=writer
