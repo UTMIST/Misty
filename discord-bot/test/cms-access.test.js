@@ -121,7 +121,7 @@ test('both subcommands offer a dropdown with role IDs manageable by the admin ca
 test('a refused bot scope and a refused human requester get distinct messages', async () => {
   for (const [detail, message] of [
     ['missing scope: cms:write', /bot needs the `cms:write` directory permission/],
-    ['requester cannot manage this CMS role', /Only active Misty admins and superusers/],
+    ['requester cannot manage this CMS role', /admins who belong to the owning team/],
   ]) {
     const directory = createDirectoryClient({
       baseUrl: 'http://directory',
@@ -138,4 +138,79 @@ test('a refused bot scope and a refused human requester get distinct messages', 
     assert.match(reply.content, message);
     assert.equal(reply.ephemeral, true);
   }
+});
+
+test('CMS owner command offers the website catalog and active teams, then attests the superuser', async () => {
+  const command = buildDiscordData(commands.get('cms-assign-team'));
+  assert.deepEqual(
+    command.options.map(({ name, autocomplete }) => [name, autocomplete]),
+    [
+      ['collection', true],
+      ['team', true],
+    ],
+  );
+  const directory = createDirectoryClient({
+    baseUrl: 'http://directory',
+    apiKey: 'test-key',
+    async fetchImpl(rawUrl, request) {
+      const url = new URL(rawUrl);
+      if (url.pathname.endsWith('/101')) {
+        return Response.json({ id: 'superuser-uuid', active: true, access_level: 'superuser' });
+      }
+      if (url.pathname === '/teams') {
+        assert.equal(url.searchParams.get('active_only'), 'true');
+        return Response.json([{ label: 'Infrastructure', slug: 'infrastructure' }]);
+      }
+      assert.equal(request.headers['X-On-Behalf-Of'], 'superuser-uuid');
+      if (url.pathname === '/cms-access/role-options') {
+        return Response.json(['engineering-page', 'website-pages']);
+      }
+      assert.equal(url.pathname, '/cms-access/roles/website-pages/owner');
+      assert.equal(request.method, 'PUT');
+      assert.deepEqual(JSON.parse(request.body), { team_slug: 'infrastructure' });
+      return Response.json({ changed: true });
+    },
+  });
+  const context = { commands, appContext: { directory } };
+  const commandIntent = { commandName: 'cms-assign-team', discordUserId: '101' };
+  assert.deepEqual(
+    await dispatchAutocomplete(
+      { ...commandIntent, focusedOption: 'collection', typed: 'pages' },
+      context,
+    ),
+    [{ name: 'Pages', value: 'website-pages' }],
+  );
+  assert.deepEqual(
+    await dispatchAutocomplete(
+      { ...commandIntent, focusedOption: 'team', typed: 'infra' },
+      context,
+    ),
+    [{ name: 'Infrastructure', value: 'infrastructure' }],
+  );
+  const reply = await dispatch(
+    { ...commandIntent, options: { collection: 'website-pages', team: 'infrastructure' } },
+    context,
+  );
+  assert.match(reply.content, /Pages.*now owned.*infrastructure/);
+  assert.equal(reply.ephemeral, true);
+});
+
+test('CMS owner command rejects admins before showing options or assigning ownership', async () => {
+  const directory = {
+    async getPersonByDiscordId() {
+      return { id: 'admin-uuid', active: true, access_level: 'admin' };
+    },
+  };
+  const context = { commands, appContext: { directory } };
+  const commandIntent = { commandName: 'cms-assign-team', discordUserId: '101' };
+  assert.deepEqual(
+    await dispatchAutocomplete({ ...commandIntent, focusedOption: 'collection' }, context),
+    [],
+  );
+  const reply = await dispatch(
+    { ...commandIntent, options: { collection: 'website-pages', team: 'infrastructure' } },
+    context,
+  );
+  assert.match(reply.content, /permission/i);
+  assert.equal(reply.ephemeral, true);
 });

@@ -134,6 +134,49 @@ export function createDirectoryClient({ baseUrl, apiKey, fetchImpl = fetch }) {
       });
     },
 
+    async listCmsRoleOptions({ requesterId, signal }) {
+      return send(
+        '/cms-access/role-options',
+        { headers: { 'X-On-Behalf-Of': requesterId }, signal },
+        async (resp, parseJson) => {
+          if (!resp.ok) throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+          const roles = await parseJson(resp);
+          if (!Array.isArray(roles) || roles.some((role) => typeof role !== 'string' || !role)) {
+            throw new DirectoryUnavailable('malformed directory CMS role list');
+          }
+          return roles;
+        },
+      );
+    },
+
+    async assignCmsRoleOwner({ requesterId, roleId, teamSlug }) {
+      return send(
+        `/cms-access/roles/${encodeURIComponent(roleId)}/owner`,
+        {
+          method: 'PUT',
+          headers: { 'X-On-Behalf-Of': requesterId },
+          body: JSON.stringify({ team_slug: teamSlug }),
+        },
+        async (resp, parseJson) => {
+          if (resp.status === 403) {
+            const body = await parseJson(resp).catch(() => null);
+            return body?.detail === 'missing scope: cms:configure:delegated'
+              ? 'MISSING_SCOPE'
+              : 'FORBIDDEN';
+          }
+          if (resp.status === 401) return 'DIRECTORY_KEY_REFUSED';
+          if (resp.status === 404) return 'NOT_FOUND';
+          if (resp.status === 409) return 'CONFLICT';
+          if (resp.status === 422) return 'INVALID';
+          if (resp.ok) {
+            const body = await parseJson(resp);
+            if (typeof body?.changed === 'boolean') return body.changed ? 'CHANGED' : 'UNCHANGED';
+          }
+          throw new DirectoryUnavailable(`directory returned ${resp.status} for CMS ownership`);
+        },
+      );
+    },
+
     async changeCmsAccess({ requesterId, personId, roleId, grant }) {
       return send(
         '/cms-access/assignments',

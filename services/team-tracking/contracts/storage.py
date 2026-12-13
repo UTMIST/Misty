@@ -30,7 +30,7 @@ from contracts.types import (
 
 
 from contracts.github import GitHubTeamMapping
-from contracts.cms import CmsAccess, CmsAccessChange, CmsRole, CmsRoleCreate
+from contracts.cms import CmsAccess, CmsAccessChange, WebsiteCmsRoleId
 
 
 class StorageAdapter(Protocol):
@@ -53,8 +53,10 @@ class StorageAdapter(Protocol):
         """Return whether the backing store can answer a trivial query."""
         ...
 
-    def create_cms_role(self, payload: CmsRoleCreate, *, actor: str) -> CmsRole:
-        """Register an immutable role for an active team. Reject duplicate IDs."""
+    def assign_cms_role_owner(
+        self, role_id: WebsiteCmsRoleId, team_slug: str, *, requester_id: UUID, actor: str
+    ) -> bool:
+        """An active superuser can create or transfer a role without changing its grants."""
         ...
 
     def list_manageable_cms_roles(
@@ -70,8 +72,8 @@ class StorageAdapter(Protocol):
     def change_cms_access(self, payload: CmsAccessChange, *, grant: bool, actor: str) -> bool:
         """Check current role-management authority and apply a grant or soft revocation.
 
-        Return whether the assignment changed. Active directory admins and superusers
-        may manage any role. New grants require an active target and owning team.
+        Return whether the assignment changed. The active requester must be a directory
+        admin and a current member of the owning team.
         """
         ...
 

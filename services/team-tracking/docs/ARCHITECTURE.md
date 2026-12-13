@@ -337,10 +337,14 @@ UTMIST has titles like "President", "VP Partnerships", "Treasurer". The schema m
 
 ### Website CMS roles
 
-`cms_roles` binds each agreed CMS role ID to an owning team UUID. `cms_grants`
-records editor assignments separately from team membership. Active directory
-admins and superusers can manage any registered role. Editors receive each
-permission through an explicit grant.
+`cms_roles` binds each website collection or global's role ID to an owning
+team UUID. An active superuser can assign an owner via the Discord bot, which
+holds the literal `cms:configure:delegated` scope. Owner transfers preserve
+editor grants and serialize with grant writes so managers are checked against
+the current owner. `cms_grants` records editor assignments separately from team
+membership. Active directory admins with current membership on the owning team
+can grant or revoke the matching CMS role. Editors receive each permission
+through an explicit grant.
 Revocation closes the assignment and records the requester alongside the
 attested API-key actor. A partial unique index permits one open grant per
 person and role while retaining history across regrants.

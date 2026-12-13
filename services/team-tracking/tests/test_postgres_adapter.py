@@ -11,7 +11,7 @@ from sqlalchemy.engine import Engine
 
 from person_search_contract import check_person_search_contract
 from cms_access_cases import check_cms_access
-from contracts.cms import CmsAccessChange, CmsRoleCreate
+from contracts.cms import CmsAccessChange
 from contracts.types import (
     PendingGroupChange,
     PersonCreate,
@@ -23,7 +23,6 @@ from contracts.types import (
     TeamMembershipUpdate,
     TeamUpdate,
 )
-from src.seed_cli import main as seed_main
 from src.storage.errors import UnknownParentTeamError
 from src.storage.postgres import PostgresStorageAdapter
 
@@ -45,77 +44,58 @@ def test_cms_access_contract(adapter):
     check_cms_access(adapter)
 
 
-def test_provision_cms_roles_previews_then_applies_and_reuses_roles(
-    adapter, clean_db, monkeypatch, tmp_path, capsys
-):
-    team = adapter.create_team(TeamCreate(slug="engineering", label="Engineering"), actor="test")
-    monkeypatch.setenv("DATABASE_URL", clean_db.url.render_as_string(hide_password=False))
-    manifest = tmp_path / "roles.toml"
-    manifest.write_text('[roles]\nengineering-page = "engineering"\n')
-    args = ["--actor", "cms-rollout", "provision-cms-roles", str(manifest)]
+@pytest.fixture
+def cms_provisioner(adapter):
+    return adapter.create_person(
+        PersonCreate(
+            display_name="Provisioner",
+            primary_email="cms-provisioner@example.com",
+            access_level="superuser",
+        ),
+        actor="test",
+    )
 
-    assert seed_main(args) == 0
-    assert "would create: engineering-page -> engineering" in capsys.readouterr().out
-    with clean_db.connect() as conn:
-        assert conn.scalar(text("SELECT count(*) FROM cms_roles")) == 0
 
-    assert seed_main([*args, "--apply"]) == 0
-    assert "created: engineering-page -> engineering" in capsys.readouterr().out
-    assert seed_main([*args, "--apply"]) == 0
-    assert "already registered: engineering-page -> engineering" in capsys.readouterr().out
+def test_cms_owner_transfer_preserves_creation_audit(adapter, clean_db, cms_provisioner):
+    engineering = adapter.create_team(
+        TeamCreate(slug="engineering", label="Engineering"), actor="test"
+    )
+    platform = adapter.create_team(TeamCreate(slug="platform", label="Platform"), actor="test")
+    assert adapter.assign_cms_role_owner(
+        "website-pages", engineering.slug, requester_id=cms_provisioner.id, actor="initial-bot"
+    )
+    assert adapter.assign_cms_role_owner(
+        "website-pages", platform.slug, requester_id=cms_provisioner.id, actor="current-bot"
+    )
+    assert not adapter.assign_cms_role_owner(
+        "website-pages", platform.slug, requester_id=cms_provisioner.id, actor="retry-bot"
+    )
     with clean_db.connect() as conn:
         assert conn.execute(
             text("SELECT team_id, created_by, updated_by FROM cms_roles")
         ).one() == (
-            team.id,
-            "cms-rollout",
-            "cms-rollout",
+            platform.id,
+            "initial-bot",
+            "current-bot",
         )
-        assert conn.scalar(text("SELECT count(*) FROM cms_grants")) == 0
 
 
-@pytest.mark.parametrize(
-    ("owner", "message"),
-    [
-        ("missing", "Unknown or inactive teams: missing"),
-        ("retired", "Unknown or inactive teams: retired"),
-        ("platform", "CMS roles owned by a different team: website-pages"),
-    ],
-)
-def test_provision_cms_roles_rejects_the_entire_batch(
-    adapter, clean_db, monkeypatch, tmp_path, capsys, owner, message
-):
-    engineering = adapter.create_team(
-        TeamCreate(slug="engineering", label="Engineering"), actor="test"
-    )
-    adapter.create_team(TeamCreate(slug="platform", label="Platform"), actor="test")
-    retired = adapter.create_team(TeamCreate(slug="retired", label="Retired"), actor="test")
-    adapter.update_team(retired.id, TeamUpdate(active=False), actor="test")
-    adapter.create_cms_role(CmsRoleCreate(id="website-pages", team_id=engineering.id), actor="test")
-    monkeypatch.setenv("DATABASE_URL", clean_db.url.render_as_string(hide_password=False))
-    manifest = tmp_path / "roles.toml"
-    manifest.write_text(f'[roles]\nengineering-page = "engineering"\nwebsite-pages = "{owner}"\n')
-
-    assert seed_main(["provision-cms-roles", str(manifest), "--apply"]) == 1
-    assert message in capsys.readouterr().err
-    with clean_db.connect() as conn:
-        assert conn.execute(text("SELECT id, team_id FROM cms_roles")).all() == [
-            ("website-pages", engineering.id)
-        ]
-
-
-def test_concurrent_cms_grants_preserve_history(adapter, clean_db):
+def test_concurrent_cms_grants_preserve_history(adapter, clean_db, cms_provisioner):
     team = adapter.create_team(TeamCreate(slug="engineering", label="Engineering"), actor="test")
-    adapter.create_cms_role(CmsRoleCreate(id="engineering-page", team_id=team.id), actor="test")
+    adapter.assign_cms_role_owner(
+        "engineering-page", team.slug, requester_id=cms_provisioner.id, actor="test"
+    )
     operator = adapter.create_person(
-        PersonCreate(
-            display_name="Operator", primary_email="op@example.com", access_level="superuser"
-        ),
+        PersonCreate(display_name="Operator", primary_email="op@example.com", access_level="admin"),
         actor="test",
     )
     target = adapter.create_person(
         PersonCreate(display_name="Editor", primary_email="editor@example.com"), actor="test"
     )
+    for person_id in (operator.id, target.id):
+        adapter.create_membership(
+            TeamMembershipCreate(person_id=person_id, team_id=team.id), actor="test"
+        )
     change = CmsAccessChange(
         requester_id=operator.id, person_id=target.id, role_id="engineering-page"
     )

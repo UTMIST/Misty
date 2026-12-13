@@ -4,7 +4,7 @@ from fastapi.testclient import TestClient
 
 from cms_access_cases import check_cms_access
 from conftest import build_seed_role_kinds
-from contracts.types import PersonCreate, TeamCreate
+from contracts.types import PersonCreate, PersonUpdate, TeamCreate, TeamMembershipCreate
 from src.api.app import create_app
 from src.api.deps import get_storage
 from src.api.hashing import generate_key
@@ -16,18 +16,18 @@ def test_cms_access_contract():
 
 
 def test_cms_access_scopes_and_writes():
-    storage = InMemoryStorageAdapter()
+    storage = InMemoryStorageAdapter(seed_role_kinds=build_seed_role_kinds())
     app = create_app()
     app.dependency_overrides[get_storage] = lambda: storage
 
-    def key(scope):
+    def key(scope, name=None):
         token, prefix, key_hash = generate_key()
         storage.create_api_key(
-            name=scope, prefix=prefix, key_hash=key_hash, scopes=[scope], actor="test"
+            name=name or scope, prefix=prefix, key_hash=key_hash, scopes=[scope], actor="test"
         )
         return {"X-API-Key": token}
 
-    configure, writer, reader = (key(f"cms:{scope}") for scope in ("configure", "write", "read"))
+    writer, reader = (key(f"cms:{scope}") for scope in ("write", "read"))
     team = storage.create_team(TeamCreate(slug="engineering", label="Engineering"), actor="test")
     requester = storage.create_person(
         PersonCreate(
@@ -38,22 +38,62 @@ def test_cms_access_scopes_and_writes():
     target = storage.create_person(
         PersonCreate(display_name="Member", primary_email="member@example.com"), actor="test"
     )
-    role = {"id": "engineering-page", "team_id": str(team.id)}
+    provisioner = storage.create_person(
+        PersonCreate(
+            display_name="Provisioner",
+            primary_email="provisioner@example.com",
+            access_level="superuser",
+        ),
+        actor="test",
+    )
+    delegated = key("cms:configure:delegated", "discord-bot")
+    for person in (requester, target):
+        storage.create_membership(
+            TeamMembershipCreate(person_id=person.id, team_id=team.id), actor="test"
+        )
     grant = {
         "requester_id": str(requester.id),
         "person_id": str(target.id),
-        "role_id": role["id"],
+        "role_id": "engineering-page",
         "grant": True,
     }
     access_path = f"/cms-access/people/{target.id}"
     with TestClient(app) as client:
         assert client.get(access_path).status_code == 401
         assert client.get(access_path, headers=writer).status_code == 403
-        assert client.post("/cms-access/roles", json=role, headers=writer).status_code == 403
-        created = client.post("/cms-access/roles", json=role, headers=configure)
-        assert created.status_code == 201
-        assert created.json()["created_by"] == "cms:configure"
-        assert client.post("/cms-access/roles", json=role, headers=configure).status_code == 409
+        owner_path = "/cms-access/roles/engineering-page/owner"
+        options_path = "/cms-access/role-options"
+        owner = {"team_slug": "engineering"}
+        delegated_admin = {**delegated, "X-On-Behalf-Of": str(requester.id)}
+        delegated_superuser = {**delegated, "X-On-Behalf-Of": str(provisioner.id)}
+        assert client.get(options_path, headers=delegated_admin).status_code == 403
+        assert client.get(options_path, headers=delegated).status_code == 400
+        options = client.get(options_path, headers=delegated_superuser)
+        assert options.status_code == 200
+        assert "events" in options.json()
+        assert client.put(owner_path, json=owner, headers=delegated_admin).status_code == 403
+        assert (
+            client.put(
+                owner_path,
+                json=owner,
+                headers={**writer, "X-On-Behalf-Of": str(provisioner.id)},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.put(
+                "/cms-access/roles/extra-role/owner", json=owner, headers=delegated_superuser
+            ).status_code
+            == 422
+        )
+        assert client.put(owner_path, json=owner, headers=delegated_superuser).json() == {
+            "changed": True
+        }
+        assert client.put(owner_path, json=owner, headers=delegated_superuser).json() == {
+            "changed": False
+        }
+        storage.update_person(provisioner.id, PersonUpdate(active=False), actor="test")
+        assert client.put(owner_path, json=owner, headers=delegated_superuser).status_code == 403
         query = {"requester_id": str(requester.id), "q": "ENGINEERING"}
         assert client.get("/cms-access/roles", params=query, headers=writer).status_code == 403
         roles = client.get("/cms-access/roles", params=query, headers=reader)

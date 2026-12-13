@@ -270,10 +270,11 @@ mapping supplied by team-tracking. Re-running issues a fresh key and
 repoints the consumer; the previous key stays active until you revoke it
 manually (`team-tracking-keys revoke <id>`).
 
-Website CMS access also requires `cms:read` and `cms:write` on the Discord bot's
-directory key and `cms:read` on the gateway's directory key. Run the
-[CMS role provisioning command](../services/team-tracking/docs/DEPLOYMENT.md#provision-website-cms-roles)
-against each migrated directory before enabling CMS access. Follow the
+Website CMS access requires `cms:read`, `cms:write`, and the literal
+`cms:configure:delegated` on the Discord bot's directory key. The gateway's
+directory key needs `cms:read`. Use
+[`/cms-assign-team`](../services/team-tracking/docs/DEPLOYMENT.md#provision-website-cms-roles)
+in each migrated environment before enabling CMS access. Follow the
 [gateway rollout](../services/gateway/docs/DEPLOYMENT.md#website-cms-access)
 to provision the website backend credential.
 
