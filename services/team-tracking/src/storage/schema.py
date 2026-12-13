@@ -104,6 +104,39 @@ team_memberships = Table(
     ),
 )
 
+cms_roles = Table(
+    "cms_roles",
+    metadata,
+    Column("id", Text, primary_key=True),
+    Column("team_id", UUID(as_uuid=True), ForeignKey("teams.id"), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
+    Column("updated_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
+    Column("created_by", Text, nullable=False),
+    Column("updated_by", Text, nullable=False),
+)
+
+cms_grants = Table(
+    "cms_grants",
+    metadata,
+    Column("id", UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")),
+    Column("person_id", UUID(as_uuid=True), ForeignKey("people.id"), nullable=False),
+    Column("role_id", Text, ForeignKey("cms_roles.id"), nullable=False),
+    Column("granted_by_person_id", UUID(as_uuid=True), ForeignKey("people.id"), nullable=False),
+    Column("revoked_at", DateTime(timezone=True), nullable=True),
+    Column("revoked_by_person_id", UUID(as_uuid=True), ForeignKey("people.id"), nullable=True),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
+    Column("updated_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
+    Column("created_by", Text, nullable=False),
+    Column("updated_by", Text, nullable=False),
+    Index(
+        "uq_cms_grants_current",
+        "person_id",
+        "role_id",
+        unique=True,
+        postgresql_where=text("revoked_at IS NULL"),
+    ),
+)
+
 api_keys = Table(
     "api_keys",
     metadata,

@@ -1,7 +1,7 @@
 import argparse
 
 from conftest import build_seed_role_kinds
-from src.seed_cli import cmd_seed_person
+from src.seed_cli import cmd_seed_person, main
 from src.storage.in_memory import InMemoryStorageAdapter
 
 
@@ -42,3 +42,15 @@ def test_seed_person_preserves_existing_level_when_no_level_given():
     p = adapter.get_person_by_email("ethanqiu@gmail.com")
     assert p.display_name == "Ethan Q. Qiu"
     assert p.access_level == "superuser"  # NOT demoted to 'member'
+
+
+def test_provision_rejects_invalid_role_before_connecting(tmp_path, monkeypatch, capsys):
+    manifest = tmp_path / "roles.toml"
+    manifest.write_text('[roles]\n"Invalid Role" = "engineering"\n')
+
+    def unexpected_connection(*args, **kwargs):
+        raise AssertionError("Invalid manifests must fail before accessing the database")
+
+    monkeypatch.setattr("src.seed_cli.create_engine", unexpected_connection)
+    assert main(["provision-cms-roles", str(manifest), "--apply"]) == 1
+    assert "CMS role provisioning failed" in capsys.readouterr().err
