@@ -6,7 +6,7 @@ export function renderCmsAccess(result, grant) {
       : 'This member has no active grant for that CMS role.',
     UNLINKED: 'That Discord account has no Misty link.',
     FORBIDDEN:
-      'Misty refused the change. Only an executive of the owning team or a Misty superuser can manage that CMS role.',
+      'Misty refused the change. Only active Misty admins and superusers can manage CMS access.',
     MISSING_SCOPE:
       'The Misty bot needs the `cms:write` directory permission. Contact a Misty operator.',
     DIRECTORY_KEY_REFUSED:

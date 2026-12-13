@@ -31,7 +31,7 @@ def test_cms_access_scopes_and_writes():
     team = storage.create_team(TeamCreate(slug="engineering", label="Engineering"), actor="test")
     requester = storage.create_person(
         PersonCreate(
-            display_name="Operator", primary_email="operator@example.com", access_level="superuser"
+            display_name="Operator", primary_email="operator@example.com", access_level="admin"
         ),
         actor="test",
     )

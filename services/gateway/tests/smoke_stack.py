@@ -52,26 +52,21 @@ def wait_for(check):
 
 
 def check_cms_access(directory_url, gateway_url, bootstrap, website_key, editor_id, issuer):
-    status, vp = http(
+    status, admin = http(
         directory_url,
         "/people",
         key=bootstrap,
-        payload={"display_name": "CMS smoke VP", "primary_email": "cms-vp@example.test"},
+        payload={
+            "display_name": "CMS smoke Admin",
+            "primary_email": "cms-admin@example.test",
+            "access_level": "admin",
+        },
     )
     assert status == 201
     status, team = http(
         directory_url, "/teams", key=bootstrap, payload={"slug": "cms_smoke", "label": "CMS smoke"}
     )
     assert status == 201
-    assert (
-        http(
-            directory_url,
-            "/memberships",
-            key=bootstrap,
-            payload={"person_id": vp["id"], "team_id": team["id"], "role_kind_id": "executive"},
-        )[0]
-        == 201
-    )
     assert (
         http(
             directory_url,
@@ -85,7 +80,11 @@ def check_cms_access(directory_url, gateway_url, bootstrap, website_key, editor_
     path = f"/v1/auth/people/{editor_id}/cms-access"
     no_roles = (200, {"active": True, "roles": [], "issuer": issuer})
     assert http(gateway_url, path, key=website_key) == no_roles
-    assignment = {"person_id": editor_id, "requester_id": vp["id"], "role_id": "engineering-page"}
+    assignment = {
+        "person_id": editor_id,
+        "requester_id": admin["id"],
+        "role_id": "engineering-page",
+    }
     for grant in (True, False):
         assert http(
             directory_url,

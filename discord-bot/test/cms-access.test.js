@@ -21,7 +21,7 @@ function intent(subcommand) {
   );
 }
 
-test('grant and revoke attest the linked caller and target and reply privately', async () => {
+test('grant and revoke attest the admin caller and target and reply privately', async () => {
   for (const grant of [true, false]) {
     const requests = [];
     const directory = createDirectoryClient({
@@ -30,7 +30,7 @@ test('grant and revoke attest the linked caller and target and reply privately',
       async fetchImpl(url, options) {
         requests.push([new URL(url).pathname, options]);
         if (url.endsWith('/101'))
-          return Response.json({ id: 'vp-uuid', active: true, access_level: 'member' });
+          return Response.json({ id: 'admin-uuid', active: true, access_level: 'admin' });
         if (url.endsWith('/202')) return Response.json({ id: 'editor-uuid', active: true });
         return Response.json({ changed: true });
       },
@@ -54,7 +54,7 @@ test('grant and revoke attest the linked caller and target and reply privately',
     const [, write] = requests[2];
     assert.equal(write.method, 'PATCH');
     assert.deepEqual(JSON.parse(write.body), {
-      requester_id: 'vp-uuid',
+      requester_id: 'admin-uuid',
       person_id: 'editor-uuid',
       role_id: 'engineering-page',
       grant,
@@ -74,7 +74,19 @@ test('the router rejects an unlinked caller before target lookup or write', asyn
   assert.equal(reply.ephemeral, true);
 });
 
-test('both subcommands offer a dropdown with role IDs manageable by the linked caller', async () => {
+test('the router rejects a regular member before target lookup or write', async () => {
+  const directory = {
+    async getPersonByDiscordId(id) {
+      assert.equal(id, '101');
+      return { id: 'member', active: true, access_level: 'member' };
+    },
+  };
+  const reply = await dispatch(intent('grant'), { commands, appContext: { directory } });
+  assert.match(reply.content, /permission/i);
+  assert.equal(reply.ephemeral, true);
+});
+
+test('both subcommands offer a dropdown with role IDs manageable by the admin caller', async () => {
   const command = buildDiscordData(commands.get('cms-access'));
   for (const { name, options } of command.options) {
     assert.equal(options.find((option) => option.name === 'role').autocomplete, true);
@@ -83,7 +95,8 @@ test('both subcommands offer a dropdown with role IDs manageable by the linked c
       apiKey: 'test-key',
       async fetchImpl(rawUrl) {
         const url = new URL(rawUrl);
-        if (url.pathname.endsWith('/101')) return Response.json({ id: 'operator', active: true });
+        if (url.pathname.endsWith('/101'))
+          return Response.json({ id: 'operator', active: true, access_level: 'admin' });
         assert.equal(url.pathname, '/cms-access/roles');
         assert.equal(url.searchParams.get('requester_id'), 'operator');
         assert.equal(url.searchParams.get('q'), 'eng');
@@ -108,7 +121,7 @@ test('both subcommands offer a dropdown with role IDs manageable by the linked c
 test('a refused bot scope and a refused human requester get distinct messages', async () => {
   for (const [detail, message] of [
     ['missing scope: cms:write', /bot needs the `cms:write` directory permission/],
-    ['requester cannot manage this CMS role', /Only an executive.*or a Misty superuser/],
+    ['requester cannot manage this CMS role', /Only active Misty admins and superusers/],
   ]) {
     const directory = createDirectoryClient({
       baseUrl: 'http://directory',

@@ -13,6 +13,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from contracts.cms import (
+    CMS_MANAGER_ACCESS_LEVELS,
     CmsAccess,
     CmsAccessChange,
     CmsAccessForbidden,
@@ -63,17 +64,6 @@ from src.storage.schema import (
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
-
-
-def _cms_executive_seat(team_id, requester_id: UUID):
-    today = func.current_date()
-    return select(team_memberships.c.id).where(
-        team_memberships.c.team_id == team_id,
-        team_memberships.c.person_id == requester_id,
-        team_memberships.c.role_kind_id == "executive",
-        team_memberships.c.started_at <= today,
-        or_(team_memberships.c.ended_at.is_(None), team_memberships.c.ended_at > today),
-    )
 
 
 def _constraint_name(e: IntegrityError) -> str | None:
@@ -259,13 +249,7 @@ class PostgresStorageAdapter:
             .join(people, people.c.id == requester_id)
             .where(
                 people.c.active.is_(True),
-                or_(
-                    people.c.access_level == "superuser",
-                    and_(
-                        teams.c.active.is_(True),
-                        _cms_executive_seat(teams.c.id, requester_id).exists(),
-                    ),
-                ),
+                people.c.access_level.in_(CMS_MANAGER_ACCESS_LEVELS),
                 func.strpos(cms_roles.c.id, query) > 0,
             )
             .order_by(cms_roles.c.id.collate("C"))
@@ -301,13 +285,13 @@ class PostgresStorageAdapter:
 
     def change_cms_access(self, payload: CmsAccessChange, *, grant: bool, actor: str) -> bool:
         with self._engine.begin() as conn:
-            role = conn.execute(
-                select(cms_roles.c.team_id, teams.c.active)
+            active_team = conn.scalar(
+                select(teams.c.active)
                 .join(teams, teams.c.id == cms_roles.c.team_id)
                 .where(cms_roles.c.id == payload.role_id)
                 .with_for_update(read=True, of=teams)
-            ).one_or_none()
-            if role is None:
+            )
+            if active_team is None:
                 raise CmsAccessNotFound("CMS role not found")
 
             # Lock in a stable order. The target lock serializes grant/revoke,
@@ -320,17 +304,15 @@ class PostgresStorageAdapter:
             ).all()
             by_id = {row.id: row for row in users}
             requester = by_id.get(payload.requester_id)
-            if requester is None or not requester.active:
+            if (
+                requester is None
+                or not requester.active
+                or requester.access_level not in CMS_MANAGER_ACCESS_LEVELS
+            ):
                 raise CmsAccessForbidden("requester cannot manage this CMS role")
-            if requester.access_level != "superuser":
-                executive = role.active and conn.scalar(
-                    _cms_executive_seat(role.team_id, requester.id).with_for_update(read=True)
-                )
-                if not executive:
-                    raise CmsAccessForbidden("requester cannot manage this CMS role")
 
             person = by_id.get(payload.person_id)
-            if person is None or (grant and (not person.active or not role.active)):
+            if person is None or (grant and (not person.active or not active_team)):
                 raise CmsAccessNotFound("active target or CMS role not found")
             if grant:
                 stmt = (

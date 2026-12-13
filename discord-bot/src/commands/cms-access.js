@@ -52,7 +52,7 @@ async function changeAccess({ options, principal, ctx, subcommand }) {
 export default defineCommand({
   name: 'cms-access',
   description: 'Manage website CMS roles for linked members',
-  auth: 'linked',
+  auth: 'admin',
   subcommands: [
     {
       name: 'grant',

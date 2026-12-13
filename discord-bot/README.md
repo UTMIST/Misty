@@ -262,8 +262,8 @@ and skips them.
 - `/channel-access clear` (admin) — clear the channel's team list (no document access).
 - `/cms-access grant user:<@mention> role:<role-id>` and
   `/cms-access revoke user:<@mention> role:<role-id>` — manage website CMS access.
-  The role's owning team executives and Misty superusers can change assignments
-  for linked members. The `role` dropdown shows registered roles you can manage
+  Active Misty admins and superusers can change assignments for linked members
+  across teams. The `role` dropdown shows registered roles you can manage
   and filters as you type. The bot's directory key requires `cms:read` for the
   dropdown and `cms:write` for assignments. See [CMS role provisioning](../services/team-tracking/docs/DEPLOYMENT.md#provision-website-cms-roles).
 - `/doc <add|list|remove>` (linked; `remove` is admin) — catalog and look up UTMIST documents and links.

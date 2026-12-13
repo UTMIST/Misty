@@ -70,8 +70,8 @@ class StorageAdapter(Protocol):
     def change_cms_access(self, payload: CmsAccessChange, *, grant: bool, actor: str) -> bool:
         """Check current role-management authority and apply a grant or soft revocation.
 
-        Return whether the assignment changed. A current executive of the owning
-        team or a superuser may manage it. Only active people may receive new grants.
+        Return whether the assignment changed. Active directory admins and superusers
+        may manage any role. New grants require an active target and owning team.
         """
         ...
 

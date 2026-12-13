@@ -112,9 +112,9 @@ TT_DATABASE_URL="<team-tracking Neon branch>" \
 Apply directory migration **017**. It starts with an empty role registry and
 grant table. For each role agreed with the website team, use
 [`POST /cms-access/roles`](API.md#cms-access) with a `cms:configure` key, the
-role ID, and the owning team's UUID in that environment. Confirm the team's
-VPs have current `executive` memberships. Directory superusers can issue the
-first editor grants through Discord. The bot directory key needs `cms:read`
+role ID, and the owning team's UUID in that environment. Active directory
+admins and superusers can issue the first editor grants through Discord.
+The bot directory key needs `cms:read`
 for the role dropdown and `cms:write` for grants and revocations. The gateway
 directory key needs `cms:read` alongside its existing scopes.
 For an existing bot, issue a new uniquely named key with the full bot scope

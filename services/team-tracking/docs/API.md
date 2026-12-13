@@ -98,23 +98,22 @@ returns `409`. Coordinate the ID and its CMS meaning with the website backend.
 
 The Discord role picker calls `GET /cms-access/roles` with the authenticated
 `requester_id`, optional `q` for a case-insensitive substring, and `grant=false`
-when revoking. Active executives can select roles for the active teams they
-lead. Active superusers can select every active team's roles for grants and all
-registered roles for revocation. The lookup returns role IDs only, and the write
-endpoint checks authority again when the command runs.
+when revoking. Active directory admins and superusers can select every active
+team's roles for grants and all registered roles for revocation. The lookup
+returns role IDs only, and the write endpoint checks authority again when the
+command runs.
 
 To change an assignment, send
-`{"requester_id":"<VP UUID>","person_id":"<editor UUID>","role_id":"engineering-page","grant":true}`.
+`{"requester_id":"<admin UUID>","person_id":"<editor UUID>","role_id":"engineering-page","grant":true}`.
 Use `grant:false` to revoke. Only a trusted service that authenticates the human
 requester may hold `cms:write`. Misty's Discord bot supplies `requester_id` from
-its authenticated principal. Team-tracking checks that person against the
-owning team at write time. A requester must be active and either hold a current
-`executive` membership on that active team or be a directory `superuser`.
+its authenticated principal. At write time, team-tracking requires the
+requester to be active with `people.access_level` set to `admin` or `superuser`.
 An unauthorized requester gets `403`. An unknown role or target gets `404`.
-New grants also require an active target and owning team. Superusers can revoke
-grants for retired teams, and an authorized requester can revoke a retired
-person's grant. Repeating a change when access is already in the requested state
-returns `changed:false`. The API key supplies `created_by` and `updated_by`.
+New grants also require an active target and owning team. Authorized requesters
+can revoke grants for retired teams or people. Repeating a change when access
+is already in the requested state returns `changed:false`. The API key supplies
+`created_by` and `updated_by`.
 
 Reads return the sorted current role IDs backed by active teams. Missing and
 retired people both return `{"active":false,"roles":[]}`. Active people with

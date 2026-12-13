@@ -8,6 +8,7 @@ from contracts.types import DirectoryBase
 
 
 CmsRoleId = Annotated[str, StringConstraints(pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$", max_length=64)]
+CMS_MANAGER_ACCESS_LEVELS = ("admin", "superuser")
 
 
 class CmsRoleCreate(BaseModel):
