@@ -820,4 +820,63 @@ test('/email unshare prefers exact directory slug over colliding label, rejects 
     ctx,
   });
   assert.match(pendingList.content, /Pending Drive confirmation \(requested: Private to you\)/);
+
+  // 4. Completed deletion (confirmed_audience is null, persistence_status is 'removed')
+  // must render as terminal removal, NOT pending Drive sharing confirmation.
+  current = sampleSubmission({
+    status: 'removed',
+    persistence_status: 'removed',
+    search_status: 'removed',
+    sharing_sync_pending: false,
+    confirmed_audience: null,
+    requested_audience: {
+      private_to_submitter: false,
+      submitter_active: false,
+      teams: [],
+    },
+    doc_url: null,
+  });
+  const removedStatus = await emailCmd.handler({
+    subcommand: 'status',
+    options: { id: SUB_ID },
+    principal,
+    ctx,
+  });
+  assert.match(removedStatus.content, /Audience: Removed \(no access\)/);
+  assert.equal(removedStatus.content.includes('Pending Drive confirmation'), false);
+  assert.equal(removedStatus.content.includes('have not yet been confirmed'), false);
+  assert.equal(removedStatus.content.includes('still in progress'), false);
+
+  const removedList = await emailCmd.handler({
+    subcommand: 'list',
+    options: { include_removed: true },
+    principal,
+    ctx,
+  });
+  assert.match(removedList.content, /Removed \(no access\)/);
+  assert.equal(removedList.content.includes('Pending Drive confirmation'), false);
+
+  // 5. In-progress deletion (persistence_status is 'removing') renders deletion warning,
+  // NOT pending sharing confirmation.
+  current = sampleSubmission({
+    status: 'removed',
+    persistence_status: 'removing',
+    search_status: 'removed',
+    sharing_sync_pending: false,
+    confirmed_audience: null,
+    doc_url: null,
+  });
+  const removingStatus = await emailCmd.handler({
+    subcommand: 'status',
+    options: { id: SUB_ID },
+    principal,
+    ctx,
+  });
+  assert.match(
+    removingStatus.content,
+    /Audience: Deletion in progress \(Drive revocation unconfirmed\)/,
+  );
+  assert.match(removingStatus.content, /still in progress/i);
+  assert.equal(removingStatus.content.includes('Pending Drive confirmation'), false);
+  assert.equal(removingStatus.content.includes('latest sharing change'), false);
 });

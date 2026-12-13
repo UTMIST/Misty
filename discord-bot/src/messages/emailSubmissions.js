@@ -12,11 +12,25 @@ function formatAudienceSummary(audience) {
   return audience?.submitter_active === false ? `Teams: ${labels}` : `You + teams: ${labels}`;
 }
 
+function isRemoving(submission) {
+  return submission?.persistence_status === 'removing';
+}
+
+function isRemoved(submission) {
+  return (
+    submission?.persistence_status === 'removed' ||
+    (submission?.status === 'removed' && !isRemoving(submission))
+  );
+}
+
 function isAudiencePending(submission) {
+  if (isRemoved(submission) || isRemoving(submission)) return false;
   return submission?.sharing_sync_pending === true || submission?.confirmed_audience == null;
 }
 
 function formatAudience(submission) {
+  if (isRemoved(submission)) return 'Removed (no access)';
+  if (isRemoving(submission)) return 'Deletion in progress (Drive revocation unconfirmed)';
   if (isAudiencePending(submission)) {
     const requested = submission?.requested_audience ?? {
       submitter_active: submission?.submitter_share_active !== false,
@@ -105,13 +119,15 @@ export function renderEmailStatusResult(result) {
       case 'FOUND': {
         const s = result.submission;
         const subj = escapeInline(s.subject || '(No subject)');
+        const removed = isRemoved(s);
+        const removing = isRemoving(s);
         const pendingAudience = isAudiencePending(s);
         const lines = [
           `**${subj}**`,
           `Submission ID: \`${s.submission_id}\``,
           `Received (UTC): ${escapeInline(s.received_at || 'unknown')}`,
           `Search status: **${formatSearchState(s)}**`,
-          pendingAudience
+          removed || removing || pendingAudience
             ? `Audience: ${formatAudience(s)}`
             : `Confirmed audience: ${formatAudience(s)}`,
         ];
