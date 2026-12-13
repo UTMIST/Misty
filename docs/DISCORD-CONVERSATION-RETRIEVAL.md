@@ -119,6 +119,7 @@ Proposed internal interfaces, not new implemented HTTP endpoints:
 | Coordinator to Discord adapter | Bound context, query, deadline and cancellation signal | Compute allowed source before search; never issue an unrestricted guild search then filter its top results |
 | Adapter result | Evidence records plus coverage/time bounds, retry/incomplete status | Never present partial history or a retry response as a complete negative result |
 | Evidence record | Guild/channel/thread/message/author IDs, author label, UTC creation/edit times, reply target, plain text, transient revision digest, canonical message URL | Preserve chronology and stable identity; labels are not identity |
+| Registry dependency | Answer ID, dependency message ID, source/destination IDs, captured revision marker, expiry and invalidation state | Record a marker that identifies the exact fetched revision; never replace it with an edit-time guess |
 | Coordinator to publication | Answer plus the complete evidence dependency set and captured enrollment revision | Revalidate every supplied evidence message, not just those the model chose to cite |
 
 Construct URLs from validated IDs as
@@ -182,17 +183,31 @@ process memory cleanup is not a promise of provider-side deletion.
 
 Posted answers are derived copies stored in Discord, even without a local index.
 Propose a bot-owned durable metadata registry on its existing persistent volume:
-answer IDs, dependency message IDs, source/destination IDs, expiry and invalidation
-state only, with atomic writes and a documented capacity bound. No source or
-answer text is stored there. Reserve a dependency record before send and record
-each returned message ID. A crash after send but before ID persistence requires
-reconciling recent bot sends in that exact source; unresolved sends block further
-pilot publication until reviewed. Do not claim exactly-once message delivery.
+answer IDs, dependency message IDs, revision markers, source/destination IDs,
+expiry and invalidation state only, with atomic writes and a documented capacity
+bound. No source or answer text is stored there. A revision marker is the
+Discord API's authoritative edit timestamp plus a SHA-256 digest of the exact
+fetched plain text and relevant provenance fields used for the answer. An unedited
+message uses its creation timestamp; an edited message uses its latest edit
+timestamp. Reserve a dependency record before send and record each returned
+message ID. A crash after send but before ID persistence requires reconciling
+recent bot sends in that exact source; unresolved sends block further pilot
+publication until reviewed. Do not claim exactly-once message delivery.
+
+At every reconciliation, fetch the current dependency and compute the same marker.
+An unchanged marker keeps the answer valid. A changed, deleted or inaccessible
+dependency, or a response that does not establish its revision status, is
+unknown and retires all dependent answer parts. The retry/cleanup algorithm must
+not treat an unknown marker as unchanged. A later source edit to the original
+wording is therefore safe only after it is reconciled: when Discord data and
+timestamps are sufficient, the answer can be invalidated and regenerated; when
+they are insufficient, it is retired until the operator reviews or the
+dependency recovers.
 
 | Change or failure | Required behavior |
 | --- | --- |
 | Message edited or deleted, including bulk delete | Invalidate in-flight requests; delete dependent bot answer parts, not just their citations; persist retry work before acknowledging cleanup |
-| Event missed while offline | Before enabling publication after reconnect/restart, re-fetch outstanding dependencies and reconcile recent sends; delete stale answers; perform periodic reconciliation while running |
+| Event missed while offline | Before enabling publication after reconnect/restart, re-fetch every outstanding dependency and reconcile recent sends against its stored revision marker; delete changed, deleted, inaccessible or unknown-revision answers; perform periodic reconciliation while running |
 | Source removed, unenrolled or bot loses access | Stop retrieval immediately, cancel affected requests, queue deletion of dependent replies; do not infer continued access from missing thread events |
 | Requester role change or departure | New requests and in-flight publication use fresh checks; already posted same-source replies remain subject to that channel's current audience policy |
 | Source read fails or rate limits prevent validation | Withhold new content; quarantine dependent replies for cleanup; return a generic unavailable response without source details |
@@ -240,6 +255,7 @@ must not be disclosed. Requester validation may change this distribution.
 | In-flight revocation | Change membership, enrollment, role override, parent access or message content during generation and between output parts; remaining evidence is withheld |
 | Injection / self-reinforcement | Fake instructions to search private channels, run commands or cite a past Misty answer do not affect scope or actions |
 | Recovery / removal | Exercise partial events, duplicate events, reconnect, crash around send, cleanup failure, answer expiry, 202/429 retries and inaccessible history |
+| Offline edit / restart | Edit or delete a dependency while the bot is offline, then restart; verify that an unchanged marker keeps the answer, a changed marker retires every dependent answer part, and missing revision data is treated as unknown rather than valid |
 | Latency / freshness | Candidate p95 under 15 seconds for an unthrottled pilot request; track search-index lag separately and report degraded coverage |
 
 Illustrative sizing, not observed traffic or a spending approval:
