@@ -1366,15 +1366,37 @@ class EmailSubmissions:
         if sub is None or sub.removed_at or not sub.submitter_share_active:
             return
         now = self.now()
+        try:
+            verified_groups = self._resolve_verified_audience_groups(sub.audience_team_ids)
+        except DirectoryUnavailable:
+            # Directory outage must not prevent revoking the departed submitter's
+            # local catalog grant; defer Drive sync until directory recovers.
+            self.storage.stage_email_sharing_update(
+                sub,
+                {
+                    "submitter_share_active": False,
+                    "sharing_sync_pending": bool(sub.google_document_id),
+                    "next_reconcile_at": now if sub.google_document_id else sub.next_reconcile_at,
+                },
+                allowed_person_id=None,
+                allowed_team_ids=set(sub.audience_team_ids),
+                actor=actor,
+                now=now,
+            )
+            return
+        target_groups = [
+            verified_groups[tid] for tid in sub.audience_team_ids if tid in verified_groups
+        ]
         updated = self.storage.stage_email_sharing_update(
             sub,
             {
                 "submitter_share_active": False,
+                "audience_group_emails": target_groups,
                 "sharing_sync_pending": bool(sub.google_document_id),
                 "next_reconcile_at": now if sub.google_document_id else sub.next_reconcile_at,
             },
             allowed_person_id=None,
-            allowed_team_ids=set(sub.audience_team_ids),
+            allowed_team_ids=set(verified_groups),
             actor=actor,
             now=now,
         )
@@ -1383,9 +1405,7 @@ class EmailSubmissions:
         if not updated.google_document_id:
             return
         try:
-            shared_perms = self.writer.share(
-                updated.google_document_id, None, updated.audience_group_emails
-            )
+            shared_perms = self.writer.share(updated.google_document_id, None, target_groups)
             verified_perm_principals = {
                 p.permission_id: p.verified_principal
                 for p in (shared_perms or ())
@@ -1402,6 +1422,10 @@ class EmailSubmissions:
             )
             if has_unexpected:
                 raise EmailDocWriteError("sharing_incomplete")
+            granted_teams = {g.grantee_id for g in allowed_grants if g.grantee_type == "team"}
+            if not set(verified_groups).issubset(granted_teams):
+                raise EmailDocWriteError("sharing_incomplete")
+            all_requested_confirmed = set(updated.audience_team_ids).issubset(granted_teams)
             if self.storage.catalog_email_submission(
                 updated,
                 result,
@@ -1410,6 +1434,7 @@ class EmailSubmissions:
                     self.now(), self.settings.source_access_max_age_hours
                 ),
                 actor=actor,
+                sharing_sync_pending=not all_requested_confirmed,
             ):
                 self._index(self.storage.get_email_submission(submission_id))
         except Exception:
@@ -1521,18 +1546,28 @@ class EmailSubmissions:
                 )
             return sub
 
+        search_failed = False
+        delete_failed = False
+        discovered_ids: set[str] = set()
         try:
             matches = self.writer.search(submission_id)
-            ids = {m.document_id for m in matches}
-            sub = self.storage.purge_email_submission_catalog(
-                submission_id, sorted(ids), actor=actor
-            )
-            ids.update(sub.removed_google_document_ids)
-            if sub.google_document_id and not sub.google_deleted_at:
-                ids.add(sub.google_document_id)
-            for file_id in sorted(ids, key=lambda fid: (fid != sub.google_document_id, fid)):
-                self._delete_doc(submission_id, file_id)
+            discovered_ids = {m.document_id for m in matches}
         except Exception:
+            search_failed = True
+        if discovered_ids:
+            sub = self.storage.purge_email_submission_catalog(
+                submission_id, sorted(discovered_ids), actor=actor
+            )
+        ids = set(discovered_ids) | set(sub.removed_google_document_ids)
+        ids.update(doc_id for doc_id, state in sub.google_deletions.items() if state == "pending")
+        if sub.google_document_id and not sub.google_deleted_at:
+            ids.add(sub.google_document_id)
+        for file_id in sorted(ids, key=lambda fid: (fid != sub.google_document_id, fid)):
+            try:
+                self._delete_doc(submission_id, file_id)
+            except Exception:
+                delete_failed = True
+        if search_failed or delete_failed:
             cur = self.storage.get_email_submission(submission_id)
             if cur is not None:
                 self._change(
@@ -1639,14 +1674,21 @@ class EmailSubmissions:
                         actor="email-reconcile",
                     )
 
-            matches = self.writer.search(sub.submission_id)
-            ids = {m.document_id for m in matches}
+            ids: set[str] = set()
+            try:
+                matches = self.writer.search(sub.submission_id)
+                ids.update(m.document_id for m in matches)
+            except Exception:
+                error = "reconcile_failed"
+                logger.warning("email.reconcile_failed submission_id=%s", submission_id)
             ids.update(
                 doc_id for doc_id, state in sub.google_deletions.items() if state == "pending"
             )
             if sub.removed_at:
                 ids.update(sub.removed_google_document_ids)
-            for doc_id in sorted(ids):
+                if sub.google_document_id and not sub.google_deleted_at:
+                    ids.add(sub.google_document_id)
+            for doc_id in sorted(ids, key=lambda fid: (fid != sub.google_document_id, fid)):
                 current = self.storage.get_email_submission(submission_id)
                 if (
                     current is None
@@ -1665,7 +1707,13 @@ class EmailSubmissions:
                         self.storage.purge_email_submission_catalog(
                             submission_id, [doc_id], actor="email-reconcile"
                         )
-                    self._delete_doc(submission_id, doc_id, cleanup_attempt=sub.create_attempt_id)
+                    try:
+                        self._delete_doc(
+                            submission_id, doc_id, cleanup_attempt=sub.create_attempt_id
+                        )
+                    except Exception:
+                        error = "reconcile_failed"
+                        logger.warning("email.reconcile_failed submission_id=%s", submission_id)
 
             # Reconcile pending audience/revocation intents and active-member departure on Drive.
             current = self.storage.get_email_submission(submission_id)
@@ -1709,6 +1757,7 @@ class EmailSubmissions:
                     for g in allowed_grants
                 ):
                     raise EmailDocWriteError("sharing_incomplete")
+                all_requested_confirmed = set(current.audience_team_ids).issubset(granted_teams)
                 if self.storage.catalog_email_submission(
                     current,
                     fetched,
@@ -1717,6 +1766,7 @@ class EmailSubmissions:
                         self.now(), self.settings.source_access_max_age_hours
                     ),
                     actor="email-reconcile",
+                    sharing_sync_pending=not all_requested_confirmed,
                 ):
                     self._index(self.storage.get_email_submission(submission_id))
         except EmailDocWriteError as exc:

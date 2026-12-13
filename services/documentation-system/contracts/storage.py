@@ -294,6 +294,7 @@ class StorageAdapter(Protocol):
         *,
         expires_at: datetime,
         actor: str,
+        sharing_sync_pending: bool = False,
     ) -> bool:
         """Commit Doc, content, source grants, saved state and index_pending in one transaction.
 

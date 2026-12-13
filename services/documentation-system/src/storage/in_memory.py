@@ -578,7 +578,14 @@ class InMemoryStorageAdapter:
             return updated.model_copy(deep=True)
 
     def catalog_email_submission(
-        self, submission: EmailSubmission, result, grants, *, expires_at: datetime, actor: str
+        self,
+        submission: EmailSubmission,
+        result,
+        grants,
+        *,
+        expires_at: datetime,
+        actor: str,
+        sharing_sync_pending: bool = False,
     ) -> bool:
         with self._doc_creation_lock, self._email_lock:
             current = self._email_submissions.get(submission.submission_id)
@@ -623,7 +630,7 @@ class InMemoryStorageAdapter:
                     "doc_id": doc_id,
                     "persistence_status": "saved",
                     "index_pending": bool(body and grants),
-                    "sharing_sync_pending": False,
+                    "sharing_sync_pending": sharing_sync_pending,
                     "last_error": None,
                 },
                 actor,

@@ -1101,7 +1101,14 @@ class PostgresStorageAdapter:
             raise EmailStorageError(f"email storage write failed ({type(exc).__name__})") from None
 
     def catalog_email_submission(
-        self, submission: EmailSubmission, result, grants, *, expires_at: datetime, actor: str
+        self,
+        submission: EmailSubmission,
+        result,
+        grants,
+        *,
+        expires_at: datetime,
+        actor: str,
+        sharing_sync_pending: bool = False,
     ) -> bool:
         try:
             with self._engine.begin() as conn:
@@ -1187,7 +1194,7 @@ class PostgresStorageAdapter:
                         "doc_id": doc_id,
                         "persistence_status": "saved",
                         "index_pending": bool(body and grants),
-                        "sharing_sync_pending": False,
+                        "sharing_sync_pending": sharing_sync_pending,
                         "last_error": None,
                     },
                     actor,

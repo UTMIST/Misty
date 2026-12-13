@@ -1576,3 +1576,208 @@ class EmailPipelineCases:
             )
             == []
         )
+
+    def test_departure_revalidation_does_not_share_stale_group_address(self, pipeline):
+        from dataclasses import replace
+
+        svc, gmail, directory, writer, _, clock = pipeline
+        gmail.add(make_synthetic_forward("msg_depart_stale_group"))
+        svc.poll(actor="email-poller")
+        sub = svc.storage.list_email_submissions(submitter_person_id=ALICE_ID)[0]
+        gdoc_id = sub.google_document_id
+        assert gdoc_id is not None
+
+        svc.update_sharing(
+            sub.submission_id,
+            caller_person_id=ALICE_ID,
+            team_ids=[SPONSOR_TEAM_ID],
+            actor="discord-bot",
+        )
+        # Reassign the old group address to ML and clear Sponsor's synced group.
+        directory.teams[SPONSOR_TEAM_ID] = replace(
+            directory.teams[SPONSOR_TEAM_ID], synced_group_email=None
+        )
+        directory.teams[ML_TEAM_ID] = replace(
+            directory.teams[ML_TEAM_ID], synced_group_email="sponsorship@utmist.ca"
+        )
+        # Alice departs; attempting update_sharing triggers _reconcile_departure().
+        directory.active_people.discard(ALICE_ID)
+        with pytest.raises(EmailForbidden):
+            svc.update_sharing(
+                sub.submission_id,
+                caller_person_id=ALICE_ID,
+                team_ids=[],
+                actor="discord-bot",
+            )
+
+        drive_principals = {p.principal for p in writer.docs[gdoc_id]["permissions"]}
+        assert "alice@utoronto.ca" not in drive_principals
+        assert "sponsorship@utmist.ca" not in drive_principals
+        latest = svc.storage.get_email_submission(sub.submission_id)
+        assert latest is not None
+        assert latest.submitter_share_active is False
+        assert latest.audience_group_emails == []
+        assert latest.sharing_sync_pending is True
+        assert latest.public()["confirmed_audience"] is None
+
+    def test_owner_refetch_does_not_bind_old_permission_id_to_replacement_group(self, pipeline):
+        from dataclasses import replace
+
+        from contracts.fetcher import FetchError
+        from src.meeting_fetch import fetch_catalog_content
+
+        svc, gmail, directory, writer, _, clock = pipeline
+        gmail.add(make_synthetic_forward("msg_replace_group_refetch"))
+        svc.poll(actor="email-poller")
+        sub = svc.storage.list_email_submissions(submitter_person_id=ALICE_ID)[0]
+        gdoc_id = sub.google_document_id
+        assert gdoc_id is not None
+
+        sub = svc.update_sharing(
+            sub.submission_id,
+            caller_person_id=ALICE_ID,
+            team_ids=[SPONSOR_TEAM_ID],
+            actor="discord-bot",
+        )
+        assert sub.sharing_sync_pending is False
+
+        # Team gets a replacement Google Group while Drive still holds the old permission.
+        directory.teams[SPONSOR_TEAM_ID] = replace(
+            directory.teams[SPONSOR_TEAM_ID], synced_group_email="sponsorship-v2@utmist.ca"
+        )
+        fetchers = FetcherRegistry({})
+        fetchers.email_doc_writer = writer
+        with pytest.raises(FetchError, match="exceeds recorded audience"):
+            fetch_catalog_content(
+                "gdocs",
+                sub.doc_url,
+                storage=svc.storage,
+                fetchers=fetchers,
+                directory=directory,
+            )
+        drifted = svc.storage.get_email_submission(sub.submission_id)
+        assert drifted is not None
+        assert drifted.sharing_sync_pending is True
+        assert drifted.public()["confirmed_audience"] is None
+
+        # Scheduled reconcile replaces the old group with sponsorship-v2@utmist.ca on Drive.
+        clock.advance(minutes=2)
+        svc.retry_due(actor="email-poller")
+        drive_groups = [
+            p.principal for p in writer.docs[gdoc_id]["permissions"] if p.principal_type == "group"
+        ]
+        assert drive_groups == ["sponsorship-v2@utmist.ca"]
+        repaired = svc.storage.get_email_submission(sub.submission_id)
+        assert repaired is not None
+        assert repaired.sharing_sync_pending is False
+        assert repaired.public()["confirmed_audience"]["teams"] == [
+            {"team_id": SPONSOR_TEAM_ID, "label": "Sponsorship"}
+        ]
+
+    def test_lost_synced_group_never_falsely_confirms_audience_on_refetch_or_reconcile(
+        self, pipeline
+    ):
+        from dataclasses import replace
+
+        from src.meeting_fetch import fetch_catalog_content
+
+        svc, gmail, directory, writer, _, clock = pipeline
+        gmail.add(make_synthetic_forward("msg_lost_group_unconfirmed"))
+        svc.poll(actor="email-poller")
+        sub = svc.storage.list_email_submissions(submitter_person_id=ALICE_ID)[0]
+        gdoc_id = sub.google_document_id
+        assert gdoc_id is not None
+
+        sub = svc.update_sharing(
+            sub.submission_id,
+            caller_person_id=ALICE_ID,
+            team_ids=[SPONSOR_TEAM_ID],
+            actor="discord-bot",
+        )
+        assert sub.sharing_sync_pending is False
+        assert sub.public()["confirmed_audience"] is not None
+
+        # Sponsor loses its synced group in the directory and on Drive.
+        directory.teams[SPONSOR_TEAM_ID] = replace(
+            directory.teams[SPONSOR_TEAM_ID], synced_group_email=None
+        )
+        writer.docs[gdoc_id]["permissions"] = [
+            p for p in writer.docs[gdoc_id]["permissions"] if p.principal_type != "group"
+        ]
+        fetchers = FetcherRegistry({})
+        fetchers.email_doc_writer = writer
+        fetch_catalog_content(
+            "gdocs",
+            sub.doc_url,
+            storage=svc.storage,
+            fetchers=fetchers,
+            directory=directory,
+        )
+        after_fetch = svc.storage.get_email_submission(sub.submission_id)
+        assert after_fetch is not None
+        assert after_fetch.sharing_sync_pending is True
+        assert after_fetch.public()["confirmed_audience"] is None
+
+        # Reconcile updates grants/Drive, yet keeps sharing_sync_pending=True until
+        # the requested team actually has a confirmed reader again.
+        clock.advance(minutes=2)
+        svc.retry_due(actor="email-poller")
+        after_reconcile = svc.storage.get_email_submission(sub.submission_id)
+        assert after_reconcile is not None
+        assert after_reconcile.sharing_sync_pending is True
+        assert after_reconcile.public()["confirmed_audience"] is None
+
+    def test_remove_and_retry_delete_known_doc_even_when_drive_search_fails(self, pipeline):
+        svc, gmail, directory, writer, _, clock = pipeline
+        gmail.add(make_synthetic_forward("msg_remove_search_fails_1"))
+        svc.poll(actor="email-poller")
+        sub = svc.storage.list_email_submissions(submitter_person_id=ALICE_ID)[0]
+        gdoc_id = sub.google_document_id
+        assert gdoc_id is not None
+
+        # 1. remove() still deletes the known canonical Doc ID even if Drive search fails.
+        writer.fail_search = EmailDocWriteError("google_503", uncertain=True)
+        removed = svc.remove(sub.submission_id, actor="discord-bot", caller_person_id=ALICE_ID)
+        assert removed is not None
+        assert writer.docs[gdoc_id]["deleted"] is True
+        assert removed.google_deleted_at is not None
+        assert removed.google_deletions.get(gdoc_id) == "confirmed"
+        assert removed.persistence_status == "removing"
+
+        # Once search recovers, retry_due completes the removal.
+        writer.fail_search = None
+        clock.advance(hours=2)
+        svc.retry_due(actor="email-poller")
+        final = svc.storage.get_email_submission(sub.submission_id)
+        assert final is not None
+        assert final.persistence_status == "removed"
+
+        # 2. If both search and delete failed initially, reconcile() still deletes the
+        # known canonical Doc ID as soon as delete recovers even if search still fails.
+        gmail.add(
+            make_synthetic_forward(
+                "msg_remove_search_fails_2",
+                outer_message_id="<fwd-remove-search-fails-2@utoronto.ca>",
+            )
+        )
+        svc.poll(actor="email-poller")
+        subs = svc.storage.list_email_submissions(submitter_person_id=ALICE_ID)
+        sub2 = next(s for s in subs if s.submission_id != sub.submission_id)
+        gdoc_id2 = sub2.google_document_id
+        assert gdoc_id2 is not None
+        writer.fail_search = EmailDocWriteError("google_503", uncertain=True)
+        writer.fail_delete = EmailDocWriteError("google_503", uncertain=True)
+        pending = svc.remove(sub2.submission_id, actor="discord-bot", caller_person_id=ALICE_ID)
+        assert pending is not None
+        assert writer.docs[gdoc_id2]["deleted"] is False
+        assert pending.persistence_status == "removing"
+
+        writer.fail_delete = None
+        clock.advance(hours=2)
+        svc.reconcile(sub2.submission_id)
+        assert writer.docs[gdoc_id2]["deleted"] is True
+        mid = svc.storage.get_email_submission(sub2.submission_id)
+        assert mid is not None
+        assert mid.google_deleted_at is not None
+        assert mid.google_deletions.get(gdoc_id2) == "confirmed"
+        assert mid.persistence_status == "removing"

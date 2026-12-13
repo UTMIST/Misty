@@ -140,6 +140,7 @@ def fetch_catalog_content(
         ) from exc
 
     verified_perm_principals: dict[str, str] = {}
+    recorded_groups = {email.strip().lower() for email in effective_sub.audience_group_emails}
     if effective_sub.doc_id is not None:
         for grant in storage.list_grants(effective_sub.doc_id):
             if grant.origin != "google_drive" or not grant.source_permission_id:
@@ -152,7 +153,11 @@ def fetch_catalog_content(
                 verified_perm_principals[grant.source_permission_id] = (
                     effective_sub.verified_sender_email
                 )
-            elif grant.grantee_type == "team" and grant.grantee_id in current_group_by_team:
+            elif (
+                grant.grantee_type == "team"
+                and grant.grantee_id in current_group_by_team
+                and current_group_by_team[grant.grantee_id].strip().lower() in recorded_groups
+            ):
                 verified_perm_principals[grant.source_permission_id] = current_group_by_team[
                     grant.grantee_id
                 ]
@@ -194,13 +199,10 @@ def fetch_catalog_content(
         raise FetchError("email submission Drive ACL exceeds recorded audience")
 
     # Compare observed grants against requested audience in both directions:
-    # if a requested submitter or team reader disappeared from Drive, mark
-    # sharing_sync_pending so status reflects unconfirmed access and reconcile repairs it.
-    expected_team_ids = (
-        set(current_group_by_team)
-        if directory is not None
-        else set(effective_sub.audience_team_ids)
-    )
+    # if a requested submitter or team reader disappeared from Drive or lost its
+    # synced group, mark sharing_sync_pending so status never reports unconfirmed
+    # access and reconcile repairs it.
+    expected_team_ids = set(effective_sub.audience_team_ids)
     granted_team_ids = {g.grantee_id for g in allowed_grants if g.grantee_type == "team"}
     missing_team = not expected_team_ids.issubset(granted_team_ids)
     missing_submitter = effective_sub.submitter_share_active and not any(
