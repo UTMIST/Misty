@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from io import BytesIO
+import json
 from uuid import UUID
 
 from contracts.email_docs import (
@@ -24,6 +25,29 @@ _ARCHIVE_PERMISSION_FIELDS = (
 )
 
 
+_RETRYABLE_403_REASONS = frozenset(
+    {"sharingRateLimitExceeded", "rateLimitExceeded", "userRateLimitExceeded"}
+)
+
+
+def _http_error_reasons(exc) -> set[str]:
+    raw = getattr(exc, "content", None)
+    if not raw:
+        return set()
+    try:
+        payload = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
+    except (UnicodeDecodeError, ValueError, TypeError):
+        return set()
+    errors = payload.get("error", {}).get("errors", []) if isinstance(payload, dict) else []
+    if not isinstance(errors, list):
+        return set()
+    return {
+        str(item["reason"])
+        for item in errors
+        if isinstance(item, dict) and isinstance(item.get("reason"), str)
+    }
+
+
 def _execute(request):
     from googleapiclient.errors import HttpError
 
@@ -31,9 +55,13 @@ def _execute(request):
         return request.execute(num_retries=0)
     except HttpError as exc:
         status = exc.resp.status
-        raise EmailDocWriteError(
-            f"google_{status}", uncertain=status >= 500 or status in {408, 429}
-        ) from None
+        reasons = _http_error_reasons(exc) if status == 403 else set()
+        uncertain = (
+            status >= 500
+            or status in {408, 429}
+            or (status == 403 and bool(reasons & _RETRYABLE_403_REASONS))
+        )
+        raise EmailDocWriteError(f"google_{status}", uncertain=uncertain) from None
     except Exception:
         raise EmailDocWriteError("google_transport", uncertain=True) from None
 
@@ -462,7 +490,7 @@ class GoogleEmailDocWriter:
             # 2. Check effective permissions and grant missing team Google Group reader shares
             # (even when a requested group is in self.admins without an existing grant).
             # Capture creation errors so requested revocations still execute below.
-            group_create_uncertain = False
+            group_create_inconclusive = False
             group_perm_ids_by_email: dict[str, set[str]] = {}
             for email in sorted(groups):
                 existing_group_ids = {
@@ -492,8 +520,8 @@ class GoogleEmailDocWriter:
                             raise EmailDocWriteError("sharing_incomplete")
                         existing_group_ids.add(perm_id)
                     except EmailDocWriteError as exc:
-                        if exc.uncertain:
-                            group_create_uncertain = True
+                        if exc.uncertain or exc.code == "google_403":
+                            group_create_inconclusive = True
                         grant_error = grant_error or exc
                 group_perm_ids_by_email[email] = existing_group_ids
 
@@ -504,7 +532,7 @@ class GoogleEmailDocWriter:
 
             # 3. Revoke any prior direct reader shares no longer in target set.
             # Attempt every independent deletion even if one fails, and preserve
-            # existing grants whose alias lookup was inconclusive (uncertain error).
+            # existing grants whose alias lookup was inconclusive (uncertain/403).
             revoked_perm_ids: set[str] = set()
             revoke_error: EmailDocWriteError | None = None
             for p in permissions:
@@ -514,7 +542,7 @@ class GoogleEmailDocWriter:
                     continue
                 if p.principal_type == "user" and submitter is not None and submitter_create_failed:
                     continue
-                if p.principal_type == "group" and groups and group_create_uncertain:
+                if p.principal_type == "group" and groups and group_create_inconclusive:
                     continue
                 if p.permission_id not in keep_perm_ids:
                     try:

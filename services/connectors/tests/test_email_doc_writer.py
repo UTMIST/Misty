@@ -646,7 +646,27 @@ def test_partial_delete_failure_still_attempts_remaining_obsolete_revocations():
     assert "alice@utmist.ca" in remaining
 
 
-def test_inconclusive_group_alias_lookup_preserves_existing_group_while_revoking_departed_member():
+@pytest.mark.parametrize(
+    ("status", "body", "expected_code"),
+    [
+        ("503", b"transient", "google_503"),
+        (
+            "403",
+            json.dumps(
+                {
+                    "error": {
+                        "code": 403,
+                        "errors": [{"reason": "sharingRateLimitExceeded", "domain": "global"}],
+                    }
+                }
+            ).encode("utf-8"),
+            "google_403",
+        ),
+    ],
+)
+def test_inconclusive_group_alias_lookup_preserves_existing_group_while_revoking_departed_member(
+    status, body, expected_code
+):
     import httplib2
     from googleapiclient.errors import HttpError
 
@@ -661,24 +681,26 @@ def test_inconclusive_group_alias_lookup_preserves_existing_group_while_revoking
         p["id"] for p in drive.perms["doc"] if p.get("emailAddress") == "sponsorship@utmist.ca"
     )
 
-    # Now Drive returns 503 when reapplying sponsorship-alias@utmist.ca while Alice departed!
+    # Drive returns 503 or 403 sharingRateLimitExceeded when reapplying sponsorship-alias@utmist.ca
+    # while Alice departed!
     perms_api = drive.permissions()
     orig_create = perms_api.create
 
     def failing_group_create(**kwargs):
         if kwargs.get("body", {}).get("emailAddress") == "sponsorship-alias@utmist.ca":
 
-            def _raise_503():
-                raise HttpError(httplib2.Response({"status": "503"}), b"transient")
+            def _raise_err():
+                raise HttpError(httplib2.Response({"status": status}), body)
 
-            return Request(_raise_503)
+            return Request(_raise_err)
         return orig_create(**kwargs)
 
     perms_api.create = failing_group_create
     drive.permissions = lambda: perms_api
 
-    with pytest.raises(EmailDocWriteError, match="google_503"):
+    with pytest.raises(EmailDocWriteError, match=expected_code) as exc_info:
         w.share("doc", None, ["sponsorship-alias@utmist.ca"])
+    assert exc_info.value.uncertain is True
 
     # Departed Alice was revoked, and the selected group's existing primary permission was preserved!
     assert alice_pid in drive.revoked
