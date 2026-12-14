@@ -7,6 +7,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, IPvAnyAddress, SecretStr, field_validator
 
+from contracts.directory import CmsAccess
+
 
 class VerificationUnavailable(Exception):
     """Private verification failed; no upstream payload may escape."""
@@ -84,6 +86,10 @@ class EmailConfirmIn(BaseModel):
 class IssuerOut(BaseModel):
     model_config = ConfigDict(extra="forbid")
     issuer: str
+
+
+class CmsAccessOut(IssuerOut, CmsAccess):
+    pass
 
 
 class EmailStartOut(IssuerOut):

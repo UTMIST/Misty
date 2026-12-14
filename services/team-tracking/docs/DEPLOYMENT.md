@@ -101,8 +101,47 @@ TT_DATABASE_URL="<team-tracking Neon branch>" \
 | `identifiers:write` | POST / PATCH / DELETE /people/{id}/identifiers[/{provider}] |
 | `channels:read` | GET /channels/{guild_id}/{channel_id}/teams |
 | `channels:write` | PUT / DELETE /channels/{guild_id}/{channel_id}/teams, POST .../teams/append |
+| `cms:read` | GET /cms-access/roles, GET /cms-access/people/{person_id} |
+| `cms:write` | PATCH /cms-access/assignments (trusted Discord bot) |
+| `cms:configure` | POST /cms-access/roles (role provisioning) |
 | `dev:spoof` | Legacy marker with no directory permissions. Refused when `TT_ENV=production`. |
 | `admin` | Wildcard — grants every scope. Use only for trusted operators / migrations. |
+
+### Provision website CMS roles
+
+Apply directory migration **017**. It starts with an empty role registry and
+grant table. Put the website team's approved role IDs and owning team slugs
+in a TOML manifest:
+
+```toml
+[roles]
+engineering-page = "engineering"
+```
+
+With the target environment's directory `DATABASE_URL` loaded securely, run
+the preview from the repository root. After reviewing the output, rerun the
+same command with `--apply` after the filename.
+
+```bash
+uv --directory services/team-tracking --project . run python -m src.seed_cli \
+  --actor cms-rollout provision-cms-roles /path/to/cms-roles.toml
+```
+
+The command resolves active teams by slug, adds missing roles in one transaction,
+and skips roles that already have the same owner. An unknown or inactive team or
+an ownership conflict rejects the batch. Use the same approved manifest in each
+environment. For a single role, the [CMS API](API.md#cms-access) also supports
+registration with a `cms:configure` key and the owning team's UUID.
+
+Active directory admins and superusers grant access to editors through Discord
+after role registration.
+The bot directory key needs `cms:read`
+for the role dropdown and `cms:write` for grants and revocations. The gateway
+directory key needs `cms:read` alongside its existing scopes.
+For an existing bot, issue a new uniquely named key with the full bot scope
+list, update `DIRECTORY_API_KEY`, then revoke the old key after verifying a grant.
+Follow the [gateway provisioning guide](../../gateway/docs/DEPLOYMENT.md#website-cms-access)
+for the website credential and verification steps.
 
 ### List keys
 
@@ -399,7 +438,7 @@ See [the HTTP contract, adoption policy and recovery guide](GITHUB-TEAMS.md).
 
 ## GitHub team membership sync
 
-Apply directory migration **017** before enabling the runner. It adds approval
+Apply directory migration **018** before enabling the runner. It adds approval
 and run status for existing mappings, which remain disabled until approved.
 Use the same direct Postgres connection for the directory API and cron.
 Their shared session advisory lock serializes approval, pause and reconciliation

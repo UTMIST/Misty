@@ -270,6 +270,13 @@ mapping supplied by team-tracking. Re-running issues a fresh key and
 repoints the consumer; the previous key stays active until you revoke it
 manually (`team-tracking-keys revoke <id>`).
 
+Website CMS access also requires `cms:read` and `cms:write` on the Discord bot's
+directory key and `cms:read` on the gateway's directory key. Run the
+[CMS role provisioning command](../services/team-tracking/docs/DEPLOYMENT.md#provision-website-cms-roles)
+against each migrated directory before enabling CMS access. Follow the
+[gateway rollout](../services/gateway/docs/DEPLOYMENT.md#website-cms-access)
+to provision the website backend credential.
+
 The dedicated staging `doc-source-refresh` cron uses
 `/services/documentation-system/railway.source-refresh.json` and the same deployed
 revision as documentation-system. Its staging command uses `--meeting-records`
@@ -683,7 +690,7 @@ Use one separate `github-membership-sync` Railway cron service pointed at
 team-tracking image. The repository config schedules staging every ten
 minutes and disables the cron in production and PR previews. Use the
 stage's direct directory database connection and a dedicated connector key
-with membership write scope. Apply directory migration 017 on the API
+with membership write scope. Apply directory migration 018 on the API
 deployment first. See the
 [connector App setup](../services/connectors/docs/DEPLOYMENT.md#github-team-membership-sync)
 and [directory rollout and recovery](../services/team-tracking/docs/DEPLOYMENT.md#github-team-membership-sync).
