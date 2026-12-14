@@ -266,8 +266,9 @@ and skips them.
   `cms:configure:delegated` scope.
 - `/cms-access grant user:<@mention> role:<role-id>` and
   `/cms-access revoke user:<@mention> role:<role-id>` — manage website CMS access.
-  Active Misty admins can change assignments for CMS roles owned by their current
-  teams. The `role` dropdown shows those registered roles and filters as you type.
+  Active Misty superusers can change assignments across all teams. Active admins
+  can manage roles owned by their current teams. The `role` dropdown filters the
+  registered roles the caller can manage.
   The bot's directory key requires `cms:read` for the
   dropdown and `cms:write` for assignments. See [CMS role provisioning](../services/team-tracking/docs/DEPLOYMENT.md#provision-website-cms-roles).
 - `/doc <add|list|remove>` (linked; `remove` is admin) — catalog and look up UTMIST documents and links.

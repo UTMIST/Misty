@@ -280,8 +280,13 @@ class PostgresStorageAdapter:
             .join(people, people.c.id == requester_id)
             .where(
                 people.c.active.is_(True),
-                people.c.access_level == "admin",
-                _current_team_membership(requester_id, cms_roles.c.team_id).exists(),
+                or_(
+                    people.c.access_level == "superuser",
+                    and_(
+                        people.c.access_level == "admin",
+                        _current_team_membership(requester_id, cms_roles.c.team_id).exists(),
+                    ),
+                ),
                 cms_roles.c.id.in_(WEBSITE_CMS_ROLE_IDS),
                 func.strpos(cms_roles.c.id, query) > 0,
             )
@@ -343,11 +348,14 @@ class PostgresStorageAdapter:
             if (
                 requester is None
                 or not requester.active
-                or requester.access_level != "admin"
-                or conn.scalar(
-                    _current_team_membership(requester.id, team_id).with_for_update(read=True)
+                or requester.access_level not in ("admin", "superuser")
+                or (
+                    requester.access_level == "admin"
+                    and conn.scalar(
+                        _current_team_membership(requester.id, team_id).with_for_update(read=True)
+                    )
+                    is None
                 )
-                is None
             ):
                 raise CmsAccessForbidden("requester cannot manage this CMS role")
 

@@ -41,7 +41,6 @@ def check_cms_access(adapter, today):
     join(editor, engineering)
     join(editor, events)
     join(other_admin, events)
-    join(superuser, engineering)
     join(future_admin, engineering, started_at=today + timedelta(days=1))
     join(expired_admin, engineering, started_at=today - timedelta(days=1), ended_at=today)
     assert adapter.assign_cms_role_owner(
@@ -53,7 +52,13 @@ def check_cms_access(adapter, today):
 
     assert adapter.get_cms_access(uuid4()).model_dump() == {"active": False, "roles": []}
     assert adapter.get_cms_access(editor.id).model_dump() == {"active": True, "roles": []}
-    for requester in (editor, outsider, superuser, future_admin, expired_admin):
+    assert adapter.get_cms_access(superuser.id).roles == []
+    for operation in (True, False):
+        assert adapter.list_manageable_cms_roles(superuser.id, "", grant=operation) == [
+            "engineering-page",
+            "events",
+        ]
+    for requester in (editor, outsider, future_admin, expired_admin):
         assert adapter.list_manageable_cms_roles(requester.id, "", grant=True) == []
         assert adapter.list_manageable_cms_roles(requester.id, "", grant=False) == []
     assert adapter.list_manageable_cms_roles(admin.id, "page", grant=True) == ["engineering-page"]
@@ -64,7 +69,10 @@ def check_cms_access(adapter, today):
         payload = CmsAccessChange(requester_id=requester.id, person_id=editor.id, role_id=role_id)
         return adapter.change_cms_access(payload, grant=grant, actor="discord-bot")
 
-    for requester in (editor, outsider, superuser, future_admin, expired_admin, other_admin):
+    for role_id in ("engineering-page", "events"):
+        assert change(superuser, role_id=role_id) is True
+        assert change(superuser, role_id=role_id, grant=False) is True
+    for requester in (editor, outsider, future_admin, expired_admin, other_admin):
         with pytest.raises(CmsAccessForbidden):
             change(requester)
     assert change(admin) is True
@@ -110,6 +118,13 @@ def check_cms_access(adapter, today):
     assert assign("events", "events") is True
 
     adapter.update_team(engineering.id, TeamUpdate(active=False), actor="fixture")
+    assert adapter.list_manageable_cms_roles(superuser.id, "page", grant=True) == []
+    assert adapter.list_manageable_cms_roles(superuser.id, "page", grant=False) == [
+        "engineering-page",
+        "website-pages",
+    ]
+    with pytest.raises(CmsAccessNotFound):
+        change(superuser)
     assert adapter.get_cms_access(editor.id).roles == ["events"]
     assert adapter.list_manageable_cms_roles(admin.id, "", grant=True) == []
     assert adapter.list_manageable_cms_roles(admin.id, "", grant=False) == [
@@ -138,3 +153,8 @@ def check_cms_access(adapter, today):
     assert adapter.list_manageable_cms_roles(other_admin.id, "", grant=False) == []
     with pytest.raises(CmsAccessForbidden):
         change(other_admin, grant=False, role_id="events")
+    adapter.update_person(superuser.id, PersonUpdate(active=False), actor="fixture")
+    for operation in (True, False):
+        assert adapter.list_manageable_cms_roles(superuser.id, "", grant=operation) == []
+        with pytest.raises(CmsAccessForbidden):
+            change(superuser, role_id="events", grant=operation)

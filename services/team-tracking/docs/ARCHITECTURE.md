@@ -342,7 +342,8 @@ team UUID. An active superuser can assign an owner via the Discord bot, which
 holds the literal `cms:configure:delegated` scope. Owner transfers preserve
 editor grants and serialize with grant writes so managers are checked against
 the current owner. `cms_grants` records editor assignments separately from team
-membership. Active directory admins with current membership on the owning team
+membership. Active superusers can manage grants across all owning teams.
+Active directory admins with current membership on the owning team
 can grant or revoke the matching CMS role. This check trusts the directory's
 membership records, which directory admins can manage across teams, including
 their own memberships. Changes to an admin's directory membership can therefore
