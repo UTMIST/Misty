@@ -1,6 +1,7 @@
-import time
 from collections.abc import Iterator
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
+from time import tzset
+from zoneinfo import ZoneInfo
 
 import pytest
 from sqlalchemy import create_engine, text
@@ -11,25 +12,36 @@ from src.config import get_settings
 from src.storage import in_memory
 
 
-def freeze_membership_clock(monkeypatch, storage_module):
-    now = datetime.now(timezone.utc)
+def freeze_membership_clock(monkeypatch, storage_module, *, local_date_ahead=False):
+    if local_date_ahead:
+        other_timezone = "Pacific/Kiritimati"
+        local_today = datetime.now(ZoneInfo(other_timezone)).date()
+        # Model 23:30 UTC on the day before the local calendar date.
+        now = datetime.combine(local_today - timedelta(days=1), time(23, 30), tzinfo=timezone.utc)
+    else:
+        now = datetime.now(timezone.utc)
+        other_timezone = "Etc/GMT+12" if now.hour < 11 else "Pacific/Kiritimati"
     monkeypatch.setattr(storage_module, "_now", lambda: now)
-    # Pick a timezone whose calendar date differs from UTC throughout the test.
-    other_timezone = "Etc/GMT+12" if now.hour < 11 else "Pacific/Kiritimati"
     return now.date(), other_timezone
 
 
 @pytest.fixture
-def utc_membership_date(monkeypatch):
-    today, other_timezone = freeze_membership_clock(monkeypatch, in_memory)
+def utc_membership_date(monkeypatch, request):
+    local_date_ahead = getattr(request, "param", False)
+    today, other_timezone = freeze_membership_clock(
+        monkeypatch, in_memory, local_date_ahead=local_date_ahead
+    )
     try:
         with monkeypatch.context() as process:
             process.setenv("TZ", other_timezone)
-            time.tzset()
-            assert date.today() != today
+            tzset()
+            if local_date_ahead:
+                assert date.today() == today + timedelta(days=1)
+            else:
+                assert date.today() != today
             yield today
     finally:
-        time.tzset()
+        tzset()
 
 
 @pytest.fixture(autouse=True)

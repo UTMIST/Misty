@@ -2,7 +2,7 @@ import contextlib
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import date, timedelta
 from uuid import uuid4
 
 import pytest
@@ -43,11 +43,11 @@ def test_person_search_contract(adapter):
 
 
 def test_cms_access_contract(clean_db, monkeypatch):
-    today, other_timezone = freeze_membership_clock(monkeypatch, postgres)
+    today, other_timezone = freeze_membership_clock(monkeypatch, postgres, local_date_ahead=True)
     engine = create_engine(clean_db.url, connect_args={"options": f"-c timezone={other_timezone}"})
     try:
         with engine.connect() as conn:
-            assert conn.scalar(text("SELECT CURRENT_DATE")) != today
+            assert conn.scalar(text("SELECT CURRENT_DATE")) == today + timedelta(days=1)
         check_cms_access(PostgresStorageAdapter(engine), today)
     finally:
         engine.dispose()

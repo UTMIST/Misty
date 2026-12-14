@@ -1,5 +1,6 @@
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 
 from cms_access_cases import check_cms_access
@@ -11,6 +12,7 @@ from src.api.hashing import generate_key
 from src.storage.in_memory import InMemoryStorageAdapter
 
 
+@pytest.mark.parametrize("utc_membership_date", [True], indirect=True, ids=["local-date-ahead"])
 def test_cms_access_contract(utc_membership_date):
     adapter = InMemoryStorageAdapter(seed_role_kinds=build_seed_role_kinds())
     check_cms_access(adapter, utc_membership_date)
