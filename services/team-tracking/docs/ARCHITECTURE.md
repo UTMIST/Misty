@@ -343,8 +343,11 @@ holds the literal `cms:configure:delegated` scope. Owner transfers preserve
 editor grants and serialize with grant writes so managers are checked against
 the current owner. `cms_grants` records editor assignments separately from team
 membership. Active directory admins with current membership on the owning team
-can grant or revoke the matching CMS role. Editors receive each permission
-through an explicit grant.
+can grant or revoke the matching CMS role. This check trusts the directory's
+membership records, which directory admins can manage across teams, including
+their own memberships. Changes to an admin's directory membership can therefore
+change which CMS roles they manage. Editors receive each permission through an
+explicit grant.
 Revocation closes the assignment and records the requester alongside the
 attested API-key actor. A partial unique index permits one open grant per
 person and role while retaining history across regrants.
