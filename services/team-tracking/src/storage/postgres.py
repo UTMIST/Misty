@@ -76,7 +76,7 @@ def _require_cms_superuser(conn: Connection, requester_id: UUID, *, lock: bool) 
 
 
 def _current_team_membership(person_id, team_id):
-    today = func.current_date()
+    today = _now().date()
     return select(team_memberships.c.id).where(
         team_memberships.c.person_id == person_id,
         team_memberships.c.team_id == team_id,

@@ -152,7 +152,7 @@ class InMemoryStorageAdapter:
                 return []
             team_ids = {
                 member.team_id
-                for member in self.list_memberships(person_id=requester_id, as_of=date.today())
+                for member in self.list_memberships(person_id=requester_id, as_of=_now().date())
             }
             return sorted(
                 role.id
@@ -190,7 +190,7 @@ class InMemoryStorageAdapter:
                 or not requester.active
                 or requester.access_level != "admin"
                 or not self.list_memberships(
-                    team_id=role.team_id, person_id=requester.id, as_of=date.today()
+                    team_id=role.team_id, person_id=requester.id, as_of=_now().date()
                 )
             ):
                 raise CmsAccessForbidden("requester cannot manage this CMS role")

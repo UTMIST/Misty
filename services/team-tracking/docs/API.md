@@ -104,7 +104,9 @@ The Discord role picker calls `GET /cms-access/roles` with the authenticated
 `requester_id`, optional `q` for a case-insensitive substring, and `grant=false`
 when revoking. Active directory admins can select roles owned by teams where
 they have a current membership. The lookup returns role IDs, and the write
-endpoint checks authority again when the command runs.
+endpoint checks authority again when the command runs. Both use the UTC calendar
+date. A membership counts from its start date up to, but excluding, its end
+date. An open-ended membership has no cutoff.
 
 To change an assignment, send
 `{"requester_id":"<admin UUID>","person_id":"<editor UUID>","role_id":"engineering-page","grant":true}`.

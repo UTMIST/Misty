@@ -10,7 +10,7 @@ from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
 
 from person_search_contract import check_person_search_contract
-from cms_access_cases import check_cms_access
+from cms_access_cases import check_cms_access, freeze_cms_clock
 from contracts.cms import CmsAccessChange
 from contracts.types import (
     PendingGroupChange,
@@ -23,6 +23,7 @@ from contracts.types import (
     TeamMembershipUpdate,
     TeamUpdate,
 )
+from src.storage import postgres
 from src.storage.errors import UnknownParentTeamError
 from src.storage.postgres import PostgresStorageAdapter
 
@@ -40,8 +41,15 @@ def test_person_search_contract(adapter):
     check_person_search_contract(adapter)
 
 
-def test_cms_access_contract(adapter):
-    check_cms_access(adapter)
+def test_cms_access_contract(clean_db, monkeypatch):
+    today, other_timezone = freeze_cms_clock(monkeypatch, postgres)
+    engine = create_engine(clean_db.url, connect_args={"options": f"-c timezone={other_timezone}"})
+    try:
+        with engine.connect() as conn:
+            assert conn.scalar(text("SELECT CURRENT_DATE")) != today
+        check_cms_access(PostgresStorageAdapter(engine), today)
+    finally:
+        engine.dispose()
 
 
 @pytest.fixture

@@ -1,4 +1,4 @@
-from datetime import date, timedelta
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import pytest
@@ -11,7 +11,15 @@ from contracts.cms import (
 from contracts.types import PersonCreate, PersonUpdate, TeamCreate, TeamMembershipCreate, TeamUpdate
 
 
-def check_cms_access(adapter):
+def freeze_cms_clock(monkeypatch, storage_module):
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(storage_module, "_now", lambda: now)
+    # Choose a timezone whose calendar date is different at this instant.
+    other_timezone = "Etc/GMT+12" if now.hour < 11 else "Pacific/Kiritimati"
+    return now.date(), other_timezone
+
+
+def check_cms_access(adapter, today):
     def create_person(name, access_level="member"):
         return adapter.create_person(
             PersonCreate(
@@ -21,6 +29,7 @@ def check_cms_access(adapter):
         )
 
     def join(person, team, **dates):
+        dates.setdefault("started_at", today)
         return adapter.create_membership(
             TeamMembershipCreate(person_id=person.id, team_id=team.id, **dates), actor="fixture"
         )
@@ -29,18 +38,20 @@ def check_cms_access(adapter):
     admin = create_person("admin", "admin")
     other_admin = create_person("other-admin", "admin")
     future_admin = create_person("future-admin", "admin")
+    expired_admin = create_person("expired-admin", "admin")
     outsider = create_person("outsider", "admin")
     superuser = create_person("superuser", "superuser")
     engineering = adapter.create_team(
         TeamCreate(slug="engineering", label="Engineering"), actor="fixture"
     )
     events = adapter.create_team(TeamCreate(slug="events", label="Events"), actor="fixture")
-    membership = join(admin, engineering)
+    membership = join(admin, engineering, ended_at=today + timedelta(days=1))
     join(editor, engineering)
     join(editor, events)
     join(other_admin, events)
     join(superuser, engineering)
-    join(future_admin, engineering, started_at=date.today() + timedelta(days=1))
+    join(future_admin, engineering, started_at=today + timedelta(days=1))
+    join(expired_admin, engineering, started_at=today - timedelta(days=1), ended_at=today)
     assert adapter.assign_cms_role_owner(
         "engineering-page", "engineering", requester_id=superuser.id, actor="operator"
     )
@@ -50,7 +61,7 @@ def check_cms_access(adapter):
 
     assert adapter.get_cms_access(uuid4()).model_dump() == {"active": False, "roles": []}
     assert adapter.get_cms_access(editor.id).model_dump() == {"active": True, "roles": []}
-    for requester in (editor, outsider, superuser, future_admin):
+    for requester in (editor, outsider, superuser, future_admin, expired_admin):
         assert adapter.list_manageable_cms_roles(requester.id, "", grant=True) == []
         assert adapter.list_manageable_cms_roles(requester.id, "", grant=False) == []
     assert adapter.list_manageable_cms_roles(admin.id, "page", grant=True) == ["engineering-page"]
@@ -61,11 +72,14 @@ def check_cms_access(adapter):
         payload = CmsAccessChange(requester_id=requester.id, person_id=editor.id, role_id=role_id)
         return adapter.change_cms_access(payload, grant=grant, actor="discord-bot")
 
-    for requester in (editor, outsider, superuser, future_admin, other_admin):
+    for requester in (editor, outsider, superuser, future_admin, expired_admin, other_admin):
         with pytest.raises(CmsAccessForbidden):
             change(requester)
     assert change(admin) is True
     assert change(admin) is False
+    for requester in (future_admin, expired_admin):
+        with pytest.raises(CmsAccessForbidden):
+            change(requester, grant=False)
     assert change(other_admin, role_id="events") is True
     assert adapter.get_cms_access(editor.id).roles == ["engineering-page", "events"]
     with pytest.raises(CmsAccessForbidden):
@@ -124,7 +138,7 @@ def check_cms_access(adapter):
     adapter.update_person(editor.id, PersonUpdate(active=True), actor="fixture")
     assert adapter.get_cms_access(editor.id).roles == ["events"]
 
-    adapter.end_membership(membership.id, date.today(), actor="fixture")
+    adapter.end_membership(membership.id, today, actor="fixture")
     assert adapter.list_manageable_cms_roles(admin.id, "", grant=False) == []
     with pytest.raises(CmsAccessForbidden):
         change(admin, grant=False)
