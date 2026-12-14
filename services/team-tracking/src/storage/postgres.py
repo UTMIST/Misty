@@ -9,18 +9,17 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import and_, delete, func, insert, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from contracts.cms import (
-    CMS_MANAGER_ACCESS_LEVELS,
+    WEBSITE_CMS_ROLE_IDS,
     CmsAccess,
     CmsAccessChange,
     CmsAccessForbidden,
     CmsAccessNotFound,
-    CmsRole,
-    CmsRoleCreate,
     CmsRoleExists,
+    WebsiteCmsRoleId,
 )
 from contracts.types import (
     ApiKey,
@@ -64,6 +63,26 @@ from src.storage.schema import (
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _require_cms_superuser(conn: Connection, requester_id: UUID, *, lock: bool) -> None:
+    query = select(people.c.id).where(
+        people.c.id == requester_id, people.c.active.is_(True), people.c.access_level == "superuser"
+    )
+    if lock:
+        query = query.with_for_update(read=True)
+    if conn.scalar(query) is None:
+        raise CmsAccessForbidden("an active Misty superuser is required to provision CMS roles")
+
+
+def _current_team_membership(person_id, team_id):
+    today = _now().date()
+    return select(team_memberships.c.id).where(
+        team_memberships.c.person_id == person_id,
+        team_memberships.c.team_id == team_id,
+        team_memberships.c.started_at <= today,
+        or_(team_memberships.c.ended_at.is_(None), team_memberships.c.ended_at > today),
+    )
 
 
 def _constraint_name(e: IntegrityError) -> str | None:
@@ -215,30 +234,42 @@ class PostgresStorageAdapter:
 
     # --- CMS access ---
 
-    def create_cms_role(self, payload: CmsRoleCreate, *, actor: str) -> CmsRole:
+    def assign_cms_role_owner(
+        self, role_id: WebsiteCmsRoleId, team_slug: str, *, requester_id: UUID, actor: str
+    ) -> bool:
+        owner_query = select(cms_roles.c.team_id).where(cms_roles.c.id == role_id)
         with self._engine.begin() as conn:
-            active = conn.scalar(
-                select(teams.c.active)
-                .where(teams.c.id == payload.team_id)
+            _require_cms_superuser(conn, requester_id, lock=False)
+            # Acquire the role lock before locking any people, as grant/revoke does.
+            existing_owner = conn.scalar(owner_query.with_for_update(key_share=True))
+            new_owner = conn.scalar(
+                select(teams.c.id)
+                .where(teams.c.slug == team_slug, teams.c.active.is_(True))
                 .with_for_update(read=True)
             )
-            if not active:
-                raise ValueError("CMS role must belong to an active team")
-            row = (
-                conn.execute(
+            _require_cms_superuser(conn, requester_id, lock=True)
+            if new_owner is None:
+                raise CmsAccessNotFound("active owning team not found")
+            if existing_owner == new_owner:
+                return False
+            if existing_owner is None:
+                inserted = conn.scalar(
                     pg_insert(cms_roles)
-                    .values(
-                        id=payload.id, team_id=payload.team_id, created_by=actor, updated_by=actor
-                    )
+                    .values(id=role_id, team_id=new_owner, created_by=actor, updated_by=actor)
                     .on_conflict_do_nothing(index_elements=[cms_roles.c.id])
-                    .returning(cms_roles)
+                    .returning(cms_roles.c.id)
                 )
-                .mappings()
-                .one_or_none()
-            )
-            if row is None:
-                raise CmsRoleExists("CMS role already exists")
-            return CmsRole.model_validate(row)
+                if inserted is None:
+                    if conn.scalar(owner_query) == new_owner:
+                        return False
+                    raise CmsRoleExists("CMS role was registered concurrently")
+            else:
+                conn.execute(
+                    update(cms_roles)
+                    .where(cms_roles.c.id == role_id)
+                    .values(team_id=new_owner, updated_by=actor, updated_at=_now())
+                )
+            return True
 
     def list_manageable_cms_roles(
         self, requester_id: UUID, query: str, *, grant: bool
@@ -249,7 +280,9 @@ class PostgresStorageAdapter:
             .join(people, people.c.id == requester_id)
             .where(
                 people.c.active.is_(True),
-                people.c.access_level.in_(CMS_MANAGER_ACCESS_LEVELS),
+                people.c.access_level == "admin",
+                _current_team_membership(requester_id, cms_roles.c.team_id).exists(),
+                cms_roles.c.id.in_(WEBSITE_CMS_ROLE_IDS),
                 func.strpos(cms_roles.c.id, query) > 0,
             )
             .order_by(cms_roles.c.id.collate("C"))
@@ -268,6 +301,7 @@ class PostgresStorageAdapter:
             .where(
                 cms_grants.c.person_id == person_id,
                 cms_grants.c.revoked_at.is_(None),
+                cms_grants.c.role_id.in_(WEBSITE_CMS_ROLE_IDS),
                 teams.c.active.is_(True),
             )
             .subquery()
@@ -285,14 +319,16 @@ class PostgresStorageAdapter:
 
     def change_cms_access(self, payload: CmsAccessChange, *, grant: bool, actor: str) -> bool:
         with self._engine.begin() as conn:
-            active_team = conn.scalar(
-                select(teams.c.active)
-                .join(teams, teams.c.id == cms_roles.c.team_id)
+            team_id = conn.scalar(
+                select(cms_roles.c.team_id)
                 .where(cms_roles.c.id == payload.role_id)
-                .with_for_update(read=True, of=teams)
+                .with_for_update(read=True)
             )
-            if active_team is None:
+            if team_id is None:
                 raise CmsAccessNotFound("CMS role not found")
+            active_team = conn.scalar(
+                select(teams.c.active).where(teams.c.id == team_id).with_for_update(read=True)
+            )
 
             # Lock in a stable order. The target lock serializes grant/revoke,
             # and the requester lock holds active status and rank through commit.
@@ -307,7 +343,11 @@ class PostgresStorageAdapter:
             if (
                 requester is None
                 or not requester.active
-                or requester.access_level not in CMS_MANAGER_ACCESS_LEVELS
+                or requester.access_level != "admin"
+                or conn.scalar(
+                    _current_team_membership(requester.id, team_id).with_for_update(read=True)
+                )
+                is None
             ):
                 raise CmsAccessForbidden("requester cannot manage this CMS role")
 
@@ -527,12 +567,11 @@ class PostgresStorageAdapter:
             "team_id": payload.team_id,
             "role_kind_id": payload.role_kind_id,
             "is_team_admin": payload.is_team_admin,
+            "started_at": payload.started_at or _now().date(),
             "ended_at": payload.ended_at,
             "created_by": actor,
             "updated_by": actor,
         }
-        if payload.started_at is not None:
-            values["started_at"] = payload.started_at
         try:
             with self._engine.begin() as conn:
                 row = conn.execute(

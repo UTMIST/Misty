@@ -207,7 +207,7 @@ class TeamMembershipCreate(BaseModel):
     team_id: UUID
     role_kind_id: str = "member"
     is_team_admin: bool = False
-    started_at: date | None = None  # defaults to today at storage layer
+    started_at: date | None = None  # defaults to the current UTC date in storage
     ended_at: date | None = None
 
 

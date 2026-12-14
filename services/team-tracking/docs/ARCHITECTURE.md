@@ -66,7 +66,7 @@ The Postgres adapter uses **SQLAlchemy Core** — `Table` objects and SQL expres
 
 ## Temporal memberships
 
-`team_memberships` rows are **never hard-deleted**. A membership has `started_at` (defaults to today) and a nullable `ended_at`. When someone leaves a team, `ended_at` is set to a date rather than the row being removed. Consequences:
+`team_memberships` rows are **never hard-deleted**. A membership has `started_at` (defaults to the current UTC date) and a nullable `ended_at`. When someone leaves a team, `ended_at` is set to a date rather than the row being removed. Consequences:
 
 - The full membership history survives leadership transitions — essential for a rotating org.
 - Point-in-time queries work off the main table with no separate audit log: `GET /memberships?...&as_of=2024-12-15` returns rows where `started_at <= as_of AND (ended_at IS NULL OR ended_at > as_of)`.
@@ -337,10 +337,17 @@ UTMIST has titles like "President", "VP Partnerships", "Treasurer". The schema m
 
 ### Website CMS roles
 
-`cms_roles` binds each agreed CMS role ID to an owning team UUID. `cms_grants`
-records editor assignments separately from team membership. Active directory
-admins and superusers can manage any registered role. Editors receive each
-permission through an explicit grant.
+`cms_roles` binds each website collection or global's role ID to an owning
+team UUID. An active superuser can assign an owner via the Discord bot, which
+holds the literal `cms:configure:delegated` scope. Owner transfers preserve
+editor grants and serialize with grant writes so managers are checked against
+the current owner. `cms_grants` records editor assignments separately from team
+membership. Active directory admins with current membership on the owning team
+can grant or revoke the matching CMS role. This check trusts the directory's
+membership records, which directory admins can manage across teams, including
+their own memberships. Changes to an admin's directory membership can therefore
+change which CMS roles they manage. Editors receive each permission through an
+explicit grant.
 Revocation closes the assignment and records the requester alongside the
 attested API-key actor. A partial unique index permits one open grant per
 person and role while retaining history across regrants.

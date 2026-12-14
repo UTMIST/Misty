@@ -5,15 +5,14 @@ from datetime import date, datetime, timezone
 from uuid import UUID, uuid4
 
 from contracts.cms import (
-    CMS_MANAGER_ACCESS_LEVELS,
+    WEBSITE_CMS_ROLE_IDS,
     CmsAccess,
     CmsAccessChange,
     CmsAccessForbidden,
     CmsAccessNotFound,
     CmsGrant,
     CmsRole,
-    CmsRoleCreate,
-    CmsRoleExists,
+    WebsiteCmsRoleId,
 )
 from contracts.types import (
     ApiKey,
@@ -107,40 +106,61 @@ class InMemoryStorageAdapter:
 
     # --- CMS access ---
 
-    def create_cms_role(self, payload: CmsRoleCreate, *, actor: str) -> CmsRole:
+    def _require_cms_superuser(self, requester_id: UUID) -> None:
+        requester = self._people.get(requester_id)
+        if requester is None or not requester.active or requester.access_level != "superuser":
+            raise CmsAccessForbidden("an active Misty superuser is required to provision CMS roles")
+
+    def _add_cms_role(self, role_id: str, team_id: UUID, actor: str) -> CmsRole:
+        now = _now()
+        role = CmsRole(
+            id=role_id,
+            team_id=team_id,
+            created_at=now,
+            updated_at=now,
+            created_by=actor,
+            updated_by=actor,
+        )
+        self._cms_roles[role.id] = role
+        return role
+
+    def assign_cms_role_owner(
+        self, role_id: WebsiteCmsRoleId, team_slug: str, *, requester_id: UUID, actor: str
+    ) -> bool:
         with self._cms_lock:
-            team = self._teams.get(payload.team_id)
+            self._require_cms_superuser(requester_id)
+            team = self.get_team_by_slug(team_slug)
             if team is None or not team.active:
-                raise ValueError("CMS role must belong to an active team")
-            if payload.id in self._cms_roles:
-                raise CmsRoleExists("CMS role already exists")
-            now = _now()
-            role = CmsRole(
-                id=payload.id,
-                team_id=payload.team_id,
-                created_at=now,
-                updated_at=now,
-                created_by=actor,
-                updated_by=actor,
-            )
-            self._cms_roles[role.id] = role
-            return role
+                raise CmsAccessNotFound("active owning team not found")
+            role = self._cms_roles.get(role_id)
+            if role is None:
+                self._add_cms_role(role_id, team.id, actor)
+            elif role.team_id == team.id:
+                return False
+            else:
+                self._cms_roles[role_id] = role.model_copy(
+                    update={"team_id": team.id, "updated_by": actor, "updated_at": _now()}
+                )
+            return True
 
     def list_manageable_cms_roles(
         self, requester_id: UUID, query: str, *, grant: bool
     ) -> list[str]:
         with self._cms_lock:
             requester = self._people.get(requester_id)
-            if (
-                requester is None
-                or not requester.active
-                or requester.access_level not in CMS_MANAGER_ACCESS_LEVELS
-            ):
+            if requester is None or not requester.active or requester.access_level != "admin":
                 return []
+            team_ids = {
+                member.team_id
+                for member in self.list_memberships(person_id=requester_id, as_of=_now().date())
+            }
             return sorted(
                 role.id
                 for role in self._cms_roles.values()
-                if query in role.id and (not grant or self._teams[role.team_id].active)
+                if role.id in WEBSITE_CMS_ROLE_IDS
+                and role.team_id in team_ids
+                and query in role.id
+                and (not grant or self._teams[role.team_id].active)
             )[:25]
 
     def get_cms_access(self, person_id: UUID) -> CmsAccess:
@@ -153,6 +173,7 @@ class InMemoryStorageAdapter:
                 for grant in self._cms_grants.values()
                 if grant.person_id == person_id
                 and grant.revoked_at is None
+                and grant.role_id in WEBSITE_CMS_ROLE_IDS
                 and self._teams[self._cms_roles[grant.role_id].team_id].active
             )
             return CmsAccess(active=True, roles=roles)
@@ -167,7 +188,10 @@ class InMemoryStorageAdapter:
             if (
                 requester is None
                 or not requester.active
-                or requester.access_level not in CMS_MANAGER_ACCESS_LEVELS
+                or requester.access_level != "admin"
+                or not self.list_memberships(
+                    team_id=role.team_id, person_id=requester.id, as_of=_now().date()
+                )
             ):
                 raise CmsAccessForbidden("requester cannot manage this CMS role")
             person = self._people.get(payload.person_id)
@@ -366,7 +390,8 @@ class InMemoryStorageAdapter:
             raise ValueError(f"team_id not found: {payload.team_id}")
         if payload.role_kind_id not in self._role_kinds:
             raise ValueError(f"role_kind_id not found: {payload.role_kind_id}")
-        new_start = payload.started_at or date.today()
+        now = _now()
+        new_start = payload.started_at or now.date()
         new_end = payload.ended_at
         for existing in self._memberships.values():
             if existing.person_id != payload.person_id or existing.team_id != payload.team_id:
@@ -375,14 +400,13 @@ class InMemoryStorageAdapter:
                 raise ValueError(
                     "membership overlaps an existing active membership for this person and team"
                 )
-        now = _now()
         m = TeamMembership(
             id=uuid4(),
             person_id=payload.person_id,
             team_id=payload.team_id,
             role_kind_id=payload.role_kind_id,
             is_team_admin=payload.is_team_admin,
-            started_at=payload.started_at or date.today(),
+            started_at=new_start,
             ended_at=payload.ended_at,
             created_at=now,
             updated_at=now,

@@ -38,7 +38,7 @@ Each endpoint requires a specific scope. A key only reaches an endpoint if its s
 | Providers | `providers:read` |
 | Identifiers | `identifiers:read`, `identifiers:write` |
 | Channels | `channels:read`, `channels:write` |
-| CMS access | `cms:read`, `cms:write`, `cms:configure` |
+| CMS access | `cms:read`, `cms:write`, `cms:configure:delegated` |
 | Dev-only | `dev:spoof` — legacy marker; refused against `TT_ENV=production` at both issuance and request time |
 | Wildcard | `admin` — grants every scope, but does NOT satisfy the `dev:spoof` guard |
 
@@ -87,28 +87,34 @@ Error responses always include a `detail` field in the JSON body describing the 
 | Operation | Scope | Result |
 |---|---|---|
 | `GET /cms-access/roles` | `cms:read` | `200` with up to 25 manageable role IDs |
-| `POST /cms-access/roles` | `cms:configure` | `201` with the registered role and audit fields |
+| `GET /cms-access/role-options` | `cms:configure:delegated` and an attested superuser | `200` with every supported website role ID |
+| `PUT /cms-access/roles/{role_id}/owner` | `cms:configure:delegated` and an attested superuser | `200` with `{"changed":true}` or `{"changed":false}` |
 | `PATCH /cms-access/assignments` | `cms:write` | `200` with `{"changed":true}` or `{"changed":false}` |
 | `GET /cms-access/people/{person_id}` | `cms:read` | `200` with `{"active":true,"roles":["engineering-page"]}` |
 
-To register a role, send `{"id":"engineering-page","team_id":"<team UUID>"}`.
-Role IDs are lowercase letters and digits separated by hyphens, up to 64
-characters. A missing or retired team returns `400`. A duplicate role ID
-returns `409`. Coordinate the ID and its CMS meaning with the website backend.
+The Discord bot uses the two delegated endpoints and supplies the linked
+requester's Misty UUID in `X-On-Behalf-Of`. This requires the literal
+`cms:configure:delegated` scope on an issued key and an active superuser. Send
+`{"team_slug":"engineering"}` to the owner endpoint to register or transfer
+a role. A missing or inactive team returns `404`. Repeating an assignment to
+its current owner returns `changed:false`. A transfer changes who can manage
+the role's grants and preserves existing editor grants.
 
 The Discord role picker calls `GET /cms-access/roles` with the authenticated
 `requester_id`, optional `q` for a case-insensitive substring, and `grant=false`
-when revoking. Active directory admins and superusers can select every active
-team's roles for grants and all registered roles for revocation. The lookup
-returns role IDs only, and the write endpoint checks authority again when the
-command runs.
+when revoking. Active directory admins can select roles owned by teams where
+they have a current membership. The lookup returns role IDs, and the write
+endpoint checks authority again when the command runs. Both use the UTC calendar
+date. A membership counts from its start date up to, but excluding, its end
+date. An open-ended membership has no cutoff.
 
 To change an assignment, send
 `{"requester_id":"<admin UUID>","person_id":"<editor UUID>","role_id":"engineering-page","grant":true}`.
 Use `grant:false` to revoke. Only a trusted service that authenticates the human
 requester may hold `cms:write`. Misty's Discord bot supplies `requester_id` from
 its authenticated principal. At write time, team-tracking requires the
-requester to be active with `people.access_level` set to `admin` or `superuser`.
+requester to be active with `people.access_level` set to `admin` and a current
+membership on the role's owning team.
 An unauthorized requester gets `403`. An unknown role or target gets `404`.
 New grants also require an active target and owning team. Authorized requesters
 can revoke grants for retired teams or people. Repeating a change when access
@@ -1031,7 +1037,7 @@ Create a new membership. **Scope:** `memberships:write`.
 | `team_id` | UUID | yes | FK → teams.id; must exist |
 | `role_kind_id` | string | no | FK → role_kinds.id; defaults to `"member"` |
 | `is_team_admin` | boolean | no | Default `false` |
-| `started_at` | date | no | ISO 8601 date (e.g. `"2026-01-15"`); defaults to today at storage layer |
+| `started_at` | date | no | ISO 8601 date (e.g. `"2026-01-15"`). Defaults to the current UTC date. |
 | `ended_at` | date | no | ISO 8601 date; exclusive upper bound; null = no end date |
 
 **Response:** `TeamMembership` object, HTTP 201.

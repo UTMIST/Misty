@@ -6,7 +6,7 @@ every run is idempotent and retrying is just running it again.
 """
 
 import threading
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from uuid import UUID
 
 from fastapi import BackgroundTasks
@@ -38,7 +38,8 @@ def desired_members(storage: StorageAdapter, team_id: UUID) -> dict[str, dict[UU
     if team is None or not team.active:
         return {}
     owners: dict[str, dict[UUID, str]] = {}
-    for m in storage.list_memberships(team_id=team_id, as_of=date.today()):
+    today = datetime.now(timezone.utc).date()
+    for m in storage.list_memberships(team_id=team_id, as_of=today):
         person = storage.get_person(m.person_id)
         if person is not None and person.active:
             for email in person_emails(storage, person):
@@ -316,7 +317,8 @@ def sync_team(
 
 
 def current_team_ids(storage: StorageAdapter, person_id: UUID) -> set[UUID]:
-    return {m.team_id for m in storage.list_memberships(person_id=person_id, as_of=date.today())}
+    today = datetime.now(timezone.utc).date()
+    return {m.team_id for m in storage.list_memberships(person_id=person_id, as_of=today)}
 
 
 def schedule_sync(

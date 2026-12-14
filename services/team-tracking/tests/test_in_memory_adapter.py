@@ -97,7 +97,7 @@ def test_membership_create_defaults(adapter):
         actor="test",
     )
     assert m.role_kind_id == "member"
-    assert m.started_at == date.today()
+    assert m.started_at == m.created_at.date()
     assert m.ended_at is None
     assert m.is_team_admin is False
 

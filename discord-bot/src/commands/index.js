@@ -11,6 +11,7 @@ import myTeams from './my-teams.js';
 import doc from './doc.js';
 import channelAccess from './channel-access.js';
 import cmsAccess from './cms-access.js';
+import cmsAssignTeam from './cms-assign-team.js';
 import help from './help.js';
 import record from './record.js';
 import qna from './qna.js';
@@ -34,6 +35,7 @@ export const commands = new Map([
   [doc.name, doc],
   [channelAccess.name, channelAccess],
   [cmsAccess.name, cmsAccess],
+  [cmsAssignTeam.name, cmsAssignTeam],
   [help.name, help],
   [record.name, record],
   [qna.name, qna],
