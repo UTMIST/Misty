@@ -1,5 +1,6 @@
+import time
 from collections.abc import Iterator
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import pytest
 from sqlalchemy import create_engine, text
@@ -7,6 +8,28 @@ from sqlalchemy.engine import Engine
 
 from contracts.types import Provider, RoleKind
 from src.config import get_settings
+from src.storage import in_memory
+
+
+def freeze_membership_clock(monkeypatch, storage_module):
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(storage_module, "_now", lambda: now)
+    # Pick a timezone whose calendar date differs from UTC throughout the test.
+    other_timezone = "Etc/GMT+12" if now.hour < 11 else "Pacific/Kiritimati"
+    return now.date(), other_timezone
+
+
+@pytest.fixture
+def utc_membership_date(monkeypatch):
+    today, other_timezone = freeze_membership_clock(monkeypatch, in_memory)
+    try:
+        with monkeypatch.context() as process:
+            process.setenv("TZ", other_timezone)
+            time.tzset()
+            assert date.today() != today
+            yield today
+    finally:
+        time.tzset()
 
 
 @pytest.fixture(autouse=True)

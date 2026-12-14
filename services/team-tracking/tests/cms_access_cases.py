@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from uuid import uuid4
 
 import pytest
@@ -11,14 +11,6 @@ from contracts.cms import (
 from contracts.types import PersonCreate, PersonUpdate, TeamCreate, TeamMembershipCreate, TeamUpdate
 
 
-def freeze_cms_clock(monkeypatch, storage_module):
-    now = datetime.now(timezone.utc)
-    monkeypatch.setattr(storage_module, "_now", lambda: now)
-    # Choose a timezone whose calendar date is different at this instant.
-    other_timezone = "Etc/GMT+12" if now.hour < 11 else "Pacific/Kiritimati"
-    return now.date(), other_timezone
-
-
 def check_cms_access(adapter, today):
     def create_person(name, access_level="member"):
         return adapter.create_person(
@@ -29,7 +21,6 @@ def check_cms_access(adapter, today):
         )
 
     def join(person, team, **dates):
-        dates.setdefault("started_at", today)
         return adapter.create_membership(
             TeamMembershipCreate(person_id=person.id, team_id=team.id, **dates), actor="fixture"
         )
@@ -46,6 +37,7 @@ def check_cms_access(adapter, today):
     )
     events = adapter.create_team(TeamCreate(slug="events", label="Events"), actor="fixture")
     membership = join(admin, engineering, ended_at=today + timedelta(days=1))
+    assert membership.started_at == today
     join(editor, engineering)
     join(editor, events)
     join(other_admin, events)

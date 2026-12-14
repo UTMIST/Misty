@@ -390,7 +390,8 @@ class InMemoryStorageAdapter:
             raise ValueError(f"team_id not found: {payload.team_id}")
         if payload.role_kind_id not in self._role_kinds:
             raise ValueError(f"role_kind_id not found: {payload.role_kind_id}")
-        new_start = payload.started_at or date.today()
+        now = _now()
+        new_start = payload.started_at or now.date()
         new_end = payload.ended_at
         for existing in self._memberships.values():
             if existing.person_id != payload.person_id or existing.team_id != payload.team_id:
@@ -399,14 +400,13 @@ class InMemoryStorageAdapter:
                 raise ValueError(
                     "membership overlaps an existing active membership for this person and team"
                 )
-        now = _now()
         m = TeamMembership(
             id=uuid4(),
             person_id=payload.person_id,
             team_id=payload.team_id,
             role_kind_id=payload.role_kind_id,
             is_team_admin=payload.is_team_admin,
-            started_at=payload.started_at or date.today(),
+            started_at=new_start,
             ended_at=payload.ended_at,
             created_at=now,
             updated_at=now,

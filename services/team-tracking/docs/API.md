@@ -1037,7 +1037,7 @@ Create a new membership. **Scope:** `memberships:write`.
 | `team_id` | UUID | yes | FK → teams.id; must exist |
 | `role_kind_id` | string | no | FK → role_kinds.id; defaults to `"member"` |
 | `is_team_admin` | boolean | no | Default `false` |
-| `started_at` | date | no | ISO 8601 date (e.g. `"2026-01-15"`); defaults to today at storage layer |
+| `started_at` | date | no | ISO 8601 date (e.g. `"2026-01-15"`). Defaults to the current UTC date. |
 | `ended_at` | date | no | ISO 8601 date; exclusive upper bound; null = no end date |
 
 **Response:** `TeamMembership` object, HTTP 201.

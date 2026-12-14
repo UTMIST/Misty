@@ -66,7 +66,7 @@ The Postgres adapter uses **SQLAlchemy Core** — `Table` objects and SQL expres
 
 ## Temporal memberships
 
-`team_memberships` rows are **never hard-deleted**. A membership has `started_at` (defaults to today) and a nullable `ended_at`. When someone leaves a team, `ended_at` is set to a date rather than the row being removed. Consequences:
+`team_memberships` rows are **never hard-deleted**. A membership has `started_at` (defaults to the current UTC date) and a nullable `ended_at`. When someone leaves a team, `ended_at` is set to a date rather than the row being removed. Consequences:
 
 - The full membership history survives leadership transitions — essential for a rotating org.
 - Point-in-time queries work off the main table with no separate audit log: `GET /memberships?...&as_of=2024-12-15` returns rows where `started_at <= as_of AND (ended_at IS NULL OR ended_at > as_of)`.

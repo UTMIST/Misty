@@ -567,12 +567,11 @@ class PostgresStorageAdapter:
             "team_id": payload.team_id,
             "role_kind_id": payload.role_kind_id,
             "is_team_admin": payload.is_team_admin,
+            "started_at": payload.started_at or _now().date(),
             "ended_at": payload.ended_at,
             "created_by": actor,
             "updated_by": actor,
         }
-        if payload.started_at is not None:
-            values["started_at"] = payload.started_at
         try:
             with self._engine.begin() as conn:
                 row = conn.execute(

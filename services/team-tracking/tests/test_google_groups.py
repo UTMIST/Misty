@@ -15,7 +15,12 @@ from contracts.types import PersonCreate, PersonUpdate, TeamCreate, TeamMembersh
 from src.api.app import create_app
 from src.api.deps import get_group_provider, get_storage
 from src.config import Settings, verify_production_secrets
-from src.google_groups import sync_team, synced_groups_containing, synced_team_for_group
+from src.google_groups import (
+    current_team_ids,
+    sync_team,
+    synced_groups_containing,
+    synced_team_for_group,
+)
 from src.providers.google_groups import GoogleGroupsProvider
 from src.storage.in_memory import InMemoryStorageAdapter
 
@@ -103,15 +108,16 @@ def _emails(groups, state):
 # --- Reconciler ---
 
 
-def test_creates_group_and_adds_primary_and_verified_emails(storage, groups):
+def test_creates_group_and_adds_primary_and_verified_emails(storage, groups, utc_membership_date):
     team = _team(storage)
-    ada = _member(storage, team, "ada@gmail.com")
+    ada = _member(storage, team, "ada@gmail.com", ended_at=utc_membership_date + timedelta(days=1))
     storage.add_person_email(ada.id, "Ada@Alumni.ca", actor="t")
 
     state = sync_team(storage, groups, team.id, actor="tester")
 
     assert state.status == "synced"
     assert state.group_email == "ml@utmist.example"
+    assert current_team_ids(storage, ada.id) == {team.id}
     assert state.last_synced_at is not None and state.updated_by == "tester"
     assert _emails(groups, state) == {"ada@gmail.com", "ada@alumni.ca"}
     assert storage.get_team_google_group(team.id) == state
@@ -140,7 +146,7 @@ def test_removes_ended_inactive_and_future_members_but_not_owners(storage, group
     }
 
     (m,) = storage.list_memberships(person_id=leaves.id)
-    storage.end_membership(m.id, date.today(), actor="t")
+    storage.end_membership(m.id, m.started_at, actor="t")
     storage.update_person(retired.id, PersonUpdate(active=False), actor="t")
     state = sync_team(storage, groups, team.id, actor="t")
 
@@ -191,7 +197,7 @@ def test_failing_addition_does_not_block_revocation(storage, groups):
     leaves = _member(storage, team, "leaves@gmail.com")
     state = sync_team(storage, groups, team.id, actor="t")
     (m,) = storage.list_memberships(person_id=leaves.id)
-    storage.end_membership(m.id, date.today(), actor="t")
+    storage.end_membership(m.id, m.started_at, actor="t")
     _member(storage, team, "rejected@gmail.com")
 
     real_add = groups.add_member
@@ -311,7 +317,7 @@ def test_api_writes_keep_the_group_in_sync(client, groups):
     client.patch(f"/people/{person['id']}", json={"primary_email": "ada@new.ca"}, headers=AUTH)
     assert set(groups.members[name]) == {"ada@new.ca", "ada@alumni.ca"}
 
-    client.post(f"/memberships/{m['id']}/end", json={"ended_at": str(date.today())}, headers=AUTH)
+    client.post(f"/memberships/{m['id']}/end", json={"ended_at": m["started_at"]}, headers=AUTH)
     assert groups.members[name] == {}
 
     listed = client.get("/teams/google-groups", headers=AUTH)
@@ -607,7 +613,7 @@ def test_unfinished_removal_is_not_reported_as_synced(storage):
     assert ok.status == "synced"
 
     (m,) = storage.list_memberships(person_id=leaves.id)
-    storage.end_membership(m.id, date.today(), actor="t")
+    storage.end_membership(m.id, m.started_at, actor="t")
     member = {
         "name": "m/1",
         "preferredMemberKey": {"id": "leaves@x"},
@@ -637,7 +643,7 @@ def test_pending_add_survives_retries_and_is_revoked_when_it_finishes(storage, r
 
     if revoke == "membership":
         (m,) = storage.list_memberships(person_id=person.id)
-        storage.end_membership(m.id, date.today(), actor="t")
+        storage.end_membership(m.id, m.started_at, actor="t")
     elif revoke == "person":
         storage.update_person(person.id, PersonUpdate(active=False), actor="t")
     else:
@@ -1410,7 +1416,7 @@ def test_partial_roster_revalidates_before_person_read(storage, groups, rejected
     state, confirmed, _ = rejected_primary
     if change == "left":
         (membership,) = storage.list_memberships(person_id=confirmed.id)
-        storage.end_membership(membership.id, date.today(), actor="test")
+        storage.end_membership(membership.id, membership.started_at, actor="test")
     elif change == "inactive":
         confirmed = storage.update_person(confirmed.id, PersonUpdate(active=False), actor="test")
     elif change == "retired":

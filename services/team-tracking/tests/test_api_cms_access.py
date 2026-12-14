@@ -1,29 +1,19 @@
-import time
-from datetime import date
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
-from cms_access_cases import check_cms_access, freeze_cms_clock
+from cms_access_cases import check_cms_access
 from conftest import build_seed_role_kinds
 from contracts.types import PersonCreate, PersonUpdate, TeamCreate, TeamMembershipCreate
 from src.api.app import create_app
 from src.api.deps import get_storage
 from src.api.hashing import generate_key
-from src.storage import in_memory
 from src.storage.in_memory import InMemoryStorageAdapter
 
 
-def test_cms_access_contract(monkeypatch):
-    today, other_timezone = freeze_cms_clock(monkeypatch, in_memory)
-    try:
-        with monkeypatch.context() as process:
-            process.setenv("TZ", other_timezone)
-            time.tzset()
-            assert date.today() != today
-            check_cms_access(InMemoryStorageAdapter(seed_role_kinds=build_seed_role_kinds()), today)
-    finally:
-        time.tzset()
+def test_cms_access_contract(utc_membership_date):
+    adapter = InMemoryStorageAdapter(seed_role_kinds=build_seed_role_kinds())
+    check_cms_access(adapter, utc_membership_date)
 
 
 def test_cms_access_scopes_and_writes():

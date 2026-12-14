@@ -10,7 +10,8 @@ from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
 
 from person_search_contract import check_person_search_contract
-from cms_access_cases import check_cms_access, freeze_cms_clock
+from cms_access_cases import check_cms_access
+from conftest import freeze_membership_clock
 from contracts.cms import CmsAccessChange
 from contracts.types import (
     PendingGroupChange,
@@ -42,7 +43,7 @@ def test_person_search_contract(adapter):
 
 
 def test_cms_access_contract(clean_db, monkeypatch):
-    today, other_timezone = freeze_cms_clock(monkeypatch, postgres)
+    today, other_timezone = freeze_membership_clock(monkeypatch, postgres)
     engine = create_engine(clean_db.url, connect_args={"options": f"-c timezone={other_timezone}"})
     try:
         with engine.connect() as conn:
@@ -885,7 +886,7 @@ def test_pg_pending_add_survives_a_new_adapter_and_provider(clean_db):
     engine = create_engine(clean_db.url, future=True)
     try:
         fresh = PostgresStorageAdapter(engine)
-        fresh.end_membership(membership.id, date.today(), actor="api")
+        fresh.end_membership(membership.id, membership.started_at, actor="api")
         provider, _ = _provider(FakeResponse(200, {}))
         waiting = sync_team(fresh, provider, team.id, actor="api")
         assert waiting.status == "failed" and waiting.pending_changes == pending.pending_changes
@@ -943,7 +944,7 @@ def test_pg_stale_sync_in_another_process_cannot_readd_a_revoked_member(clean_db
     )
     stale.start()
     assert groups.paused.wait(10)
-    api.end_membership(m.id, date.today(), actor="t")
+    api.end_membership(m.id, m.started_at, actor="t")
     fresh = threading.Thread(
         target=google_groups.sync_team, args=(api, groups, team.id), kwargs={"actor": "api"}
     )
