@@ -116,8 +116,8 @@ Discord server, choose a collection, and select its active owning team. The
 same command transfers an existing role to a new team. The new team's eligible
 admins take over grant management and existing editor grants carry over.
 
-Active directory admins with current membership on the owning team grant access
-to editors through Discord after role registration.
+After registration, active superusers can grant or revoke editor access across
+all teams through Discord. Active directory admins can do so for their current teams.
 The bot directory key needs `cms:read`
 for the grant picker, `cms:write` for grants and revocations, and the literal
 `cms:configure:delegated` scope for `/cms-assign-team`. The gateway

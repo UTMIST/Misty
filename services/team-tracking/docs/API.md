@@ -102,7 +102,8 @@ the role's grants and preserves existing editor grants.
 
 The Discord role picker calls `GET /cms-access/roles` with the authenticated
 `requester_id`, optional `q` for a case-insensitive substring, and `grant=false`
-when revoking. Active directory admins can select roles owned by teams where
+when revoking. Active superusers can select roles across all teams.
+Active directory admins can select roles owned by teams where
 they have a current membership. The lookup returns role IDs, and the write
 endpoint checks authority again when the command runs. Both use the UTC calendar
 date. A membership counts from its start date up to, but excluding, its end
@@ -113,7 +114,7 @@ To change an assignment, send
 Use `grant:false` to revoke. Only a trusted service that authenticates the human
 requester may hold `cms:write`. Misty's Discord bot supplies `requester_id` from
 its authenticated principal. At write time, team-tracking requires the
-requester to be active with `people.access_level` set to `admin` and a current
+requester to be an active superuser or an active directory admin with current
 membership on the role's owning team.
 An unauthorized requester gets `403`. An unknown role or target gets `404`.
 New grants also require an active target and owning team. Authorized requesters

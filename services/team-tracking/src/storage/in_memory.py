@@ -148,7 +148,11 @@ class InMemoryStorageAdapter:
     ) -> list[str]:
         with self._cms_lock:
             requester = self._people.get(requester_id)
-            if requester is None or not requester.active or requester.access_level != "admin":
+            if (
+                requester is None
+                or not requester.active
+                or requester.access_level not in ("admin", "superuser")
+            ):
                 return []
             team_ids = {
                 member.team_id
@@ -158,7 +162,7 @@ class InMemoryStorageAdapter:
                 role.id
                 for role in self._cms_roles.values()
                 if role.id in WEBSITE_CMS_ROLE_IDS
-                and role.team_id in team_ids
+                and (requester.access_level == "superuser" or role.team_id in team_ids)
                 and query in role.id
                 and (not grant or self._teams[role.team_id].active)
             )[:25]
@@ -188,9 +192,12 @@ class InMemoryStorageAdapter:
             if (
                 requester is None
                 or not requester.active
-                or requester.access_level != "admin"
-                or not self.list_memberships(
-                    team_id=role.team_id, person_id=requester.id, as_of=_now().date()
+                or requester.access_level not in ("admin", "superuser")
+                or (
+                    requester.access_level == "admin"
+                    and not self.list_memberships(
+                        team_id=role.team_id, person_id=requester.id, as_of=_now().date()
+                    )
                 )
             ):
                 raise CmsAccessForbidden("requester cannot manage this CMS role")
