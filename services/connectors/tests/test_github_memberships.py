@@ -153,6 +153,39 @@ def test_pagination_roles_pending_stale_guard_and_numeric_identity(monkeypatch):
     assert github.mutations == [("DELETE", TEAM + "/memberships/user-2")]
 
 
+@pytest.mark.parametrize("member_count", [250, 251])
+def test_membership_snapshot_at_pagination_limit(monkeypatch, member_count):
+    github = GitHub()
+    pages = []
+
+    def handle(request):
+        if request.url.path != TEAM + "/members" or request.url.params["role"] != "all":
+            return github.handle(request)
+        page = int(request.url.params["page"])
+        per_page = int(request.url.params["per_page"])
+        pages.append(page)
+        headers = {}
+        if page * per_page < member_count:
+            headers["Link"] = f'<{request.url.copy_set_param("page", page + 1)}>; rel="next"'
+        rows = [
+            {"id": member_id, "login": f"user-{member_id}"}
+            for member_id in range(
+                (page - 1) * per_page + 1, min(page * per_page, member_count) + 1
+            )
+        ]
+        return httpx.Response(200, json=rows, headers=headers)
+
+    provider = make_provider(handle)
+    monkeypatch.setattr(provider, "_get_token", lambda **_: "test")
+    if member_count == 250:
+        snapshot = provider.snapshot(77, organization_id=123)
+        assert [member.github_id for member in snapshot.members] == list(range(1, 251))
+    else:
+        with pytest.raises(GitHubTeamError, match="^pagination_limit$"):
+            provider.snapshot(77, organization_id=123)
+    assert pages == [1, 2, 3, 4, 5]
+
+
 def test_partial_pagination_and_rate_limits_never_mutate(monkeypatch):
     github = GitHub()
     provider = make_provider(github.handle)

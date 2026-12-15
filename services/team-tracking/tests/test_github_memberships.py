@@ -1,5 +1,5 @@
 import hashlib
-from datetime import date, timedelta
+from datetime import datetime, time, timedelta, timezone
 from uuid import uuid4
 
 import pytest
@@ -15,6 +15,7 @@ from contracts.types import (
     TeamMembershipCreate,
     TeamUpdate,
 )
+from src import github_memberships
 from src.api.app import create_app
 from src.api.deps import get_github_memberships, get_storage
 from src.api.hashing import generate_key
@@ -93,7 +94,9 @@ def add_directory_member(storage, team, fixture_id, linked=True):
     )
     membership = storage.create_membership(
         TeamMembershipCreate(
-            team_id=team.id, person_id=person.id, started_at=date.today() - timedelta(days=1)
+            team_id=team.id,
+            person_id=person.id,
+            started_at=datetime.now(timezone.utc).date() - timedelta(days=1),
         ),
         actor="test",
     )
@@ -120,6 +123,25 @@ def store():
     return InMemoryStorageAdapter(
         seed_providers=build_seed_providers(), seed_role_kinds=build_seed_role_kinds()
     )
+
+
+@pytest.mark.parametrize("utc_membership_date", [True], indirect=True)
+def test_membership_preview_and_authorize_use_utc_date(store, utc_membership_date, monkeypatch):
+    now = datetime.combine(utc_membership_date, time(23, 30), tzinfo=timezone.utc)
+    monkeypatch.setattr(github_memberships, "_utcnow", lambda: now)
+    team = setup_team(store)
+    person, membership = add_directory_member(store, team, 11)
+    store.end_membership(membership.id, utc_membership_date + timedelta(days=1), actor="test")
+    sync = GitHubMembershipSync(store, Provider())
+
+    preview = sync.preview(team.id)
+    assert preview.complete and preview.removals == []
+    assert sync.authorize(team.id, person.id).github_id == 11
+
+    now += timedelta(minutes=30)
+    assert [member.github_id for member in sync.preview(team.id).removals] == [11]
+    with pytest.raises(MembershipConflict, match="current_linked_membership_required"):
+        sync.authorize(team.id, person.id)
 
 
 def check_membership_reconciliation(store):
@@ -163,7 +185,7 @@ def check_membership_reconciliation(store):
 
     authorization = sync.authorize(team.id, person.id)
     assert authorization.github_id == 13
-    store.end_membership(membership.id, date.today(), actor="test")
+    store.end_membership(membership.id, datetime.now(timezone.utc).date(), actor="test")
     with pytest.raises(MembershipConflict, match="current_linked_membership_required"):
         sync.authorize(team.id, person.id)
     assert 13 in provider.members

@@ -126,7 +126,7 @@ class GitHubMembershipsProvider(GitHubTeamsProvider):
             if not isinstance(data, list) or len(data) > PAGE_SIZE:
                 raise GitHubTeamError("invalid_provider_response")
             rows.extend(data)
-            if not has_next and len(data) < PAGE_SIZE:
+            if not has_next:
                 return rows
         raise GitHubTeamError("pagination_limit")
 

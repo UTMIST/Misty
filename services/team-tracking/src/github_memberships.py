@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from time import monotonic
 
 from contracts.github import GitHubProviderError, GitHubTeamMapping
@@ -85,7 +85,7 @@ class GitHubMembershipSync:
 
     def _roster(self, team_id):
         roster = self.storage.github_membership_roster(
-            team_id, as_of=date.today(), limit=MAX_ROSTER + 1
+            team_id, as_of=_utcnow().date(), limit=MAX_ROSTER + 1
         )
         if len(roster) > MAX_ROSTER:
             raise GitHubProviderError("directory_roster_limit")
@@ -234,7 +234,7 @@ class GitHubMembershipSync:
 
         def current_member():
             rows = self.storage.github_membership_roster(
-                team_id, as_of=date.today(), person_id=person_id, limit=1
+                team_id, as_of=_utcnow().date(), person_id=person_id, limit=1
             )
             return rows[0] if rows else None
 

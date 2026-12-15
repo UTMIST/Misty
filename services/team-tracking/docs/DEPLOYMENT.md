@@ -471,8 +471,9 @@ wait for it to finish and retry. For a connector credential outage or broad
 incident, also disable the cron or revoke its connector write scope. An
 in-flight GitHub request can still take effect. Inspect the current preview
 after service recovery and renew approval before resuming a paused team. To
-roll back the service, disable the runner first. Downgrading 017 discards
-approval and run history, so a future upgrade requires fresh review. Local
+roll back the service, disable the runner first. The `018 → 017` rollback
+(`uv run alembic downgrade 017`) discards membership sync approval and run
+history, so a future upgrade requires fresh review. Local
 eligibility stays tied to active membership and current verified links while
 the runner is paused or the provider is unavailable.
 
