@@ -101,17 +101,31 @@ TT_DATABASE_URL="<team-tracking Neon branch>" \
 | `identifiers:write` | POST / PATCH / DELETE /people/{id}/identifiers[/{provider}] |
 | `channels:read` | GET /channels/{guild_id}/{channel_id}/teams |
 | `channels:write` | PUT / DELETE /channels/{guild_id}/{channel_id}/teams, POST .../teams/append |
+| `recruitment:read` | Read current department grants through the gateway |
+| `recruitment:write:delegated` | Trusted Discord bot attests a superuser for grant changes |
 | `cms:read` | GET /cms-access/roles, GET /cms-access/people/{person_id} |
 | `cms:write` | PATCH /cms-access/assignments (trusted Discord bot) |
 | `cms:configure:delegated` | Trusted Discord bot attests a linked superuser for CMS owner assignment |
 | `dev:spoof` | Legacy marker with no directory permissions. Refused when `TT_ENV=production`. |
 | `admin` | Wildcard — grants every scope. Use only for trusted operators / migrations. |
 
+### Recruitment permissions
+
+Apply migration **018** before enabling MISTMatch staff access. It starts with
+no grants. Give the gateway directory key `recruitment:read` and the Discord
+bot key `recruitment:write:delegated`. Use the website's
+`recruitment_departments.id` from the same environment for each assignment.
+Misty stores opaque UUIDs. The website owns their meaning. A superuser can use
+`/recruitment-access grant` or `/recruitment-access revoke` for each member,
+department and permission. Check both access and revocation via the
+[gateway](../../gateway/docs/API.md#website-recruitment-access) before rollout.
+Downgrading 018 removes these grants. Export them first if they must survive.
+
 ### Provision website CMS roles
 
 Apply directory migration **017**. It starts with an empty role registry and
-grant table. Every CMS role ID maps to one editable website collection or
-global. A Misty superuser can run `/cms-assign-team` in the target environment's
+grant table. The website uses the `analytics` role for its analytics dashboard.
+Other roles map to an editable website collection or global. A Misty superuser can run `/cms-assign-team` in the target environment's
 Discord server, choose a collection, and select its active owning team. The
 same command transfers an existing role to a new team. The new team's eligible
 admins take over grant management and existing editor grants carry over.

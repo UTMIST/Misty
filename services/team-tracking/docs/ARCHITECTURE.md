@@ -393,3 +393,13 @@ See [the identity/OAuth contract and operations guide](../../connectors/docs/GIT
 ## Managed GitHub team mappings (#405)
 
 See [the HTTP contract, adoption policy and recovery guide](GITHUB-TEAMS.md).
+
+## Recruitment permissions
+
+The website supplies stable department UUIDs. The directory stores one row
+per person and department, with independent review and posting management
+permissions. Revocation clears only the requested permission. A global level
+never grants access to a department. The directory checks the delegated
+superuser and target under row locks in the same transaction as the change.
+The [gateway contract](../../gateway/docs/API.md#website-recruitment-access)
+returns current grants only for active members.

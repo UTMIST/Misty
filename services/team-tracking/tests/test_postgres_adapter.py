@@ -1007,3 +1007,9 @@ def test_verified_github_identity_contract(adapter):
     from github_identity_contract import check_github_identity_contract
 
     check_github_identity_contract(adapter)
+
+
+def test_recruitment_access(adapter):
+    from recruitment_cases import check_recruitment_access
+
+    check_recruitment_access(adapter)

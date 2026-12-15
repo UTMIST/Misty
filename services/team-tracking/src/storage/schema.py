@@ -104,6 +104,20 @@ team_memberships = Table(
     ),
 )
 
+recruitment_access = Table(
+    "recruitment_access",
+    metadata,
+    Column("person_id", UUID(as_uuid=True), ForeignKey("people.id"), primary_key=True),
+    Column("department_id", UUID(as_uuid=True), primary_key=True),
+    Column("review", Boolean, nullable=False, server_default=text("false")),
+    Column("manage_postings", Boolean, nullable=False, server_default=text("false")),
+    Column("updated_by_person_id", UUID(as_uuid=True), ForeignKey("people.id"), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
+    Column("updated_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
+    Column("created_by", Text, nullable=False),
+    Column("updated_by", Text, nullable=False),
+)
+
 cms_roles = Table(
     "cms_roles",
     metadata,

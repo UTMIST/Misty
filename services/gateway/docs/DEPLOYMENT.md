@@ -102,6 +102,15 @@ session, grant the test role in Discord, and verify the intended Payload edit
 and draft access. Revoke the role and verify the next protected request is
 denied. Follow the [website CMS access contract](API.md#website-cms-access).
 
+## Website recruitment access
+
+After the [directory migration and key changes](../../team-tracking/docs/DEPLOYMENT.md#recruitment-permissions),
+include `recruitment:read` on the website gateway key in that environment,
+alongside `auth:email`, `auth:status` and `cms:read` where used. Keep the
+delegated write scope exclusive to the bot's directory key. Verify the
+[website response](API.md#website-recruitment-access) for a synthetic linked
+member before and after granting and revoking a department permission.
+
 ## Verify the deployment
 
 Check that the deployment reports success and that `/health/ready` returns 200.

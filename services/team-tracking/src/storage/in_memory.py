@@ -4,6 +4,12 @@ import threading
 from datetime import date, datetime, timezone
 from uuid import UUID, uuid4
 
+from contracts.recruitment import (
+    RecruitmentAccess,
+    RecruitmentChange,
+    RecruitmentForbidden,
+    RecruitmentTargetMissing,
+)
 from contracts.cms import (
     WEBSITE_CMS_ROLE_IDS,
     CmsAccess,
@@ -92,6 +98,8 @@ class InMemoryStorageAdapter:
         self._memberships: dict[UUID, TeamMembership] = {}
         self._cms_roles: dict[str, CmsRole] = {}
         self._cms_grants: dict[UUID, CmsGrant] = {}
+        self._recruitment: dict[tuple[UUID, UUID], set[str]] = {}
+        self._recruitment_lock = threading.Lock()
         self._cms_lock = threading.Lock()
         self._api_keys: dict[UUID, ApiKey] = {}
         self._api_key_hashes: dict[UUID, str] = {}
@@ -103,6 +111,42 @@ class InMemoryStorageAdapter:
         self._channel_teams_lock = threading.RLock()
         self._google_groups: dict[UUID, TeamGoogleGroup] = {}
         self._google_group_lock = threading.Lock()
+
+    def get_recruitment_access(self, person_id: UUID) -> RecruitmentAccess:
+        with self._recruitment_lock:
+            person = self._people.get(person_id)
+            if not person or not person.active:
+                return RecruitmentAccess(active=False, review=[], manage_postings=[])
+
+            def granted(permission: str) -> list[UUID]:
+                return sorted(
+                    dept
+                    for (member, dept), rights in self._recruitment.items()
+                    if member == person_id and permission in rights
+                )
+
+            return RecruitmentAccess(
+                active=True, review=granted("review"), manage_postings=granted("manage_postings")
+            )
+
+    def change_recruitment_access(
+        self, change: RecruitmentChange, *, requester_id: UUID, actor: str
+    ) -> bool:
+        with self._recruitment_lock:
+            requester = self._people.get(requester_id)
+            if not requester or not requester.active or requester.access_level != "superuser":
+                raise RecruitmentForbidden()
+            target = self._people.get(change.person_id)
+            if not target or (change.grant and not target.active):
+                raise RecruitmentTargetMissing()
+            rights = self._recruitment.setdefault((change.person_id, change.department_id), set())
+            if (change.permission in rights) == change.grant:
+                return False
+            if change.grant:
+                rights.add(change.permission)
+            else:
+                rights.remove(change.permission)
+            return True
 
     # --- CMS access ---
 

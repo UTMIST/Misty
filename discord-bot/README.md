@@ -82,7 +82,7 @@ It reads `services/team-tracking/.env`, with exported variables taking precedenc
 uv --directory services/team-tracking --project . run python -m src.cli issue --name discord-bot \
   --scopes people:read people:write people:elevate identifiers:read identifiers:write \
            teams:read teams:write memberships:read memberships:write role_kinds:read \
-           channels:read channels:write cms:read cms:write cms:configure:delegated
+           channels:read channels:write cms:read cms:write cms:configure:delegated recruitment:write:delegated
 # Copy the tt_... key into discord-bot/.env as DIRECTORY_API_KEY.
 # Verify the token starts with tt_ — a doc_-prefixed key means the shared venv
 # resolved documentation-system's CLI instead, and team-tracking will reject it.
@@ -260,6 +260,11 @@ and skips them.
   existing list without removing ones already configured (atomic union through
   the directory's append endpoint).
 - `/channel-access clear` (admin) — clear the channel's team list (no document access).
+- `/recruitment-access grant` and `/recruitment-access revoke` let an active
+  Misty superuser set one linked member's `review` or `manage_postings`
+  permission for a website hiring department UUID. Use the [matching directory
+  environment](../services/team-tracking/docs/DEPLOYMENT.md#recruitment-permissions).
+  Replies are private. The directory key needs `recruitment:write:delegated`.
 - `/cms-assign-team collection:<collection> team:<team>` (superuser) — register
   a website CMS role or transfer it to another active team. Existing editor
   grants carry over. The bot's directory key requires the literal

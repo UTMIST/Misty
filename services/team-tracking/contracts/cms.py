@@ -9,6 +9,7 @@ from contracts.types import DirectoryBase
 
 CmsRoleId = Annotated[str, StringConstraints(pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$", max_length=64)]
 WebsiteCmsRoleId = Literal[
+    "analytics",
     "careers",
     "content-sections",
     "engineering-page",

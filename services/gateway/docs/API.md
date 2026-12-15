@@ -207,6 +207,23 @@ operations. Resolve permissions fresh for protected requests and deny on an
 inactive account, missing grant, issuer mismatch, or lookup failure. Public
 published-content access follows the website's own publication policy.
 
+### Website recruitment access
+
+`GET /v1/auth/people/{person_id}/recruitment-access` requires
+`recruitment:read`, with email login enabled. It shares the status quota,
+uses `Cache-Control: no-store`, and returns only the issuer, activity and
+the two independent department lists.
+
+```json
+{"issuer":"misty:staging","active":true,"review":["35942e21-b040-4865-b392-7837fdf4dd37"],"manage_postings":[]}
+```
+
+Use the stored, issuer-bound link from the website session for each lookup.
+Missing and retired members have no grants. Treat inactive identities, empty
+grants for the requested operation, mismatched issuers, and all errors as
+denials. A malformed directory response or an outage returns 503. Enforce the
+posting's current department and any destination department on the website.
+
 ### Limits and failures
 
 Login limits are persistent and atomic across concurrent requests and restarts.
@@ -216,7 +233,7 @@ Windows start on the first admitted request and expire after the duration below.
 |---|---|
 | App start requests | 30/minute, 300/hour |
 | App confirm requests | 60/minute |
-| App status/issuer/CMS access requests | `LOGIN_STATUS_PER_MINUTE` (default 600/minute), separate from login admission |
+| App status/issuer/CMS/recruitment requests | `LOGIN_STATUS_PER_MINUTE` (default 600/minute), separate from login admission |
 | Backend-attested client IP | 5 starts/minute, 20 starts/hour, 30 confirms/minute, shared across apps |
 | Mailbox sends | 1/minute, 5/hour, 20/day, shared across apps |
 | Challenge guesses | 3, reserved before calling verification |

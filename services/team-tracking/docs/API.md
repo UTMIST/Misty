@@ -38,6 +38,7 @@ Each endpoint requires a specific scope. A key only reaches an endpoint if its s
 | Providers | `providers:read` |
 | Identifiers | `identifiers:read`, `identifiers:write` |
 | Channels | `channels:read`, `channels:write` |
+| Recruitment access | `recruitment:read`, `recruitment:write:delegated` |
 | CMS access | `cms:read`, `cms:write`, `cms:configure:delegated` |
 | Dev-only | `dev:spoof` — legacy marker; refused against `TT_ENV=production` at both issuance and request time |
 | Wildcard | `admin` — grants every scope, but does NOT satisfy the `dev:spoof` guard |
@@ -81,6 +82,23 @@ Error responses always include a `detail` field in the JSON body describing the 
 > The curl examples below use the dev bootstrap key `dev-api-key-change-me` so they work against a fresh local `.env`. In production, substitute a real issued `tt_<prefix>_<secret>` key with the scope the endpoint requires.
 
 ---
+
+## Recruitment access
+
+`GET /recruitment-access/people/{person_id}` requires `recruitment:read`.
+The response contains `active` and independent `review` and `manage_postings`
+arrays of department UUIDs. Retired and missing members return `active:false`
+and empty arrays. A person's global level confers no recruitment access.
+
+`PATCH /recruitment-access/assignments` accepts a JSON body with `person_id`,
+`department_id`, `permission` (either `review` or `manage_postings`) and
+a boolean `grant`. Only the trusted Discord bot should hold the literal
+`recruitment:write:delegated` scope. It attests the linked caller with
+`X-On-Behalf-Of`. The directory checks active superuser status on each write.
+A missing requester returns 400 and a refused caller returns 403. Missing
+targets and grants to inactive targets return 404. Revocation remains possible
+for retired members. Repeating the same change returns `{"changed":false}`.
+Each permission can be revoked without affecting the other.
 
 ## CMS access
 

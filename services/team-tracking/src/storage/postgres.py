@@ -12,6 +12,12 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
+from contracts.recruitment import (
+    RecruitmentAccess,
+    RecruitmentChange,
+    RecruitmentForbidden,
+    RecruitmentTargetMissing,
+)
 from contracts.cms import (
     WEBSITE_CMS_ROLE_IDS,
     CmsAccess,
@@ -49,6 +55,7 @@ from src.storage.errors import UnknownParentTeamError
 from src.storage.schema import (
     api_keys,
     channel_team_access,
+    recruitment_access,
     cms_grants,
     cms_roles,
     people,
@@ -297,6 +304,66 @@ class PostgresStorageAdapter:
             stmt = stmt.where(teams.c.active.is_(True))
         with self._engine.connect() as conn:
             return list(conn.scalars(stmt))
+
+    def get_recruitment_access(self, person_id: UUID) -> RecruitmentAccess:
+        grants = recruitment_access.c
+        stmt = (
+            select(grants.department_id, grants.review, grants.manage_postings)
+            .select_from(people.outerjoin(recruitment_access, grants.person_id == people.c.id))
+            .where(people.c.id == person_id, people.c.active.is_(True))
+            .order_by(grants.department_id)
+        )
+        with self._engine.connect() as conn:
+            rows = conn.execute(stmt).all()
+        return RecruitmentAccess(
+            active=bool(rows),
+            review=[row.department_id for row in rows if row.review],
+            manage_postings=[row.department_id for row in rows if row.manage_postings],
+        )
+
+    def change_recruitment_access(
+        self, change: RecruitmentChange, *, requester_id: UUID, actor: str
+    ) -> bool:
+        with self._engine.begin() as conn:
+            # Lock in a stable order so retirement and concurrent grant changes serialize.
+            rows = conn.execute(
+                select(people.c.id, people.c.active, people.c.access_level)
+                .where(people.c.id.in_([requester_id, change.person_id]))
+                .order_by(people.c.id)
+                .with_for_update()
+            )
+            persons = {row.id: row for row in rows}
+            requester = persons.get(requester_id)
+            if not requester or not requester.active or requester.access_level != "superuser":
+                raise RecruitmentForbidden()
+            target = persons.get(change.person_id)
+            if not target or (change.grant and not target.active):
+                raise RecruitmentTargetMissing()
+            grants = recruitment_access.c
+            where = and_(
+                grants.person_id == change.person_id, grants.department_id == change.department_id
+            )
+            current = conn.scalar(select(grants[change.permission]).where(where))
+            if bool(current) == change.grant:
+                return False
+            values = {
+                change.permission: change.grant,
+                "updated_by": actor,
+                "updated_by_person_id": requester_id,
+                "updated_at": _now(),
+            }
+            if current is None:
+                conn.execute(
+                    insert(recruitment_access).values(
+                        person_id=change.person_id,
+                        department_id=change.department_id,
+                        created_by=actor,
+                        **values,
+                    )
+                )
+            else:
+                conn.execute(update(recruitment_access).where(where).values(**values))
+            return True
 
     def get_cms_access(self, person_id: UUID) -> CmsAccess:
         visible_roles = (

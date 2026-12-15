@@ -74,6 +74,7 @@ def test_cms_access_scopes_and_writes():
         options = client.get(options_path, headers=delegated_superuser)
         assert options.status_code == 200
         assert options.json() == [
+            "analytics",
             "careers",
             "content-sections",
             "engineering-page",

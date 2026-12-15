@@ -177,6 +177,30 @@ export function createDirectoryClient({ baseUrl, apiKey, fetchImpl = fetch }) {
       );
     },
 
+    async changeRecruitmentAccess({ requesterId, personId, departmentId, permission, grant }) {
+      return send(
+        '/recruitment-access/assignments',
+        {
+          method: 'PATCH',
+          headers: { 'X-On-Behalf-Of': requesterId },
+          body: JSON.stringify({
+            person_id: personId,
+            department_id: departmentId,
+            permission,
+            grant,
+          }),
+        },
+        async (resp, parseJson) => {
+          if ([400, 401, 403, 404, 422].includes(resp.status)) return 'REFUSED';
+          if (resp.ok) {
+            const body = await parseJson(resp);
+            if (typeof body?.changed === 'boolean') return body.changed ? 'CHANGED' : 'UNCHANGED';
+          }
+          throw new DirectoryUnavailable('unconfirmed recruitment access change');
+        },
+      );
+    },
+
     async changeCmsAccess({ requesterId, personId, roleId, grant }) {
       return send(
         '/cms-access/assignments',

@@ -792,3 +792,37 @@ def test_only_unambiguous_cooldown_authorizes_another_send(
         monkeypatch.setattr(verification, "request_code", upstream.request_code)
         assert start(client).status_code == 202
     assert len(sends) == expected_sends
+
+
+def test_website_recruitment_grants_are_scoped_and_validated(login):
+    client, store, _, _ = login
+    key, prefix, key_hash = generate_key()
+    store.create_api_key(
+        name="website", prefix=prefix, key_hash=key_hash, scopes=["recruitment:read"], actor="test"
+    )
+    path = f"/v1/auth/people/{PERSON_ID}/recruitment-access"
+    headers = {"X-API-Key": key}
+    department = str(uuid4())
+    body = {"active": True, "review": [department], "manage_postings": []}
+
+    def upstream(request):
+        assert request.url.path == f"/recruitment-access/people/{PERSON_ID}"
+        assert request.headers["X-API-Key"] == "test-directory-key"
+        return httpx.Response(200, json=body)
+
+    with httpx.Client(transport=httpx.MockTransport(upstream)) as http:
+        directory = HttpDirectoryClient("http://directory", "test-directory-key", client=http)
+        client.app.dependency_overrides[deps.get_directory] = lambda: directory
+        assert client.get(path).status_code == 403
+        response = client.get(path, headers=headers)
+        assert response.status_code == 200
+        assert response.headers["Cache-Control"] == "no-store"
+        assert response.json() == {**body, "issuer": "misty:local"}
+        for field, value in [
+            ("active", False),
+            ("review", ["*"]),
+            ("manage_postings", ["bad"]),
+            ("roles", []),
+        ]:
+            body = {"active": True, "review": [department], "manage_postings": [], field: value}
+            assert client.get(path, headers=headers).status_code == 503

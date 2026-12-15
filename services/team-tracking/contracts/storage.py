@@ -30,6 +30,7 @@ from contracts.types import (
 
 
 from contracts.github import GitHubTeamMapping
+from contracts.recruitment import RecruitmentAccess, RecruitmentChange
 from contracts.cms import CmsAccess, CmsAccessChange, WebsiteCmsRoleId
 
 
@@ -63,6 +64,16 @@ class StorageAdapter(Protocol):
         self, requester_id: UUID, query: str, *, grant: bool
     ) -> list[str]:
         """Find up to 25 sorted role IDs the active requester can manage for this operation."""
+        ...
+
+    def get_recruitment_access(self, person_id: UUID) -> RecruitmentAccess:
+        """Return current department grants, empty for inactive or unknown people."""
+        ...
+
+    def change_recruitment_access(
+        self, change: RecruitmentChange, *, requester_id: UUID, actor: str
+    ) -> bool:
+        """Only an active superuser may modify a grant. Return whether it changed."""
         ...
 
     def get_cms_access(self, person_id: UUID) -> CmsAccess:
