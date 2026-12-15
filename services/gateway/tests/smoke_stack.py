@@ -24,10 +24,12 @@ def docker(*args, env=None):
     return result.stdout.strip()
 
 
-def http(base, path, *, key=None, payload=None, method=None):
+def http(base, path, *, key=None, payload=None, method=None, on_behalf_of=None):
     headers = {"Content-Type": "application/json"}
     if key:
         headers["X-API-Key"] = key
+    if on_behalf_of:
+        headers["X-On-Behalf-Of"] = on_behalf_of
     data = json.dumps(payload).encode() if payload is not None else None
     request = Request(base + path, data=data, headers=headers, method=method)
     try:
@@ -51,7 +53,9 @@ def wait_for(check):
     raise RuntimeError("local smoke service did not become ready")
 
 
-def check_cms_access(directory_url, gateway_url, bootstrap, website_key, editor_id, issuer):
+def check_cms_access(
+    directory, directory_url, gateway_url, bootstrap, website_key, editor_id, issuer
+):
     status, admin = http(
         directory_url,
         "/people",
@@ -63,19 +67,49 @@ def check_cms_access(directory_url, gateway_url, bootstrap, website_key, editor_
         },
     )
     assert status == 201
+    status, superuser = http(
+        directory_url,
+        "/people",
+        key=bootstrap,
+        payload={
+            "display_name": "CMS smoke Superuser",
+            "primary_email": "cms-superuser@example.test",
+            "access_level": "superuser",
+        },
+    )
+    assert status == 201
     status, team = http(
         directory_url, "/teams", key=bootstrap, payload={"slug": "cms_smoke", "label": "CMS smoke"}
     )
     assert status == 201
-    assert (
-        http(
-            directory_url,
-            "/cms-access/roles",
-            key=bootstrap,
-            payload={"id": "engineering-page", "team_id": team["id"]},
-        )[0]
-        == 201
+    for person_id in (admin["id"], editor_id):
+        assert (
+            http(
+                directory_url,
+                "/memberships",
+                key=bootstrap,
+                payload={"person_id": person_id, "team_id": team["id"]},
+            )[0]
+            == 201
+        )
+    provisioner = docker(
+        "exec",
+        directory,
+        "team-tracking-keys",
+        "issue",
+        "--name",
+        "discord-cms-ownership",
+        "--scopes",
+        "cms:configure:delegated",
     )
+    assert http(
+        directory_url,
+        "/cms-access/roles/engineering-page/owner",
+        key=provisioner,
+        payload={"team_slug": "cms_smoke"},
+        method="PUT",
+        on_behalf_of=superuser["id"],
+    ) == (200, {"changed": True})
 
     path = f"/v1/auth/people/{editor_id}/cms-access"
     no_roles = (200, {"active": True, "roles": [], "issuer": issuer})
@@ -452,7 +486,13 @@ def main():
             "exec", gateway, "gateway-keys", "issue", "--name", "website", "--scopes", "cms:read"
         )
         check_cms_access(
-            directory_url, gateway_url, bootstrap, website_key, person["id"], "misty:staging"
+            directory,
+            directory_url,
+            gateway_url,
+            bootstrap,
+            website_key,
+            person["id"],
+            "misty:staging",
         )
         print("PASS: CMS grants and revocations reach the scoped website lookup", flush=True)
         assert (

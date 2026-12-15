@@ -1,27 +1,23 @@
-"""team-tracking-seed — direct-to-DB directory provisioning.
+"""team-tracking-seed — direct-to-DB member seeding + access-level bootstrap.
 
-For operators with DB credentials to bootstrap directory members and register
-website CMS roles.
+Runs the same PostgresStorageAdapter the HTTP service uses, bypassing the
+network layer. Intended for operators with DB credentials to create the first
+superuser (before any admin exists to use the bot's gated /seed command).
 
 USAGE:
   team-tracking-seed seed-person --name "<name>" --email <email> [--level member|admin|superuser]
-  team-tracking-seed provision-cms-roles <manifest.toml> [--apply]
+
+Idempotent by email: creates the person, or updates name/level if the email
+already exists.
 """
 
 import argparse
 import sys
-import tomllib
-from pathlib import Path
-from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import create_engine
-from sqlalchemy.exc import SQLAlchemyError
 
-from contracts.cms import CmsRoleId
 from contracts.types import PersonCreate, PersonUpdate
 from src.config import get_settings
-from src.storage.cms_provisioning import provision_cms_roles
 from src.storage.postgres import PostgresStorageAdapter
 
 
@@ -54,44 +50,10 @@ def cmd_seed_person(args: argparse.Namespace, adapter=None) -> int:
     return 0
 
 
-class CmsRoleManifest(BaseModel):
-    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
-
-    roles: dict[CmsRoleId, Annotated[str, StringConstraints(pattern=r"^[a-z0-9_.]+$")]] = Field(
-        min_length=1
-    )
-
-
-def cmd_provision_cms_roles(args: argparse.Namespace) -> int:
-    try:
-        with args.manifest.open("rb") as manifest_file:
-            manifest = CmsRoleManifest.model_validate(tomllib.load(manifest_file))
-        engine = create_engine(get_settings().database_url, future=True)
-        print(f"Directory database: {engine.url.host or 'local socket'} / {engine.url.database}")
-        changes = provision_cms_roles(engine, manifest.roles, apply=args.apply, actor=args.actor)
-    except (OSError, ValueError) as exc:
-        print(f"CMS role provisioning failed: {exc}", file=sys.stderr)
-        return 1
-    except SQLAlchemyError:
-        print(
-            "CMS role provisioning could not access the configured directory database.",
-            file=sys.stderr,
-        )
-        return 1
-
-    change_label = "created" if args.apply else "would create"
-    for role, team in sorted(manifest.roles.items()):
-        status = change_label if role in changes else "already registered"
-        print(f"{status}: {role} -> {team}")
-    if not args.apply:
-        print("Dry run. Rerun with --apply to create missing roles.")
-    return 0
-
-
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="team-tracking-seed",
-        description="Provision people and CMS roles in the directory database.",
+        description="Seed people and access levels directly into the DB.",
     )
     p.add_argument("--actor", default="seed-cli", help="Actor stamped on created_by/updated_by")
     subs = p.add_subparsers(dest="cmd", required=True)
@@ -106,11 +68,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Access level to grant (default: member on create; unchanged on update)",
     )
     sp.set_defaults(func=cmd_seed_person)
-
-    cms = subs.add_parser("provision-cms-roles", help="Register CMS roles from a TOML manifest")
-    cms.add_argument("manifest", type=Path, help="TOML file mapping role IDs to team slugs")
-    cms.add_argument("--apply", action="store_true", help="Create roles after validating the plan")
-    cms.set_defaults(func=cmd_provision_cms_roles)
     return p
 
 

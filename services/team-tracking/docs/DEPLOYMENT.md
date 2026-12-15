@@ -103,40 +103,24 @@ TT_DATABASE_URL="<team-tracking Neon branch>" \
 | `channels:write` | PUT / DELETE /channels/{guild_id}/{channel_id}/teams, POST .../teams/append |
 | `cms:read` | GET /cms-access/roles, GET /cms-access/people/{person_id} |
 | `cms:write` | PATCH /cms-access/assignments (trusted Discord bot) |
-| `cms:configure` | POST /cms-access/roles (role provisioning) |
+| `cms:configure:delegated` | Trusted Discord bot attests a linked superuser for CMS owner assignment |
 | `dev:spoof` | Legacy marker with no directory permissions. Refused when `TT_ENV=production`. |
 | `admin` | Wildcard — grants every scope. Use only for trusted operators / migrations. |
 
 ### Provision website CMS roles
 
 Apply directory migration **017**. It starts with an empty role registry and
-grant table. Put the website team's approved role IDs and owning team slugs
-in a TOML manifest:
+grant table. Every CMS role ID maps to one editable website collection or
+global. A Misty superuser can run `/cms-assign-team` in the target environment's
+Discord server, choose a collection, and select its active owning team. The
+same command transfers an existing role to a new team. The new team's eligible
+admins take over grant management and existing editor grants carry over.
 
-```toml
-[roles]
-engineering-page = "engineering"
-```
-
-With the target environment's directory `DATABASE_URL` loaded securely, run
-the preview from the repository root. After reviewing the output, rerun the
-same command with `--apply` after the filename.
-
-```bash
-uv --directory services/team-tracking --project . run python -m src.seed_cli \
-  --actor cms-rollout provision-cms-roles /path/to/cms-roles.toml
-```
-
-The command resolves active teams by slug, adds missing roles in one transaction,
-and skips roles that already have the same owner. An unknown or inactive team or
-an ownership conflict rejects the batch. Use the same approved manifest in each
-environment. For a single role, the [CMS API](API.md#cms-access) also supports
-registration with a `cms:configure` key and the owning team's UUID.
-
-Active directory admins and superusers grant access to editors through Discord
-after role registration.
+Active directory admins with current membership on the owning team grant access
+to editors through Discord after role registration.
 The bot directory key needs `cms:read`
-for the role dropdown and `cms:write` for grants and revocations. The gateway
+for the grant picker, `cms:write` for grants and revocations, and the literal
+`cms:configure:delegated` scope for `/cms-assign-team`. The gateway
 directory key needs `cms:read` alongside its existing scopes.
 For an existing bot, issue a new uniquely named key with the full bot scope
 list, update `DIRECTORY_API_KEY`, then revoke the old key after verifying a grant.
