@@ -7,6 +7,7 @@ from contracts.recruitment import (
     RecruitmentChange,
     RecruitmentForbidden,
     RecruitmentOwner,
+    RecruitmentRecipient,
     RecruitmentRole,
     RecruitmentRoleExists,
     RecruitmentTargetMissing,
@@ -77,6 +78,18 @@ def list_roles(
 ) -> list[RecruitmentRole]:
     response.headers["Cache-Control"] = "no-store"
     return storage.list_manageable_recruitment_roles(requester_id, q.strip().lower(), grant=grant)
+
+
+@router.get("/roles/{department_id}/grants")
+def list_grants(
+    department_id: UUID,
+    response: Response,
+    requester_id: UUID = Depends(require_delegate),
+    q: str = Query("", max_length=64, pattern=r"^[^\x00-\x1f]*$"),
+    storage: StorageAdapter = Depends(get_storage),
+) -> list[RecruitmentRecipient]:
+    response.headers["Cache-Control"] = "no-store"
+    return storage.list_recruitment_recipients(requester_id, department_id, q.strip().lower())
 
 
 @router.patch("/assignments")

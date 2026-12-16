@@ -1,4 +1,7 @@
+import { escapeInline } from './common.js';
+
 const messages = {
+  LIST_UNAVAILABLE: 'Misty could not list recruitment grants. Try again later.',
   INVALID: 'Choose a valid website department UUID and the required options.',
   UNLINKED: 'That Discord account has no Misty link.',
   DIRECTORY_DOWN: 'Misty could not look up that member. No change was sent.',
@@ -17,7 +20,7 @@ export function renderRecruitmentAccess(result, action) {
       : 'You need Misty admin access and current membership on the owning team, or superuser access.',
     NOT_FOUND: owner
       ? 'Choose an active Misty team.'
-      : 'Check the registered department, its team and the linked member.',
+      : 'Check the registered department, its team and the Misty member.',
     CHANGED: owner
       ? 'Department owner updated. Existing recruitment grants are unchanged.'
       : action === 'grant'
@@ -28,4 +31,16 @@ export function renderRecruitmentAccess(result, action) {
       : 'The recruitment role was already set that way.',
   };
   return { content: messages[result] ?? replies[result] ?? messages.UNCONFIRMED, ephemeral: true };
+}
+
+export function renderRecruitmentRecipients(rows) {
+  const lines = rows.map(
+    ({ display_name, person_id }) =>
+      `${escapeInline(display_name).slice(0, 28)} · \`${person_id}\``,
+  );
+  if (!lines.length)
+    lines.push('No matching recruitment grants visible to you in this department.');
+  if (lines.length === 25)
+    lines.push('Showing 25 matches. Narrow the search by name or Misty person ID.');
+  return { content: lines.join('\n'), ephemeral: true, allowedMentions: { parse: [] } };
 }

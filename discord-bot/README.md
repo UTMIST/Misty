@@ -262,8 +262,13 @@ and skips them.
 - `/channel-access clear` (admin) — clear the channel's team list (no document access).
 - `/recruitment-assign-team department:<website UUID> team:<team>` lets a
   superuser register or transfer a hiring department. Existing grants carry over.
-- `/recruitment-access grant user:<@mention> department:<department>` and
-  `/recruitment-access revoke` manage one role for posting and applicant review.
+- `/recruitment-access grant user:<@mention> department:<department>` grants one
+  role for posting and applicant review to a linked Discord member.
+  Use `/recruitment-access list department:<department> [query:<name or Misty ID>]`
+  to see up to 25 existing grants. To remove one, choose the department first in
+  `/recruitment-access revoke department:<department> recipient:<Misty person>`.
+  Verify the name and person UUID in the picker. This works even if the original
+  recipient unlinked Discord or the Discord account now belongs to someone else.
   Search the picker by owning team or department UUID. Active directory admins
   can manage roles owned by their current teams. Active superusers can manage
   every role. All recipients need an explicit grant, including admins.

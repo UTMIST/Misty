@@ -32,6 +32,11 @@ class RecruitmentGrant(DirectoryBase):
     revoked_by_person_id: UUID | None = None
 
 
+class RecruitmentRecipient(BaseModel):
+    person_id: UUID
+    display_name: str
+
+
 class RecruitmentChange(BaseModel):
     model_config = ConfigDict(extra="forbid")
     person_id: UUID

@@ -227,6 +227,27 @@ export function createDirectoryClient({ baseUrl, apiKey, fetchImpl = fetch }) {
       );
     },
 
+    async listRecruitmentRecipients({ requesterId, departmentId, query, signal }) {
+      const params = new URLSearchParams({ q: query });
+      return send(
+        `/recruitment-access/roles/${encodeURIComponent(departmentId)}/grants?${params}`,
+        { headers: { 'X-On-Behalf-Of': requesterId }, signal },
+        async (resp, parseJson) => {
+          if (!resp.ok) throw new DirectoryUnavailable('recruitment grants unavailable');
+          const recipients = await parseJson(resp);
+          if (
+            !Array.isArray(recipients) ||
+            recipients.length > 25 ||
+            recipients.some(
+              (row) => typeof row?.person_id !== 'string' || typeof row?.display_name !== 'string',
+            )
+          )
+            throw new DirectoryUnavailable('invalid recruitment grants');
+          return recipients;
+        },
+      );
+    },
+
     async assignRecruitmentOwner({ requesterId, departmentId, teamSlug }) {
       return send(
         `/recruitment-access/roles/${encodeURIComponent(departmentId)}/owner`,

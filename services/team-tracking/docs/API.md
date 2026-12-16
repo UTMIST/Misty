@@ -93,9 +93,10 @@ covers posting and applicant review in that department.
 | `GET /people/{person_id}` | Requires `recruitment:read`. Returns `active` and a sorted `department_ids` array. |
 | `PUT /roles/{department_id}/owner` | Send `{"team_slug":"engineering"}` to register a department or transfer its grants to another active team's management. Only active superusers can assign owners. |
 | `GET /roles` | Returns up to 25 manageable `department_id` and `team_slug` pairs. Filter by `q` and set `grant=false` for revocations. |
+| `GET /roles/{department_id}/grants` | Returns up to 25 unrevoked grants by person ID, including retired recipients. Filter by partial name or person UUID in `q`. Each result contains only `person_id` and `display_name`. Returns an empty list outside the caller's manageable departments. |
 | `PATCH /assignments` | Send `person_id`, `department_id` and a boolean `grant` to grant or revoke both capabilities together. |
 
-The last three operations require the literal `recruitment:write:delegated` scope
+The last four operations require the literal `recruitment:write:delegated` scope
 on an issued bot key. The bot supplies the linked caller's Misty UUID in
 `X-On-Behalf-Of`. A missing requester returns 400, insufficient authority
 returns 403 and an unknown or ineligible target returns 404. A concurrent
