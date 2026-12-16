@@ -21,6 +21,7 @@ export function combineHelperActions(actions) {
     ...(action.membershipTarget
       ? [JSON.stringify([action.membershipTarget.personId, action.membershipTarget.teamId])]
       : []),
+    ...(action.websiteTarget ? [action.websiteTarget] : []),
     ...(action.promotionTarget ? [JSON.stringify(['promote', action.promotionTarget])] : []),
   ]);
   if (new Set(targets).size !== targets.length)

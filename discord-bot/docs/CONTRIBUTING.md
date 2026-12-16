@@ -272,6 +272,15 @@ visibility. The rules the loop enforces:
   document results must be consumed in earlier rounds. No command executes
   during preparation. Optional preview name lookups fall back to mentions and
   slugs on provider errors; they still respect the overall turn deadline.
+- **Website access uses two terminal tools.** `cms_access` and
+  `recruitment_access` each dispatch only `assign_team`, `grant` or `revoke`
+  through the matching command policy. Together with existing tools this
+  fills the LLM service's 32-definition limit. Keep the full catalog test.
+  Bind recipient mentions and department UUIDs to the triggering message.
+  Match only exact permitted roles and unambiguous owning team slugs.
+  Recheck the resolved role, recipient or owning team before confirmation
+  and execution. Keep directory candidates out of model results. Test with
+  fake directory and model calls in `test/websiteAccessTools.test.js`.
 - **Writes require private confirmation.** A prepared command has not executed.
   The Discord adapter sends a short argument/destination preview before its
   confirmation buttons. Long previews use requester-only Previous/Next buttons

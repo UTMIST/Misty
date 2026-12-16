@@ -28,7 +28,10 @@ async function changeAccess({ options, principal, ctx, subcommand }) {
     return renderCmsAccess('INVALID', grant);
   let person;
   try {
-    person = await ctx.directory.getPersonByDiscordId(options.user.id);
+    // The helper revalidates the mention and pins its directory ID before dispatch.
+    person = options.user.personId
+      ? { id: options.user.personId }
+      : await ctx.directory.getPersonByDiscordId(options.user.id);
   } catch (error) {
     if (error instanceof DirectoryUnavailable) return renderCmsAccess('DIRECTORY_DOWN', grant);
     throw error;

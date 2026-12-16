@@ -9,7 +9,7 @@ const collectionLabels = new Map([
   ['partners', 'Sponsors and Partners'],
 ]);
 
-function collectionLabel(role) {
+export function collectionLabel(role) {
   return (
     collectionLabels.get(role) ??
     role

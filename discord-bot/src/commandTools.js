@@ -1,4 +1,5 @@
 import { commands } from './commands/index.js';
+import { createWebsiteAccessTools, prepareWebsiteAccess } from './websiteAccessTools.js';
 import { authorizeCommand, dispatch } from './router.js';
 import { renderActionSummary } from './messages/helperActions.js';
 import { checkOnce } from './helperChecks.js';
@@ -123,7 +124,7 @@ function validatedOptions(input, options, personTargets = false) {
 
 /** Tools prepare terminal UI actions; command results never enter model history. */
 export function createCommandTools({ appContext }) {
-  return OPERATIONS.map(([commandName, subcommand = null, confirm = false]) => {
+  function commandTool([commandName, subcommand = null, confirm = false], access = false) {
     const command = commands.get(commandName);
     const operation = subcommand ? command.subcommands.find((s) => s.name === subcommand) : command;
     const name = [commandName, subcommand].filter(Boolean).join('_').replaceAll('-', '_');
@@ -237,6 +238,7 @@ export function createCommandTools({ appContext }) {
           return { is_error: true, content: { error: 'Authenticated requester is required.' } };
         }
         let expiresAt = Date.now() + 120000;
+        let website;
         let target;
         let targetTeam;
         let targetMembership;
@@ -269,6 +271,7 @@ export function createCommandTools({ appContext }) {
             if (request.checkSurface)
               await checkOnce(checks, request.checkSurface, request.checkSurface);
             if (Date.now() >= intent.expiresAt) throw new Error('This action expired. Ask again.');
+            if (website) await website.check();
             if (target) {
               const currentPerson = await appContext.directory.getPerson(target.id);
               const currentTeam = await appContext.directory.getTeam(targetTeam.id);
@@ -308,6 +311,30 @@ export function createCommandTools({ appContext }) {
             is_error: true,
             content: { error: 'This action is not available to your account.' },
           };
+        }
+        if (access) {
+          try {
+            website = await withDeadline((signal) =>
+              prepareWebsiteAccess({
+                commandName,
+                subcommand,
+                options,
+                request,
+                requesterId: caller.id,
+                directory: appContext.directory,
+                signal,
+              }),
+            );
+            options = website.options;
+          } catch {
+            return {
+              is_error: true,
+              content: {
+                error:
+                  'Could not verify the access change. Check the role and owning team privately. Mention the linked member for grants or revocations. For recruitment, supply the exact department UUID if the team is ambiguous.',
+              },
+            };
+          }
         }
         if (bulkMembers) {
           try {
@@ -403,14 +430,22 @@ export function createCommandTools({ appContext }) {
               return null;
             }
           });
+        if (website?.member) people[website.member.id] = website.member;
         for (const option of operation.options) {
-          if (!target && !promotionTarget && option.type === 'user' && options[option.name]) {
+          if (
+            !website &&
+            !target &&
+            !promotionTarget &&
+            option.type === 'user' &&
+            options[option.name]
+          ) {
             const id = options[option.name].id;
             people[id] = await readLabel(() => appContext.directory.getPersonByDiscordId(id));
           }
         }
         const teamSlug = options.team ?? (commandName === 'team' ? options.slug : null);
         const team =
+          website?.team ??
           targetTeam ??
           (teamSlug && !(commandName === 'team' && subcommand === 'create')
             ? await readLabel(() => appContext.directory.getTeamBySlug(teamSlug))
@@ -423,7 +458,9 @@ export function createCommandTools({ appContext }) {
             membershipTarget: Object.freeze({ personId: target.id, teamId: targetTeam.id }),
           }),
           ...(promotionTarget && { promotionTarget: promotionTarget.id }),
+          ...(website && { websiteTarget: website.key }),
           summary: renderActionSummary({
+            website,
             commandName,
             subcommand,
             operation,
@@ -486,5 +523,9 @@ export function createCommandTools({ appContext }) {
       },
     };
     return tool;
-  });
+  }
+  return [
+    ...OPERATIONS.map((spec) => commandTool(spec)),
+    ...createWebsiteAccessTools((name, subcommand) => commandTool([name, subcommand, true], true)),
+  ];
 }

@@ -469,10 +469,44 @@ scope set). Deploy the directory search API from #359 before enabling this path.
 | Directory and help | List teams, view a roster, my teams, who am I, help, bug-report link |
 | Documents | List, add, remove; search and read use the retrieval rules below |
 | Team administration | Create, rename, add/remove members, update team roles/flags, seed a person |
+| Website CMS | Assign an owning team, grant or revoke one CMS role |
+| Recruitment | Assign an owning team, grant or revoke posting and review access together |
 | Google Groups | View sync status, request a sync |
 | Channel access | Show, set, append, clear the current channel's team access |
 | Helper limits | Show or change request limits |
 | Meetings | Recording status, start, stop, and questions about the current recording |
+
+### Website access in helper chat
+
+With `HELPER_TOOLS_ENABLED` on, try these requests in a Discord message or DM.
+Use a real Discord mention for the recipient in the same message.
+
+- `@Misty give @Sam CMS access to Projects`
+- `@Misty revoke @Sam's CMS access to website-pages`
+- `@Misty grant @Sam recruitment access for engineering`
+- `@Misty revoke recruitment access for @Sam in engineering`
+- `@Misty remove @Sam from engineering recruitment and add @Alex`
+- `@Misty assign the Projects CMS collection to the engineering team`
+- `@Misty assign recruitment department <website UUID> to the engineering team`
+
+You can combine up to 25 changes in one request. Mention each member.
+Review the whole batch before confirming. Changes run in order and a
+later failure can leave earlier changes in place.
+
+Only a superuser can assign or transfer ownership. Existing grants stay in
+place. For registration, include the website's department UUID from the
+matching environment. For grants and revocations, use an exact CMS role ID
+or collection label, or the recruitment department UUID or unique owning
+team slug. If multiple departments have the same owner, include the exact
+UUID in the request. Complete a new mapping before asking for grants.
+
+An active Misty admin on the owning team or a superuser can grant and revoke
+access. The recruitment role covers both postings and applicant review.
+Check the member, role and destination in the private confirmation before
+approving. If the details change, ask again. These actions use the same
+directory permissions as the corresponding slash commands.
+
+### Helper execution and privacy
 
 Every tool requires the requesting Discord user's active linked directory
 account. Each command uses its existing permission policy, checked again before

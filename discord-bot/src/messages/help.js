@@ -1,3 +1,22 @@
+const websiteExamples = new Map([
+  [
+    'cms-access',
+    'Try `@Misty give @Sam CMS access to Projects` or ask to revoke it. Mention the member and use the exact collection label or role ID.',
+  ],
+  [
+    'recruitment-access',
+    'Try `@Misty remove @Sam from engineering recruitment` or ask to grant access. Mention the member and use a unique owning team slug or department UUID. This changes both posting and applicant review access.',
+  ],
+  [
+    'cms-assign-team',
+    'Try `@Misty assign the Projects CMS collection to the engineering team`. Transferring ownership keeps existing grants.',
+  ],
+  [
+    'recruitment-assign-team',
+    'Try `@Misty assign recruitment department <website UUID> to the engineering team`. Include the actual UUID. Transferring ownership keeps existing grants.',
+  ],
+]);
+
 /** Reply payloads for help-command errors. */
 export const helpMessages = {
   unknownCommand: (name, { shared = false } = {}) => ({
@@ -54,6 +73,16 @@ export function buildHelpEmbed(commands, { shared = false } = {}) {
  */
 export function buildCommandDetailEmbed(command, { shared = false } = {}) {
   const fields = [];
+  const example = websiteExamples.get(command.name);
+  if (example && !shared) {
+    fields.push({
+      name: 'Website access in chat',
+      value:
+        'With helper tools enabled, you can use chat. ' +
+        example +
+        ' Review the private confirmation before approving.',
+    });
+  }
   if (command.name === 'team') {
     fields.push({
       name: 'Member changes in chat',

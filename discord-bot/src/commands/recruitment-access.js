@@ -43,7 +43,10 @@ async function change({ principal, ctx, options, subcommand }) {
     return renderRecruitmentAccess('INVALID');
   let target;
   try {
-    target = await ctx.directory.getPersonByDiscordId(options.user.id);
+    // The helper revalidates the mention and pins its directory ID before dispatch.
+    target = options.user.personId
+      ? { id: options.user.personId }
+      : await ctx.directory.getPersonByDiscordId(options.user.id);
   } catch (error) {
     if (error instanceof DirectoryUnavailable) return renderRecruitmentAccess('DIRECTORY_DOWN');
     throw error;

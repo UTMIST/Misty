@@ -25,6 +25,7 @@ export function renderActionSummary({
   team,
   membership: currentMembership,
   promotion,
+  website,
 }) {
   const member = options.user && people[options.user.personId ?? options.user.id];
   const userLabel = options.user
@@ -51,7 +52,7 @@ export function renderActionSummary({
     const definition = operation.options.find((option) => option.name === key);
     const rendered =
       definition?.type === 'user'
-        ? `${people[value.id]?.display_name ? `${text(people[value.id].display_name)} ` : ''}(<@${value.id}>)`
+        ? userLabel
         : key === 'team' || (commandName === 'team' && key === 'slug')
           ? teamLabel
           : text(JSON.stringify(value));
@@ -59,6 +60,7 @@ export function renderActionSummary({
   });
   return [
     heading,
+    ...(website?.notes ?? []).map(text),
     ...args,
     request.discordGuildId
       ? `Requested in: <#${request.sourceChannelId ?? request.discordChannelId}> · ${text(request.guildLabel ?? request.discordGuildId)}`
