@@ -76,13 +76,17 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _require_cms_superuser(conn: Connection, requester_id: UUID, *, lock: bool) -> None:
+def _is_active_superuser(conn: Connection, requester_id: UUID, *, lock: bool) -> bool:
     query = select(people.c.id).where(
         people.c.id == requester_id, people.c.active.is_(True), people.c.access_level == "superuser"
     )
     if lock:
         query = query.with_for_update(read=True)
-    if conn.scalar(query) is None:
+    return conn.scalar(query) is not None
+
+
+def _require_cms_superuser(conn: Connection, requester_id: UUID, *, lock: bool) -> None:
+    if not _is_active_superuser(conn, requester_id, lock=lock):
         raise CmsAccessForbidden("an active Misty superuser is required to provision CMS roles")
 
 
@@ -401,24 +405,16 @@ class PostgresStorageAdapter:
         roles = recruitment_roles.c
         owner = select(roles.team_id).where(roles.id == department_id)
         with self._engine.begin() as conn:
+            # Deny early, but preserve the role → team → person lock order used by grants.
+            if not _is_active_superuser(conn, requester_id, lock=False):
+                raise RecruitmentForbidden()
             current = conn.scalar(owner.with_for_update(key_share=True))
             team_id = conn.scalar(
                 select(teams.c.id)
                 .where(teams.c.slug == team_slug, teams.c.active.is_(True))
                 .with_for_update(read=True)
             )
-            if (
-                conn.scalar(
-                    select(people.c.id)
-                    .where(
-                        people.c.id == requester_id,
-                        people.c.active.is_(True),
-                        people.c.access_level == "superuser",
-                    )
-                    .with_for_update(read=True)
-                )
-                is None
-            ):
+            if not _is_active_superuser(conn, requester_id, lock=True):
                 raise RecruitmentForbidden()
             if team_id is None:
                 raise RecruitmentTargetMissing()

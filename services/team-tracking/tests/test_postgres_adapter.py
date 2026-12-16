@@ -13,7 +13,7 @@ from person_search_contract import check_person_search_contract
 from cms_access_cases import check_cms_access
 from conftest import freeze_membership_clock
 from contracts.cms import CmsAccessChange
-from contracts.recruitment import RecruitmentChange
+from contracts.recruitment import RecruitmentChange, RecruitmentForbidden
 from contracts.types import (
     PendingGroupChange,
     PersonCreate,
@@ -1015,6 +1015,47 @@ def test_recruitment_access(adapter, monkeypatch):
 
     today, _ = freeze_membership_clock(monkeypatch, postgres, local_date_ahead=True)
     check_recruitment_access(adapter, today)
+
+
+def test_recruitment_owner_denies_admin_before_waiting_for_locks(adapter, clean_db):
+    admin = adapter.create_person(
+        PersonCreate(display_name="Admin", primary_email="admin@example.com", access_level="admin"),
+        actor="seed",
+    )
+    engine = create_engine(clean_db.url, connect_args={"options": "-c lock_timeout=250ms"})
+    try:
+        with clean_db.begin() as blocker:
+            blocker.execute(text("LOCK TABLE recruitment_roles, teams IN ACCESS EXCLUSIVE MODE"))
+            with pytest.raises(RecruitmentForbidden):
+                PostgresStorageAdapter(engine).assign_recruitment_owner(
+                    uuid4(), "eng", requester_id=admin.id, actor="bot"
+                )
+    finally:
+        engine.dispose()
+
+
+def test_recruitment_owner_rechecks_superuser_after_team_lock(adapter, clean_db, cms_provisioner):
+    team = adapter.create_team(TeamCreate(slug="eng", label="Engineering"), actor="seed")
+
+    def demote_after_team_lock(conn, cursor, statement, parameters, context, executemany):
+        if "FROM teams" in statement and "FOR SHARE" in statement:
+            with clean_db.begin() as other:
+                other.execute(text("SET LOCAL lock_timeout = '1s'"))
+                other.execute(
+                    text("UPDATE people SET access_level = 'admin' WHERE id = :id"),
+                    {"id": cms_provisioner.id},
+                )
+
+    event.listen(clean_db, "after_cursor_execute", demote_after_team_lock)
+    try:
+        with pytest.raises(RecruitmentForbidden):
+            adapter.assign_recruitment_owner(
+                uuid4(), team.slug, requester_id=cms_provisioner.id, actor="bot"
+            )
+    finally:
+        event.remove(clean_db, "after_cursor_execute", demote_after_team_lock)
+    with clean_db.connect() as conn:
+        assert conn.scalar(text("SELECT count(*) FROM recruitment_roles")) == 0
 
 
 def test_recruitment_grant_history_survives_transfer_and_regrant(adapter, clean_db):
