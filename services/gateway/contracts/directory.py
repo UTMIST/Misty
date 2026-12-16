@@ -22,12 +22,11 @@ class CmsAccess(BaseModel):
 class RecruitmentAccess(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     active: bool
-    review: list[str]
-    manage_postings: list[str]
+    department_ids: list[str]
 
     @model_validator(mode="after")
     def validate_departments(self) -> "RecruitmentAccess":
-        departments = self.review + self.manage_postings
+        departments = self.department_ids
         if not self.active and departments:
             raise ValueError("inactive people cannot have recruitment grants")
         if any(str(UUID(value)) != value for value in departments):

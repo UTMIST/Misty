@@ -342,7 +342,6 @@ def recruitment_access(
     access = directory.get_recruitment_access(str(person_id))
     return RecruitmentAccessOut(
         active=access.active,
-        review=access.review,
-        manage_postings=access.manage_postings,
+        department_ids=access.department_ids,
         issuer=_issuer(),
     )

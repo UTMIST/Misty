@@ -1,65 +1,85 @@
 import { DirectoryUnavailable } from '../clients/directoryClient.js';
 import { defineCommand } from '../defineCommand.js';
+import { renderRecruitmentAccess } from '../messages/recruitmentAccess.js';
+import { AUTOCOMPLETE_TIMEOUT_MS } from './teamAutocomplete.js';
 
-const options = [
+export function validDepartment(id) {
+  return (
+    typeof id === 'string' &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)
+  );
+}
+
+const optionsFor = (grant) => [
   { name: 'user', type: 'user', required: true, description: 'Linked Discord member' },
   {
     name: 'department',
     type: 'string',
     required: true,
-    description: 'Hiring department UUID from the website',
-  },
-  {
-    name: 'permission',
-    type: 'string',
-    required: true,
-    description: 'Permission for this department',
-    choices: [
-      { name: 'Review applications', value: 'review' },
-      { name: 'Manage postings', value: 'manage_postings' },
-    ],
+    description: 'Choose a hiring department by owning team or website UUID',
+    async autocomplete({ typed, principal, ctx }) {
+      const roles = await ctx.directory.listManageableRecruitmentRoles({
+        requesterId: principal.person.id,
+        query: typed.slice(0, 64),
+        grant,
+        signal: AbortSignal.timeout(AUTOCOMPLETE_TIMEOUT_MS),
+      });
+      return roles
+        .filter((role) => validDepartment(role.department_id))
+        .map(({ team_slug, department_id }) => ({
+          name: `${team_slug.slice(0, 60)} · ${department_id}`,
+          value: department_id,
+        }));
+    },
   },
 ];
-const reply = (content) => ({ content, ephemeral: true });
 
 async function change({ principal, ctx, options, subcommand }) {
   if (
+    !['grant', 'revoke'].includes(subcommand) ||
     !options.user?.id ||
-    !['review', 'manage_postings'].includes(options.permission) ||
-    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(options.department)
+    !validDepartment(options.department)
   )
-    return reply('Choose a linked member, a department UUID and a valid permission.');
-  const grant = subcommand === 'grant';
+    return renderRecruitmentAccess('INVALID');
+  let target;
   try {
-    const target = await ctx.directory.getPersonByDiscordId(options.user.id);
-    if (!target) return reply('That Discord account has no Misty link.');
+    target = await ctx.directory.getPersonByDiscordId(options.user.id);
+  } catch (error) {
+    if (error instanceof DirectoryUnavailable) return renderRecruitmentAccess('DIRECTORY_DOWN');
+    throw error;
+  }
+  if (!target) return renderRecruitmentAccess('UNLINKED');
+  try {
     const result = await ctx.directory.changeRecruitmentAccess({
       requesterId: principal.person.id,
       personId: target.id,
       departmentId: options.department,
-      permission: options.permission,
-      grant,
+      grant: subcommand === 'grant',
     });
-    if (result === 'REFUSED')
-      return reply('Misty refused the change. Check the account and bot permissions.');
-    if (result === 'UNCHANGED') return reply('The permission was already set that way.');
-    return reply(grant ? 'Department permission granted.' : 'Department permission revoked.');
+    return renderRecruitmentAccess(result, subcommand);
   } catch (error) {
-    if (error instanceof DirectoryUnavailable) return reply('Misty could not confirm the change.');
+    if (error instanceof DirectoryUnavailable) return renderRecruitmentAccess('UNCONFIRMED');
     throw error;
   }
 }
 
 export default defineCommand({
   name: 'recruitment-access',
-  description: 'Manage MISTMatch permissions for one hiring department',
-  auth: 'superuser',
+  description: 'Manage posting and applicant review access for a hiring department',
+  auth: 'admin',
   subcommands: [
-    { name: 'grant', description: 'Grant a department permission', options, handler: change },
-    { name: 'revoke', description: 'Revoke a department permission', options, handler: change },
+    {
+      name: 'grant',
+      description: 'Grant the department role',
+      options: optionsFor(true),
+      handler: change,
+    },
+    {
+      name: 'revoke',
+      description: 'Revoke the department role',
+      options: optionsFor(false),
+      handler: change,
+    },
   ],
-  async handler(intent) {
-    const sub = this.subcommands.find(({ name }) => name === intent.subcommand);
-    return sub ? sub.handler(intent) : reply('Choose grant or revoke.');
-  },
+  handler: change,
 });

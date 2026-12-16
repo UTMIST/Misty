@@ -114,29 +114,30 @@ def check_website_access(
 
     recruitment_path = f"/v1/auth/people/{editor_id}/recruitment-access"
     dept = str(uuid4())
+    assert http(
+        directory_url,
+        f"/recruitment-access/roles/{dept}/owner",
+        key=provisioner,
+        payload={"team_slug": "cms_smoke"},
+        method="PUT",
+        on_behalf_of=superuser["id"],
+    ) == (200, {"changed": True})
     for grant in (True, False):
         assert http(
             directory_url,
             "/recruitment-access/assignments",
             key=provisioner,
             method="PATCH",
-            on_behalf_of=superuser["id"],
-            payload={
-                "person_id": editor_id,
-                "department_id": dept,
-                "permission": "review",
-                "grant": grant,
-            },
+            on_behalf_of=admin["id"],
+            payload={"person_id": editor_id, "department_id": dept, "grant": grant},
         ) == (200, {"changed": True})
         assert http(gateway_url, recruitment_path, key=website_key) == (
             200,
-            {
-                "issuer": issuer,
-                "active": True,
-                "review": [dept] if grant else [],
-                "manage_postings": [],
-            },
+            {"issuer": issuer, "active": True, "department_ids": [dept] if grant else []},
         )
+        assert http(
+            gateway_url, f"/v1/auth/people/{admin['id']}/recruitment-access", key=website_key
+        ) == (200, {"issuer": issuer, "active": True, "department_ids": []})
 
     path = f"/v1/auth/people/{editor_id}/cms-access"
     no_roles = (200, {"active": True, "roles": [], "issuer": issuer})

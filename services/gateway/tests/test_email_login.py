@@ -796,33 +796,53 @@ def test_only_unambiguous_cooldown_authorizes_another_send(
 
 def test_website_recruitment_grants_are_scoped_and_validated(login):
     client, store, _, _ = login
-    key, prefix, key_hash = generate_key()
-    store.create_api_key(
-        name="website", prefix=prefix, key_hash=key_hash, scopes=["recruitment:read"], actor="test"
-    )
+
+    def headers_for(scope):
+        key, prefix, key_hash = generate_key()
+        store.create_api_key(
+            name=scope, prefix=prefix, key_hash=key_hash, scopes=[scope], actor="test"
+        )
+        return {"X-API-Key": key}
+
     path = f"/v1/auth/people/{PERSON_ID}/recruitment-access"
-    headers = {"X-API-Key": key}
+    headers = headers_for("recruitment:read")
     department = str(uuid4())
-    body = {"active": True, "review": [department], "manage_postings": []}
+    granted = {"active": True, "department_ids": [department]}
+    body = granted
+    status = 200
+    calls = []
 
     def upstream(request):
+        calls.append(request)
         assert request.url.path == f"/recruitment-access/people/{PERSON_ID}"
         assert request.headers["X-API-Key"] == "test-directory-key"
-        return httpx.Response(200, json=body)
+        return httpx.Response(status, json=body)
 
     with httpx.Client(transport=httpx.MockTransport(upstream)) as http:
         directory = HttpDirectoryClient("http://directory", "test-directory-key", client=http)
         client.app.dependency_overrides[deps.get_directory] = lambda: directory
         assert client.get(path).status_code == 403
-        response = client.get(path, headers=headers)
-        assert response.status_code == 200
-        assert response.headers["Cache-Control"] == "no-store"
-        assert response.json() == {**body, "issuer": "misty:local"}
-        for field, value in [
-            ("active", False),
-            ("review", ["*"]),
-            ("manage_postings", ["bad"]),
-            ("roles", []),
+        assert client.get(path, headers=headers_for("cms:read")).status_code == 403
+        assert not calls
+        for body in [
+            granted,
+            {"active": True, "department_ids": []},
+            {"active": False, "department_ids": []},
         ]:
-            body = {"active": True, "review": [department], "manage_postings": [], field: value}
+            response = client.get(path, headers=headers)
+            assert response.status_code == 200
+            assert response.headers["Cache-Control"] == "no-store"
+            assert response.json() == {**body, "issuer": "misty:local"}
+        for body in [
+            {**granted, "active": False},
+            {**granted, "active": "yes"},
+            {**granted, "department_ids": ["*"]},
+            {**granted, "roles": []},
+            {"active": True, "review": [department], "manage_postings": []},
+        ]:
             assert client.get(path, headers=headers).status_code == 503
+        for status in (403, 404, 500):
+            body = granted
+            result = client.get(path, headers=headers)
+            assert result.status_code == 503
+            assert result.headers["Cache-Control"] == "no-store"

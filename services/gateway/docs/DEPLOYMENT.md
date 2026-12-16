@@ -109,7 +109,7 @@ include `recruitment:read` on the website gateway key in that environment,
 alongside `auth:email`, `auth:status` and `cms:read` where used. Keep the
 delegated write scope exclusive to the bot's directory key. Verify the
 [website response](API.md#website-recruitment-access) for a synthetic linked
-member before and after granting and revoking a department permission.
+member before and after an owning-team admin grants and revokes a department role.
 
 ## Verify the deployment
 

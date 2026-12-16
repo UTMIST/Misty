@@ -260,11 +260,15 @@ and skips them.
   existing list without removing ones already configured (atomic union through
   the directory's append endpoint).
 - `/channel-access clear` (admin) — clear the channel's team list (no document access).
-- `/recruitment-access grant` and `/recruitment-access revoke` let an active
-  Misty superuser set one linked member's `review` or `manage_postings`
-  permission for a website hiring department UUID. Use the [matching directory
-  environment](../services/team-tracking/docs/DEPLOYMENT.md#recruitment-permissions).
-  Replies are private. The directory key needs `recruitment:write:delegated`.
+- `/recruitment-assign-team department:<website UUID> team:<team>` lets a
+  superuser register or transfer a hiring department. Existing grants carry over.
+- `/recruitment-access grant user:<@mention> department:<department>` and
+  `/recruitment-access revoke` manage one role for posting and applicant review.
+  Search the picker by owning team or department UUID. Active directory admins
+  can manage roles owned by their current teams. Active superusers can manage
+  every role. All recipients need an explicit grant, including admins.
+  Replies are private. The bot needs the literal `recruitment:write:delegated`
+  scope in the [matching environment](../services/team-tracking/docs/DEPLOYMENT.md#recruitment-permissions).
 - `/cms-assign-team collection:<collection> team:<team>` (superuser) — register
   a website CMS role or transfer it to another active team. Existing editor
   grants carry over. The bot's directory key requires the literal

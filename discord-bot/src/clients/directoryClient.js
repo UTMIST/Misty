@@ -105,6 +105,31 @@ export function createDirectoryClient({ baseUrl, apiKey, fetchImpl = fetch }) {
     parseError: () => new DirectoryUnavailable('malformed directory response'),
   });
 
+  async function recruitmentResult(resp, parseJson) {
+    if (resp.status === 401) return 'DIRECTORY_KEY_REFUSED';
+    if (resp.status === 403) {
+      const body = await parseJson(resp).catch(() => null);
+      return body?.detail === 'missing scope: recruitment:write:delegated'
+        ? 'MISSING_SCOPE'
+        : 'FORBIDDEN';
+    }
+    if (resp.status === 404) {
+      const body = await parseJson(resp).catch(() => null);
+      return ['active team not found', 'member or department missing or ineligible'].includes(
+        body?.detail,
+      )
+        ? 'NOT_FOUND'
+        : 'ENDPOINT_MISSING';
+    }
+    if (resp.status === 409) return 'CONFLICT';
+    if (resp.status === 400 || resp.status === 422) return 'INVALID';
+    if (resp.status === 200) {
+      const body = await parseJson(resp);
+      if (typeof body?.changed === 'boolean') return body.changed ? 'CHANGED' : 'UNCHANGED';
+    }
+    throw new DirectoryUnavailable('unconfirmed recruitment role change');
+  }
+
   async function getByPath(path) {
     return send(path, {}, async (resp, parseJson) => {
       if (resp.status === 404) return null;
@@ -177,27 +202,52 @@ export function createDirectoryClient({ baseUrl, apiKey, fetchImpl = fetch }) {
       );
     },
 
-    async changeRecruitmentAccess({ requesterId, personId, departmentId, permission, grant }) {
+    async listManageableRecruitmentRoles({ requesterId, query, grant, signal }) {
+      const params = new URLSearchParams({ q: query, grant });
+      return send(
+        `/recruitment-access/roles?${params}`,
+        {
+          headers: { 'X-On-Behalf-Of': requesterId },
+          signal,
+        },
+        async (resp, parseJson) => {
+          if (!resp.ok) throw new DirectoryUnavailable('recruitment roles unavailable');
+          const roles = await parseJson(resp);
+          if (
+            !Array.isArray(roles) ||
+            roles.some(
+              (role) =>
+                typeof role?.department_id !== 'string' || typeof role?.team_slug !== 'string',
+            )
+          ) {
+            throw new DirectoryUnavailable('invalid recruitment roles');
+          }
+          return roles;
+        },
+      );
+    },
+
+    async assignRecruitmentOwner({ requesterId, departmentId, teamSlug }) {
+      return send(
+        `/recruitment-access/roles/${encodeURIComponent(departmentId)}/owner`,
+        {
+          method: 'PUT',
+          headers: { 'X-On-Behalf-Of': requesterId },
+          body: JSON.stringify({ team_slug: teamSlug }),
+        },
+        recruitmentResult,
+      );
+    },
+
+    async changeRecruitmentAccess({ requesterId, personId, departmentId, grant }) {
       return send(
         '/recruitment-access/assignments',
         {
           method: 'PATCH',
           headers: { 'X-On-Behalf-Of': requesterId },
-          body: JSON.stringify({
-            person_id: personId,
-            department_id: departmentId,
-            permission,
-            grant,
-          }),
+          body: JSON.stringify({ person_id: personId, department_id: departmentId, grant }),
         },
-        async (resp, parseJson) => {
-          if ([400, 401, 403, 404, 422].includes(resp.status)) return 'REFUSED';
-          if (resp.ok) {
-            const body = await parseJson(resp);
-            if (typeof body?.changed === 'boolean') return body.changed ? 'CHANGED' : 'UNCHANGED';
-          }
-          throw new DirectoryUnavailable('unconfirmed recruitment access change');
-        },
+        recruitmentResult,
       );
     },
 

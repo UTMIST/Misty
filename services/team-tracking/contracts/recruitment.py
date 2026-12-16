@@ -1,28 +1,56 @@
-"""Website department IDs are opaque. Global directory levels confer no hiring rights."""
+"""Each website department UUID identifies one team-owned recruitment role."""
 
-from typing import Literal
+from datetime import datetime
+from typing import Annotated
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, StrictBool
+from pydantic import BaseModel, ConfigDict, StrictBool, StringConstraints
+
+from contracts.types import DirectoryBase
+
+
+class RecruitmentOwner(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    team_slug: Annotated[str, StringConstraints(pattern=r"^[a-z0-9_.]+$")]
+
+
+class RecruitmentOwnership(DirectoryBase):
+    team_id: UUID
+
+
+class RecruitmentRole(BaseModel):
+    department_id: UUID
+    team_slug: str
+
+
+class RecruitmentGrant(DirectoryBase):
+    id: UUID
+    person_id: UUID
+    role_id: UUID
+    granted_by_person_id: UUID
+    revoked_at: datetime | None = None
+    revoked_by_person_id: UUID | None = None
 
 
 class RecruitmentChange(BaseModel):
     model_config = ConfigDict(extra="forbid")
     person_id: UUID
     department_id: UUID
-    permission: Literal["review", "manage_postings"]
     grant: StrictBool
 
 
 class RecruitmentAccess(BaseModel):
     active: bool
-    review: list[UUID]
-    manage_postings: list[UUID]
+    department_ids: list[UUID]
 
 
 class RecruitmentForbidden(ValueError):
-    """Only an active Misty superuser can change grants."""
+    """The attested requester cannot manage the role or its owner."""
 
 
 class RecruitmentTargetMissing(ValueError):
-    """The target must exist and must be active for a new grant."""
+    """Missing or ineligible team, role or recipient."""
+
+
+class RecruitmentRoleExists(ValueError):
+    """A different team registered this role concurrently."""

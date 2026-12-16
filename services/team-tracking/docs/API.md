@@ -85,20 +85,31 @@ Error responses always include a `detail` field in the JSON body describing the 
 
 ## Recruitment access
 
-`GET /recruitment-access/people/{person_id}` requires `recruitment:read`.
-The response contains `active` and independent `review` and `manage_postings`
-arrays of department UUIDs. Retired and missing members return `active:false`
-and empty arrays. A person's global level confers no recruitment access.
+Each website hiring department UUID identifies one recruitment role. The role
+covers posting and applicant review in that department.
 
-`PATCH /recruitment-access/assignments` accepts a JSON body with `person_id`,
-`department_id`, `permission` (either `review` or `manage_postings`) and
-a boolean `grant`. Only the trusted Discord bot should hold the literal
-`recruitment:write:delegated` scope. It attests the linked caller with
-`X-On-Behalf-Of`. The directory checks active superuser status on each write.
-A missing requester returns 400 and a refused caller returns 403. Missing
-targets and grants to inactive targets return 404. Revocation remains possible
-for retired members. Repeating the same change returns `{"changed":false}`.
-Each permission can be revoked without affecting the other.
+| Operation under `/recruitment-access` | Result |
+|---|---|
+| `GET /people/{person_id}` | Requires `recruitment:read`. Returns `active` and a sorted `department_ids` array. |
+| `PUT /roles/{department_id}/owner` | Send `{"team_slug":"engineering"}` to register a department or transfer its grants to another active team's management. Only active superusers can assign owners. |
+| `GET /roles` | Returns up to 25 manageable `department_id` and `team_slug` pairs. Filter by `q` and set `grant=false` for revocations. |
+| `PATCH /assignments` | Send `person_id`, `department_id` and a boolean `grant` to grant or revoke both capabilities together. |
+
+The last three operations require the literal `recruitment:write:delegated` scope
+on an issued bot key. The bot supplies the linked caller's Misty UUID in
+`X-On-Behalf-Of`. A missing requester returns 400, insufficient authority
+returns 403 and an unknown or ineligible target returns 404. A concurrent
+registration to a different owner returns 409. Repeating a completed write
+returns `{"changed":false}`.
+
+The picker and the write both check current authority. Active superusers can
+manage every registered role. Active directory admins need current membership
+on its owning team, from its start date up to but excluding its end date in UTC.
+The team-admin flag and job title grant no authority here. Any active person can
+receive an explicit grant. An admin can also revoke a retired person's grant or
+a grant for a retired team. Missing and retired people return `active:false` and
+an empty array. Retired teams suppress their roles until reactivation. Revoke
+any grants that should stay closed.
 
 ## CMS access
 

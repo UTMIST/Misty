@@ -212,15 +212,16 @@ published-content access follows the website's own publication policy.
 `GET /v1/auth/people/{person_id}/recruitment-access` requires
 `recruitment:read`, with email login enabled. It shares the status quota,
 uses `Cache-Control: no-store`, and returns only the issuer, activity and
-the two independent department lists.
+the department UUIDs where the linked person has a current Recruitment role.
+Each role permits posting and review together.
 
 ```json
-{"issuer":"misty:staging","active":true,"review":["35942e21-b040-4865-b392-7837fdf4dd37"],"manage_postings":[]}
+{"issuer":"misty:staging","active":true,"department_ids":["35942e21-b040-4865-b392-7837fdf4dd37"]}
 ```
 
 Use the stored, issuer-bound link from the website session for each lookup.
 Missing and retired members have no grants. Treat inactive identities, empty
-grants for the requested operation, mismatched issuers, and all errors as
+department lists, mismatched issuers, and all errors as
 denials. A malformed directory response or an outage returns 503. Enforce the
 posting's current department and any destination department on the website.
 

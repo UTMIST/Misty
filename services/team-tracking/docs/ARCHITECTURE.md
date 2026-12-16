@@ -396,10 +396,17 @@ See [the HTTP contract, adoption policy and recovery guide](GITHUB-TEAMS.md).
 
 ## Recruitment permissions
 
-The website supplies stable department UUIDs. The directory stores one row
-per person and department, with independent review and posting management
-permissions. Revocation clears only the requested permission. A global level
-never grants access to a department. The directory checks the delegated
-superuser and target under row locks in the same transaction as the change.
-The [gateway contract](../../gateway/docs/API.md#website-recruitment-access)
-returns current grants only for active members.
+The website owns hiring department UUIDs. Each UUID is the primary key of a
+`recruitment_roles` row with one owning team. A team can own multiple roles.
+A superuser can transfer ownership without changing recipients. The directory
+serializes transfers with assignments and checks the same current admin,
+membership and superuser rules as CMS. This trusts admins who can change
+directory memberships, including their own. The policy does not check VP titles.
+
+`recruitment_grants` records each grant and soft revocation with the human
+requester and the service actor. One open grant per person and department
+permits posting and review. Membership determines who manages grants. Only
+explicit grants for active people and active owning teams reach the
+[gateway](../../gateway/docs/API.md#website-recruitment-access). Changes to a
+recipient's team membership do not revoke an explicit grant. Review grants
+when moving a department or offboarding someone.

@@ -102,7 +102,7 @@ TT_DATABASE_URL="<team-tracking Neon branch>" \
 | `channels:read` | GET /channels/{guild_id}/{channel_id}/teams |
 | `channels:write` | PUT / DELETE /channels/{guild_id}/{channel_id}/teams, POST .../teams/append |
 | `recruitment:read` | Read current department grants through the gateway |
-| `recruitment:write:delegated` | Trusted Discord bot attests a superuser for grant changes |
+| `recruitment:write:delegated` | Trusted Discord bot attests the manager for role operations |
 | `cms:read` | GET /cms-access/roles, GET /cms-access/people/{person_id} |
 | `cms:write` | PATCH /cms-access/assignments (trusted Discord bot) |
 | `cms:configure:delegated` | Trusted Discord bot attests a linked superuser for CMS owner assignment |
@@ -111,15 +111,21 @@ TT_DATABASE_URL="<team-tracking Neon branch>" \
 
 ### Recruitment permissions
 
-Apply migration **018** before enabling MISTMatch staff access. It starts with
-no grants. Give the gateway directory key `recruitment:read` and the Discord
-bot key `recruitment:write:delegated`. Use the website's
-`recruitment_departments.id` from the same environment for each assignment.
-Misty stores opaque UUIDs. The website owns their meaning. A superuser can use
-`/recruitment-access grant` or `/recruitment-access revoke` for each member,
-department and permission. Check both access and revocation via the
-[gateway](../../gateway/docs/API.md#website-recruitment-access) before rollout.
-Downgrading 018 removes these grants. Export them first if they must survive.
+Apply migration **018** before enabling MISTMatch staff access. It starts
+with no owners or grants. Give the gateway directory key `recruitment:read`
+and the Discord bot key `recruitment:write:delegated`. Register the bot commands.
+
+1. Copy the website's `recruitment_departments.id` in the same environment.
+   A superuser runs `/recruitment-assign-team` with that UUID and the owning team.
+   Verify the UUID carefully. Misty has no copy of the website's department catalog.
+2. An active Misty admin on the owning team or a superuser runs
+   `/recruitment-access grant`. Pick the department by team or UUID and select
+   the linked Discord member. The role covers posting and review.
+3. Verify the [gateway response](../../gateway/docs/API.md#website-recruitment-access)
+   before and after `/recruitment-access revoke`. Check an unrelated department
+   stays inaccessible. Audit grants on ownership changes since they carry over.
+
+Downgrading 018 removes role mappings and grant history. Export them first if needed.
 
 ### Provision website CMS roles
 

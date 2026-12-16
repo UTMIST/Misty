@@ -13,6 +13,7 @@ from person_search_contract import check_person_search_contract
 from cms_access_cases import check_cms_access
 from conftest import freeze_membership_clock
 from contracts.cms import CmsAccessChange
+from contracts.recruitment import RecruitmentChange
 from contracts.types import (
     PendingGroupChange,
     PersonCreate,
@@ -1009,7 +1010,41 @@ def test_verified_github_identity_contract(adapter):
     check_github_identity_contract(adapter)
 
 
-def test_recruitment_access(adapter):
+def test_recruitment_access(adapter, monkeypatch):
     from recruitment_cases import check_recruitment_access
 
-    check_recruitment_access(adapter)
+    today, _ = freeze_membership_clock(monkeypatch, postgres, local_date_ahead=True)
+    check_recruitment_access(adapter, today)
+
+
+def test_recruitment_grant_history_survives_transfer_and_regrant(adapter, clean_db):
+    root = adapter.create_person(
+        PersonCreate(
+            display_name="Owner", primary_email="owner@example.com", access_level="superuser"
+        ),
+        actor="seed",
+    )
+    director = adapter.create_person(
+        PersonCreate(display_name="Director", primary_email="director@example.com"), actor="seed"
+    )
+    department = uuid4()
+    for slug in ("first", "second"):
+        adapter.create_team(TeamCreate(slug=slug, label=slug), actor="seed")
+        assert adapter.assign_recruitment_owner(department, slug, requester_id=root.id, actor=slug)
+        change = RecruitmentChange(person_id=director.id, department_id=department, grant=True)
+        if slug == "second":
+            assert adapter.change_recruitment_access(
+                change.model_copy(update={"grant": False}), requester_id=root.id, actor="revoker"
+            )
+        assert adapter.change_recruitment_access(change, requester_id=root.id, actor=slug)
+    with clean_db.connect() as conn:
+        assert conn.execute(text("SELECT created_by, updated_by FROM recruitment_roles")).one() == (
+            "first",
+            "second",
+        )
+        assert conn.execute(
+            text(
+                "SELECT created_by, updated_by, granted_by_person_id, revoked_by_person_id "
+                "FROM recruitment_grants ORDER BY created_by"
+            )
+        ).all() == [("first", "revoker", root.id, root.id), ("second", "second", root.id, None)]
