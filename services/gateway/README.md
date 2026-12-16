@@ -229,7 +229,9 @@ Scopes recognized today:
 
 - `resolve:discord` — Discord resolution.
 - `auth:email` — start and confirm email login.
-- `auth:status` — environment issuer and active-person status for compute sessions.
+- `auth:status` — environment issuer and active-person status.
+- `cms:read` — [website roles](docs/API.md#website-cms-access), including analytics.
+- `recruitment:read` — [current recruitment department grants](docs/API.md#website-recruitment-access).
 
 `platform_auth` also treats `admin` as a wildcard that satisfies every scope
 check. The CLI rejects `admin`, unknown scopes, and missing scopes. There is no bootstrap path that

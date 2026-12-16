@@ -38,6 +38,7 @@ Each endpoint requires a specific scope. A key only reaches an endpoint if its s
 | Providers | `providers:read` |
 | Identifiers | `identifiers:read`, `identifiers:write` |
 | Channels | `channels:read`, `channels:write` |
+| Recruitment access | `recruitment:read`, `recruitment:write:delegated` |
 | CMS access | `cms:read`, `cms:write`, `cms:configure:delegated` |
 | Dev-only | `dev:spoof` — legacy marker; refused against `TT_ENV=production` at both issuance and request time |
 | Wildcard | `admin` — grants every scope, but does NOT satisfy the `dev:spoof` guard |
@@ -81,6 +82,35 @@ Error responses always include a `detail` field in the JSON body describing the 
 > The curl examples below use the dev bootstrap key `dev-api-key-change-me` so they work against a fresh local `.env`. In production, substitute a real issued `tt_<prefix>_<secret>` key with the scope the endpoint requires.
 
 ---
+
+## Recruitment access
+
+Each website hiring department UUID identifies one recruitment role. The role
+covers posting and applicant review in that department.
+
+| Operation under `/recruitment-access` | Result |
+|---|---|
+| `GET /people/{person_id}` | Requires `recruitment:read`. Returns `active` and a sorted `department_ids` array. |
+| `PUT /roles/{department_id}/owner` | Send `{"team_slug":"engineering"}` to register a department or transfer its grants to another active team's management. Only active superusers can assign owners. |
+| `GET /roles` | Returns up to 25 manageable `department_id` and `team_slug` pairs. Filter by `q` and set `grant=false` for revocations. |
+| `GET /roles/{department_id}/grants` | Returns up to 25 unrevoked grants by person ID, including retired recipients. Filter by partial name or person UUID in `q`. Each result contains only `person_id` and `display_name`. Returns an empty list outside the caller's manageable departments. |
+| `PATCH /assignments` | Send `person_id`, `department_id` and a boolean `grant` to grant or revoke both capabilities together. |
+
+The last four operations require the literal `recruitment:write:delegated` scope
+on an issued bot key. The bot supplies the linked caller's Misty UUID in
+`X-On-Behalf-Of`. A missing requester returns 400, insufficient authority
+returns 403 and an unknown or ineligible target returns 404. A concurrent
+registration to a different owner returns 409. Repeating a completed write
+returns `{"changed":false}`.
+
+The picker and the write both check current authority. Active superusers can
+manage every registered role. Active directory admins need current membership
+on its owning team, from its start date up to but excluding its end date in UTC.
+The team-admin flag and job title grant no authority here. Any active person can
+receive an explicit grant. An admin can also revoke a retired person's grant or
+a grant for a retired team. Missing and retired people return `active:false` and
+an empty array. Retired teams suppress their roles until reactivation. Revoke
+any grants that should stay closed.
 
 ## CMS access
 

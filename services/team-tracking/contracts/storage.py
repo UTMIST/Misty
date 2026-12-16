@@ -30,6 +30,12 @@ from contracts.types import (
 
 
 from contracts.github import GitHubTeamMapping
+from contracts.recruitment import (
+    RecruitmentAccess,
+    RecruitmentChange,
+    RecruitmentRecipient,
+    RecruitmentRole,
+)
 from contracts.cms import CmsAccess, CmsAccessChange, WebsiteCmsRoleId
 
 
@@ -63,6 +69,34 @@ class StorageAdapter(Protocol):
         self, requester_id: UUID, query: str, *, grant: bool
     ) -> list[str]:
         """Find up to 25 sorted role IDs the active requester can manage for this operation."""
+        ...
+
+    def assign_recruitment_owner(
+        self, department_id: UUID, team_slug: str, *, requester_id: UUID, actor: str
+    ) -> bool:
+        """Superusers can assign or transfer a department without changing its grants."""
+        ...
+
+    def list_manageable_recruitment_roles(
+        self, requester_id: UUID, query: str, *, grant: bool
+    ) -> list[RecruitmentRole]:
+        """Up to 25 departments this requester can grant or revoke."""
+        ...
+
+    def list_recruitment_recipients(
+        self, requester_id: UUID, department_id: UUID, query: str
+    ) -> list[RecruitmentRecipient]:
+        """Up to 25 unrevoked grants visible to this department's managers."""
+        ...
+
+    def get_recruitment_access(self, person_id: UUID) -> RecruitmentAccess:
+        """Return current department grants, empty for inactive or unknown people."""
+        ...
+
+    def change_recruitment_access(
+        self, change: RecruitmentChange, *, requester_id: UUID, actor: str
+    ) -> bool:
+        """Verify current ownership, active rank and membership at write time."""
         ...
 
     def get_cms_access(self, person_id: UUID) -> CmsAccess:

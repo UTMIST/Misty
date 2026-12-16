@@ -13,6 +13,7 @@ from person_search_contract import check_person_search_contract
 from cms_access_cases import check_cms_access
 from conftest import freeze_membership_clock
 from contracts.cms import CmsAccessChange
+from contracts.recruitment import RecruitmentChange, RecruitmentForbidden
 from contracts.types import (
     PendingGroupChange,
     PersonCreate,
@@ -1007,3 +1008,84 @@ def test_verified_github_identity_contract(adapter):
     from github_identity_contract import check_github_identity_contract
 
     check_github_identity_contract(adapter)
+
+
+def test_recruitment_access(adapter, monkeypatch):
+    from recruitment_cases import check_recruitment_access
+
+    today, _ = freeze_membership_clock(monkeypatch, postgres, local_date_ahead=True)
+    check_recruitment_access(adapter, today)
+
+
+def test_recruitment_owner_denies_admin_before_waiting_for_locks(adapter, clean_db):
+    admin = adapter.create_person(
+        PersonCreate(display_name="Admin", primary_email="admin@example.com", access_level="admin"),
+        actor="seed",
+    )
+    engine = create_engine(clean_db.url, connect_args={"options": "-c lock_timeout=250ms"})
+    try:
+        with clean_db.begin() as blocker:
+            blocker.execute(text("LOCK TABLE recruitment_roles, teams IN ACCESS EXCLUSIVE MODE"))
+            with pytest.raises(RecruitmentForbidden):
+                PostgresStorageAdapter(engine).assign_recruitment_owner(
+                    uuid4(), "eng", requester_id=admin.id, actor="bot"
+                )
+    finally:
+        engine.dispose()
+
+
+def test_recruitment_owner_rechecks_superuser_after_team_lock(adapter, clean_db, cms_provisioner):
+    team = adapter.create_team(TeamCreate(slug="eng", label="Engineering"), actor="seed")
+
+    def demote_after_team_lock(conn, cursor, statement, parameters, context, executemany):
+        if "FROM teams" in statement and "FOR SHARE" in statement:
+            with clean_db.begin() as other:
+                other.execute(text("SET LOCAL lock_timeout = '1s'"))
+                other.execute(
+                    text("UPDATE people SET access_level = 'admin' WHERE id = :id"),
+                    {"id": cms_provisioner.id},
+                )
+
+    event.listen(clean_db, "after_cursor_execute", demote_after_team_lock)
+    try:
+        with pytest.raises(RecruitmentForbidden):
+            adapter.assign_recruitment_owner(
+                uuid4(), team.slug, requester_id=cms_provisioner.id, actor="bot"
+            )
+    finally:
+        event.remove(clean_db, "after_cursor_execute", demote_after_team_lock)
+    with clean_db.connect() as conn:
+        assert conn.scalar(text("SELECT count(*) FROM recruitment_roles")) == 0
+
+
+def test_recruitment_grant_history_survives_transfer_and_regrant(adapter, clean_db):
+    root = adapter.create_person(
+        PersonCreate(
+            display_name="Owner", primary_email="owner@example.com", access_level="superuser"
+        ),
+        actor="seed",
+    )
+    director = adapter.create_person(
+        PersonCreate(display_name="Director", primary_email="director@example.com"), actor="seed"
+    )
+    department = uuid4()
+    for slug in ("first", "second"):
+        adapter.create_team(TeamCreate(slug=slug, label=slug), actor="seed")
+        assert adapter.assign_recruitment_owner(department, slug, requester_id=root.id, actor=slug)
+        change = RecruitmentChange(person_id=director.id, department_id=department, grant=True)
+        if slug == "second":
+            assert adapter.change_recruitment_access(
+                change.model_copy(update={"grant": False}), requester_id=root.id, actor="revoker"
+            )
+        assert adapter.change_recruitment_access(change, requester_id=root.id, actor=slug)
+    with clean_db.connect() as conn:
+        assert conn.execute(text("SELECT created_by, updated_by FROM recruitment_roles")).one() == (
+            "first",
+            "second",
+        )
+        assert conn.execute(
+            text(
+                "SELECT created_by, updated_by, granted_by_person_id, revoked_by_person_id "
+                "FROM recruitment_grants ORDER BY created_by"
+            )
+        ).all() == [("first", "revoker", root.id, root.id), ("second", "second", root.id, None)]

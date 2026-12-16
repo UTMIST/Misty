@@ -7,11 +7,20 @@ from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, delete, func, insert, or_, select, text, update
+from sqlalchemy import Table, Text, and_, delete, func, insert, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
+from contracts.recruitment import (
+    RecruitmentAccess,
+    RecruitmentChange,
+    RecruitmentForbidden,
+    RecruitmentRecipient,
+    RecruitmentRole,
+    RecruitmentRoleExists,
+    RecruitmentTargetMissing,
+)
 from contracts.cms import (
     WEBSITE_CMS_ROLE_IDS,
     CmsAccess,
@@ -49,6 +58,8 @@ from src.storage.errors import UnknownParentTeamError
 from src.storage.schema import (
     api_keys,
     channel_team_access,
+    recruitment_grants,
+    recruitment_roles,
     cms_grants,
     cms_roles,
     people,
@@ -65,13 +76,17 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _require_cms_superuser(conn: Connection, requester_id: UUID, *, lock: bool) -> None:
+def _is_active_superuser(conn: Connection, requester_id: UUID, *, lock: bool) -> bool:
     query = select(people.c.id).where(
         people.c.id == requester_id, people.c.active.is_(True), people.c.access_level == "superuser"
     )
     if lock:
         query = query.with_for_update(read=True)
-    if conn.scalar(query) is None:
+    return conn.scalar(query) is not None
+
+
+def _require_cms_superuser(conn: Connection, requester_id: UUID, *, lock: bool) -> None:
+    if not _is_active_superuser(conn, requester_id, lock=lock):
         raise CmsAccessForbidden("an active Misty superuser is required to provision CMS roles")
 
 
@@ -83,6 +98,99 @@ def _current_team_membership(person_id, team_id):
         team_memberships.c.started_at <= today,
         or_(team_memberships.c.ended_at.is_(None), team_memberships.c.ended_at > today),
     )
+
+
+def _manageable_by(requester_id, team_id):
+    return and_(
+        people.c.active.is_(True),
+        or_(
+            people.c.access_level == "superuser",
+            and_(
+                people.c.access_level == "admin",
+                _current_team_membership(requester_id, team_id).exists(),
+            ),
+        ),
+    )
+
+
+def _role_eligibility(
+    conn: Connection, team_id: UUID, requester_id: UUID, person_id: UUID, grant: bool
+) -> tuple[bool, bool]:
+    """After locking the owner, check manager authority then recipient eligibility."""
+    active_team = conn.scalar(
+        select(teams.c.active).where(teams.c.id == team_id).with_for_update(read=True)
+    )
+
+    # Lock in a stable order. The target lock serializes grant/revoke,
+    # and the requester lock holds active status and rank through commit.
+    users = conn.execute(
+        select(people.c.id, people.c.active, people.c.access_level)
+        .where(people.c.id.in_([requester_id, person_id]))
+        .order_by(people.c.id)
+        .with_for_update(key_share=True)
+    ).all()
+    by_id = {row.id: row for row in users}
+    requester = by_id.get(requester_id)
+    if (
+        requester is None
+        or not requester.active
+        or requester.access_level not in ("admin", "superuser")
+        or (
+            requester.access_level == "admin"
+            and conn.scalar(
+                _current_team_membership(requester.id, team_id).with_for_update(read=True)
+            )
+            is None
+        )
+    ):
+        return False, False
+
+    person = by_id.get(person_id)
+    return True, person is not None and (not grant or (person.active and active_team))
+
+
+def _set_grant(
+    conn: Connection,
+    grants: Table,
+    role_id: str | UUID,
+    requester_id: UUID,
+    person_id: UUID,
+    grant: bool,
+    actor: str,
+) -> bool:
+    """Keep a history of explicit grants, independent of the role's current owner."""
+    if grant:
+        stmt = (
+            pg_insert(grants)
+            .values(
+                person_id=person_id,
+                role_id=role_id,
+                granted_by_person_id=requester_id,
+                created_by=actor,
+                updated_by=actor,
+            )
+            .on_conflict_do_nothing(
+                index_elements=[grants.c.person_id, grants.c.role_id],
+                index_where=grants.c.revoked_at.is_(None),
+            )
+        )
+    else:
+        now = _now()
+        stmt = (
+            update(grants)
+            .where(
+                grants.c.person_id == person_id,
+                grants.c.role_id == role_id,
+                grants.c.revoked_at.is_(None),
+            )
+            .values(
+                revoked_at=now,
+                revoked_by_person_id=requester_id,
+                updated_at=now,
+                updated_by=actor,
+            )
+        )
+    return conn.scalar(stmt.returning(grants.c.id)) is not None
 
 
 def _constraint_name(e: IntegrityError) -> str | None:
@@ -279,14 +387,7 @@ class PostgresStorageAdapter:
             .join(teams, teams.c.id == cms_roles.c.team_id)
             .join(people, people.c.id == requester_id)
             .where(
-                people.c.active.is_(True),
-                or_(
-                    people.c.access_level == "superuser",
-                    and_(
-                        people.c.access_level == "admin",
-                        _current_team_membership(requester_id, cms_roles.c.team_id).exists(),
-                    ),
-                ),
+                _manageable_by(requester_id, cms_roles.c.team_id),
                 cms_roles.c.id.in_(WEBSITE_CMS_ROLE_IDS),
                 func.strpos(cms_roles.c.id, query) > 0,
             )
@@ -297,6 +398,147 @@ class PostgresStorageAdapter:
             stmt = stmt.where(teams.c.active.is_(True))
         with self._engine.connect() as conn:
             return list(conn.scalars(stmt))
+
+    def assign_recruitment_owner(
+        self, department_id: UUID, team_slug: str, *, requester_id: UUID, actor: str
+    ) -> bool:
+        roles = recruitment_roles.c
+        owner = select(roles.team_id).where(roles.id == department_id)
+        with self._engine.begin() as conn:
+            # Deny early, but preserve the role → team → person lock order used by grants.
+            if not _is_active_superuser(conn, requester_id, lock=False):
+                raise RecruitmentForbidden()
+            current = conn.scalar(owner.with_for_update(key_share=True))
+            team_id = conn.scalar(
+                select(teams.c.id)
+                .where(teams.c.slug == team_slug, teams.c.active.is_(True))
+                .with_for_update(read=True)
+            )
+            if not _is_active_superuser(conn, requester_id, lock=True):
+                raise RecruitmentForbidden()
+            if team_id is None:
+                raise RecruitmentTargetMissing()
+            if current == team_id:
+                return False
+            if current is None:
+                inserted = conn.scalar(
+                    pg_insert(recruitment_roles)
+                    .values(id=department_id, team_id=team_id, created_by=actor, updated_by=actor)
+                    .on_conflict_do_nothing(index_elements=[roles.id])
+                    .returning(roles.id)
+                )
+                if inserted is None:
+                    if conn.scalar(owner) == team_id:
+                        return False
+                    raise RecruitmentRoleExists()
+            else:
+                conn.execute(
+                    update(recruitment_roles)
+                    .where(roles.id == department_id)
+                    .values(team_id=team_id, updated_by=actor, updated_at=_now())
+                )
+            return True
+
+    def list_manageable_recruitment_roles(
+        self, requester_id: UUID, query: str, *, grant: bool
+    ) -> list[RecruitmentRole]:
+        roles = recruitment_roles.c
+        stmt = (
+            select(roles.id, teams.c.slug)
+            .join(teams, teams.c.id == roles.team_id)
+            .join(people, people.c.id == requester_id)
+            .where(
+                _manageable_by(requester_id, roles.team_id),
+                or_(
+                    func.strpos(teams.c.slug, query) > 0,
+                    func.strpos(roles.id.cast(Text), query) > 0,
+                ),
+            )
+            .order_by(roles.id)
+            .limit(25)
+        )
+        if grant:
+            stmt = stmt.where(teams.c.active.is_(True))
+        with self._engine.connect() as conn:
+            return [
+                RecruitmentRole(department_id=row.id, team_slug=row.slug)
+                for row in conn.execute(stmt)
+            ]
+
+    def list_recruitment_recipients(
+        self, requester_id: UUID, department_id: UUID, query: str
+    ) -> list[RecruitmentRecipient]:
+        recipient = people.alias("recipient")
+        grants = recruitment_grants.c
+        stmt = (
+            select(grants.person_id, recipient.c.display_name)
+            .select_from(recruitment_grants)
+            .join(recruitment_roles, recruitment_roles.c.id == grants.role_id)
+            .join(people, people.c.id == requester_id)
+            .join(recipient, recipient.c.id == grants.person_id)
+            .where(
+                grants.role_id == department_id,
+                grants.revoked_at.is_(None),
+                _manageable_by(requester_id, recruitment_roles.c.team_id),
+                or_(
+                    func.strpos(func.lower(recipient.c.display_name), query) > 0,
+                    func.strpos(grants.person_id.cast(Text), query) > 0,
+                ),
+            )
+            .order_by(grants.person_id)
+            .limit(25)
+        )
+        with self._engine.connect() as conn:
+            return [RecruitmentRecipient(**row) for row in conn.execute(stmt).mappings()]
+
+    def get_recruitment_access(self, person_id: UUID) -> RecruitmentAccess:
+        grants = recruitment_grants.c
+        visible = (
+            select(grants.person_id, grants.role_id)
+            .join(recruitment_roles, recruitment_roles.c.id == grants.role_id)
+            .join(teams, teams.c.id == recruitment_roles.c.team_id)
+            .where(
+                grants.person_id == person_id, grants.revoked_at.is_(None), teams.c.active.is_(True)
+            )
+            .subquery()
+        )
+        stmt = (
+            select(visible.c.role_id)
+            .select_from(people.outerjoin(visible, visible.c.person_id == people.c.id))
+            .where(people.c.id == person_id, people.c.active.is_(True))
+            .order_by(visible.c.role_id)
+        )
+        with self._engine.connect() as conn:
+            ids = conn.scalars(stmt).all()
+        return RecruitmentAccess(active=bool(ids), department_ids=[d for d in ids if d is not None])
+
+    def change_recruitment_access(
+        self, change: RecruitmentChange, *, requester_id: UUID, actor: str
+    ) -> bool:
+        with self._engine.begin() as conn:
+            team_id = conn.scalar(
+                select(recruitment_roles.c.team_id)
+                .where(recruitment_roles.c.id == change.department_id)
+                .with_for_update(read=True)
+            )
+            if team_id is None:
+                raise RecruitmentTargetMissing()
+            authorized, eligible = _role_eligibility(
+                conn, team_id, requester_id, change.person_id, change.grant
+            )
+            if not authorized:
+                raise RecruitmentForbidden()
+            if not eligible:
+                raise RecruitmentTargetMissing()
+            return _set_grant(
+                conn,
+                recruitment_grants,
+                change.department_id,
+                requester_id,
+                change.person_id,
+                change.grant,
+                actor,
+            )
 
     def get_cms_access(self, person_id: UUID) -> CmsAccess:
         visible_roles = (
@@ -331,69 +573,22 @@ class PostgresStorageAdapter:
             )
             if team_id is None:
                 raise CmsAccessNotFound("CMS role not found")
-            active_team = conn.scalar(
-                select(teams.c.active).where(teams.c.id == team_id).with_for_update(read=True)
+            authorized, eligible = _role_eligibility(
+                conn, team_id, payload.requester_id, payload.person_id, grant
             )
-
-            # Lock in a stable order. The target lock serializes grant/revoke,
-            # and the requester lock holds active status and rank through commit.
-            users = conn.execute(
-                select(people.c.id, people.c.active, people.c.access_level)
-                .where(people.c.id.in_([payload.requester_id, payload.person_id]))
-                .order_by(people.c.id)
-                .with_for_update(key_share=True)
-            ).all()
-            by_id = {row.id: row for row in users}
-            requester = by_id.get(payload.requester_id)
-            if (
-                requester is None
-                or not requester.active
-                or requester.access_level not in ("admin", "superuser")
-                or (
-                    requester.access_level == "admin"
-                    and conn.scalar(
-                        _current_team_membership(requester.id, team_id).with_for_update(read=True)
-                    )
-                    is None
-                )
-            ):
+            if not authorized:
                 raise CmsAccessForbidden("requester cannot manage this CMS role")
-
-            person = by_id.get(payload.person_id)
-            if person is None or (grant and (not person.active or not active_team)):
+            if not eligible:
                 raise CmsAccessNotFound("active target or CMS role not found")
-            if grant:
-                stmt = (
-                    pg_insert(cms_grants)
-                    .values(
-                        person_id=person.id,
-                        role_id=payload.role_id,
-                        granted_by_person_id=requester.id,
-                        created_by=actor,
-                        updated_by=actor,
-                    )
-                    .on_conflict_do_nothing(
-                        index_elements=[cms_grants.c.person_id, cms_grants.c.role_id],
-                        index_where=cms_grants.c.revoked_at.is_(None),
-                    )
-                )
-            else:
-                now = _now()
-                stmt = (
-                    update(cms_grants)
-                    .where(
-                        cms_grants.c.person_id == person.id,
-                        cms_grants.c.role_id == payload.role_id,
-                        cms_grants.c.revoked_at.is_(None),
-                    )
-                    .values(
-                        revoked_at=now,
-                        revoked_by_person_id=requester.id,
-                        updated_at=now,
-                        updated_by=actor,
-                    )
-                )
-            return conn.scalar(stmt.returning(cms_grants.c.id)) is not None
+            return _set_grant(
+                conn,
+                cms_grants,
+                payload.role_id,
+                payload.requester_id,
+                payload.person_id,
+                grant,
+                actor,
+            )
 
     # --- People ---
 

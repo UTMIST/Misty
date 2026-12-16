@@ -393,3 +393,20 @@ See [the identity/OAuth contract and operations guide](../../connectors/docs/GIT
 ## Managed GitHub team mappings (#405)
 
 See [the HTTP contract, adoption policy and recovery guide](GITHUB-TEAMS.md).
+
+## Recruitment permissions
+
+The website owns hiring department UUIDs. Each UUID is the primary key of a
+`recruitment_roles` row with one owning team. A team can own multiple roles.
+A superuser can transfer ownership without changing recipients. The directory
+serializes transfers with assignments and checks the same current admin,
+membership and superuser rules as CMS. This trusts admins who can change
+directory memberships, including their own. The policy does not check VP titles.
+
+`recruitment_grants` records each grant and soft revocation with the human
+requester and the service actor. One open grant per person and department
+permits posting and review. Membership determines who manages grants. Only
+explicit grants for active people and active owning teams reach the
+[gateway](../../gateway/docs/API.md#website-recruitment-access). Changes to a
+recipient's team membership do not revoke an explicit grant. Review grants
+when moving a department or offboarding someone.

@@ -5,7 +5,7 @@ from pydantic import ValidationError
 
 from platform_auth.telemetry import trace_headers
 
-from contracts.directory import CmsAccess, DirectoryTimeout, DirectoryUnavailable
+from contracts.directory import RecruitmentAccess, CmsAccess, DirectoryTimeout, DirectoryUnavailable
 
 _TIMEOUT = httpx.Timeout(5.0)
 
@@ -76,6 +76,13 @@ class HttpDirectoryClient:
 
     def get_person(self, person_id: str) -> dict | None:
         return self._request("GET", f"/people/{quote(person_id, safe='')}")
+
+    def get_recruitment_access(self, person_id: str) -> RecruitmentAccess:
+        result = self._request("GET", f"/recruitment-access/people/{quote(person_id, safe='')}")
+        try:
+            return RecruitmentAccess.model_validate(result)
+        except ValidationError:
+            raise DirectoryUnavailable("invalid directory recruitment access response") from None
 
     def get_cms_access(self, person_id: str) -> CmsAccess:
         result = self._request("GET", f"/cms-access/people/{quote(person_id, safe='')}")
