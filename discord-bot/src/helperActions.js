@@ -28,15 +28,20 @@ export function combineHelperActions(actions) {
   // another department's previously unique team slug ambiguous.
   const recruitment = actions.map((a) => a.websiteTarget).filter((t) => t?.departmentId);
   const transfers = recruitment.filter((target) => target.assignedTeam);
-  for (const grant of recruitment) {
-    if (grant.assignedTeam) continue;
-    if (
-      transfers.some(
-        (t) => t.departmentId === grant.departmentId || t.assignedTeam === grant.lookupTeam,
+  function checkTransfers() {
+    if (!transfers.length) return;
+    for (const grant of recruitment) {
+      if (grant.assignedTeam) continue;
+      if (
+        transfers.some(
+          (t) => t.departmentId === grant.departmentId || t.assignedTeam === grant.lookupTeam,
+        ) ||
+        grant.fillsLookup(transfers)
       )
-    )
-      throw new RecruitmentOwnershipConflict('Separate department transfers from grant changes.');
+        throw new RecruitmentOwnershipConflict('Separate department transfers from grant changes.');
+    }
   }
+  checkTransfers();
   const targets = actions.flatMap((action) => [
     ...(action.membershipTarget
       ? [JSON.stringify([action.membershipTarget.personId, action.membershipTarget.teamId])]
@@ -55,6 +60,7 @@ export function combineHelperActions(actions) {
     summary: actions.map((action, i) => `${i + 1}. ${action.summary}`).join('\n\n'),
     async check(checks = new Map()) {
       for (const action of actions) await checkOnce(checks, action, () => action.check(checks));
+      checkTransfers();
     },
     setExpiresAt(expiresAt) {
       for (const action of actions) action.setExpiresAt?.(expiresAt);

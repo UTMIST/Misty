@@ -362,6 +362,26 @@ test('a definite website rejection does not stop an independent write', async ()
   );
 });
 
+function recruitmentReply(f, inputs) {
+  f.ctx.llmClient.chat = async () => ({
+    stop_reason: 'tool_use',
+    usage: { output_tokens: 80 },
+    content_blocks: inputs.map((input, i) => ({
+      type: 'tool_use',
+      id: String(i),
+      name: 'recruitment_access',
+      input,
+    })),
+  });
+  return prepareHelperReply(
+    f.ctx,
+    [{ role: 'user', text: 'Transfer the department and update access.' }],
+    f.principal,
+    { kind: 'person' },
+    f.request,
+  );
+}
+
 test('a department transfer and grant or revoke require separate requests in either order', async () => {
   for (const change of [
     { action: 'grant', department: 'engineering', user },
@@ -378,23 +398,7 @@ test('a department transfer and grant or revoke require separate requests in eit
     ]) {
       const f = fixture('superuser');
       f.state.team = { id: 'team2', slug: 'design', label: 'Design', active: true };
-      f.ctx.llmClient.chat = async () => ({
-        stop_reason: 'tool_use',
-        usage: { output_tokens: 80 },
-        content_blocks: inputs.map((input, i) => ({
-          type: 'tool_use',
-          id: String(i),
-          name: 'recruitment_access',
-          input,
-        })),
-      });
-      const result = await prepareHelperReply(
-        f.ctx,
-        [{ role: 'user', text: 'Transfer the department and update access.' }],
-        f.principal,
-        { kind: 'person' },
-        f.request,
-      );
+      const result = await recruitmentReply(f, inputs);
       assert.equal(result.action, undefined);
       assert.match(result.content, /separate requests/i);
       assert.match(result.content, /nothing was changed/i);
@@ -438,6 +442,82 @@ test('a transfer that makes a team name ambiguous requires an explicit departmen
     [other, department],
   );
   for (const reply of replies) await reply.check();
+});
+
+function recruitmentPage(count) {
+  const first = '36c555ca-a634-4fb1-8098-6a31046dbcc7';
+  const second = '46c555ca-a634-4fb1-8098-6a31046dbcc7';
+  const f = fixture('superuser', `${first} ${second} ${department} <@${user}> ${recipient}`);
+  f.state.team.slug = 'data_engineering';
+  const roles = f.state.departments;
+  for (let i = 1; i < count; i++) {
+    roles.push({
+      department_id: 'aaaaaaaa-bbbb-4ccc-8ddd-' + String(i).padStart(12, '0'),
+      team_slug: 'engineering_' + i,
+    });
+  }
+  roles.push({ department_id: first, team_slug: 'design' });
+  f.ctx.directory.listManageableRecruitmentRoles = async ({ query }) =>
+    roles
+      .filter((r) => r.team_slug.includes(query) || r.department_id.includes(query))
+      .slice(0, 25);
+  const assign = f.ctx.directory.assignRecruitmentOwner;
+  f.ctx.directory.assignRecruitmentOwner = async (args) => {
+    roles.find((r) => r.department_id === args.departmentId).team_slug = args.teamSlug;
+    return assign(args);
+  };
+  const transfer = { action: 'assign_team', department: first, team: f.state.team.slug };
+  const grant = { action: 'grant', department: 'Engineering', user };
+  const prepare = async (input) => (await f.run('recruitment_access', input)).action;
+  return { ...f, transfer, grant, prepare, roles, second };
+}
+
+test('a transfer filling the 25th substring match requires a UUID before confirmation', async () => {
+  const f = recruitmentPage(24);
+  const revoke = { action: 'revoke', department: 'engineering', recipient };
+  for (const change of [f.grant, revoke]) {
+    for (const inputs of [
+      [f.transfer, change],
+      [change, f.transfer],
+    ]) {
+      const result = await recruitmentReply(f, inputs);
+      assert.equal(result.action, undefined);
+      assert.match(result.content, /department UUID/i);
+      assert.match(result.content, /nothing was changed/i);
+    }
+  }
+  assert.deepEqual(f.writes, []);
+  const batch = combineHelperActions([
+    await f.prepare(f.transfer),
+    await f.prepare({ ...f.grant, department }),
+  ]);
+  const { replies } = await batch.execute();
+  assert.equal(f.writes.length, 2);
+  for (const reply of replies) await reply.check();
+});
+
+test('count distinct matches across transfers and recheck before any write', async () => {
+  const f = recruitmentPage(23);
+  const first = await f.prepare(f.transfer);
+  const grant = await f.prepare(f.grant);
+  const second = await f.prepare({ ...f.transfer, department: f.second });
+  assert.throws(() => combineHelperActions([first, grant, second]), RecruitmentOwnershipConflict);
+  const batch = combineHelperActions([first, grant]);
+  await batch.check();
+  f.roles.push({ department_id: f.second, team_slug: 'engineering_extra' });
+  await assert.rejects(batch.execute(), RecruitmentOwnershipConflict);
+  assert.deepEqual(f.writes, []);
+});
+
+test('a transfer below the limit or already in the search keeps both receipts valid', async () => {
+  for (const alreadyMatched of [false, true]) {
+    const f = recruitmentPage(23);
+    if (alreadyMatched) f.roles.at(-1).team_slug = 'web_engineering';
+    const batch = combineHelperActions([await f.prepare(f.transfer), await f.prepare(f.grant)]);
+    const { replies } = await batch.execute();
+    assert.equal(f.writes.length, 2);
+    for (const reply of replies) await reply.check();
+  }
 });
 
 test('a transfer can be combined with an access change in a different department', async () => {

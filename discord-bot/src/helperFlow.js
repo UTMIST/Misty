@@ -21,7 +21,7 @@ export const INCOMPLETE_ACTION =
 export const MIXED_ACTION_REQUEST =
   'Please ask for document research and commands separately. Nothing was changed.';
 export const RECRUITMENT_OWNERSHIP_CONFLICT =
-  'Nothing was changed. Send recruitment ownership changes and grants or revocations in separate requests. If they involve different departments, you can also use both department UUIDs.';
+  'Nothing was changed. Send recruitment ownership changes and access changes in separate requests. For different departments, you can keep them together by using the department UUID for each grant or revocation.';
 
 // Derive the trusted retrieval context from the answer's destination. This is
 // the single place scope is decided, from the surface, never from the model:

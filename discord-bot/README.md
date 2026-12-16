@@ -542,10 +542,11 @@ asking again.
 
 Only a superuser can assign or transfer ownership. Existing grants stay in
 place. Send a recruitment ownership change and any grants or revocations
-for that department in separate requests. If the transfer gives a team a
-second department, use both department UUIDs to change access in the other
-department in the same request. For registration, include the
-website's department UUID from the matching environment. For grants and
+for that department in separate requests. To change access in a different
+department in the same request, use its UUID if the transfer would make the
+team name ambiguous or bring the search to 25 matches. A search for
+`engineering` also matches `data_engineering`. For registration, include
+the website's department UUID from the matching environment. For grants and
 revocations, use an exact CMS role ID or collection label, or the recruitment
 department UUID or unique owning team slug. If multiple departments have
 the same owner, include the exact UUID in the request.

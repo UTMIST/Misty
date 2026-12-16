@@ -293,8 +293,12 @@ visibility. The rules the loop enforces:
   and execution. Recruitment previews pin the owning team. Compare resolved
   department UUIDs and reject a batch that mixes ownership and grant changes
   for the same department before offering confirmation, in either order.
-  Also reject transfers that make a grant's team slug ambiguous. A grant
-  using a different department's explicit UUID remains valid.
+  Also reject transfers that make a grant's team slug ambiguous or fill
+  the 25-result page. Team Tracking matches substrings in both team slugs
+  and department UUIDs. Count each department once across the current page
+  and all proposed transfers, then repeat the check with fresh results
+  before execution. A grant using a different department's explicit UUID
+  remains valid.
   If a website write raises `DirectoryUnavailable`, propagate it on helper
   dispatch to stop the batch. Slash commands keep their `UNCONFIRMED` reply.
   Keep directory candidates out of model results. Test with

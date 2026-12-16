@@ -3,6 +3,8 @@ import { MAX_HELPER_ACTIONS } from './helperActions.js';
 import { collectionLabel } from './commands/cms-assign-team.js';
 import { validUuid } from './commands/recruitment-access.js';
 
+const RECRUITMENT_ROLE_LIMIT = 25;
+
 // Expose two fixed tools within /chat's 32-definition limit. Each operation
 // uses the same command authorization. Only confirmed changes reach a write handler.
 export function createWebsiteAccessTools(commandTool) {
@@ -132,6 +134,7 @@ function unique(matches) {
 
 async function resolveRole(
   { directory, requesterId, request, commandName, subcommand, options },
+  lookupIds,
   signal,
 ) {
   const grant = subcommand === 'grant';
@@ -160,7 +163,11 @@ async function resolveRole(
     signal,
   });
   // A full picker page cannot prove a slug is unique.
-  if (!uuid && roles.length >= 25) throw new Error('Use a department UUID');
+  if (!uuid) {
+    if (roles.length >= RECRUITMENT_ROLE_LIMIT) throw new Error('Use a department UUID');
+    lookupIds.clear();
+    for (const row of roles) lookupIds.add(row.department_id.toLowerCase());
+  }
   const role = unique(
     roles.filter((item) => (uuid ? item.department_id === query : item.team_slug === query)),
   );
@@ -168,9 +175,9 @@ async function resolveRole(
   return { id: role.department_id, label: role.team_slug };
 }
 
-async function snapshot(input, signal) {
+async function snapshot(input, lookupIds, signal) {
   const { options, directory, subcommand } = input;
-  const role = await resolveRole(input, signal);
+  const role = await resolveRole(input, lookupIds, signal);
   if (!subcommand) {
     const team = await directory.getTeamBySlug(options.team);
     if (!team?.id || team.active !== true || team.slug !== options.team)
@@ -199,10 +206,14 @@ async function snapshot(input, signal) {
 }
 
 export async function prepareWebsiteAccess(input) {
-  const original = await snapshot(input, input.signal);
+  // Keep the current search page private and separate from the pinned role.
+  // A transfer may change the page without changing the selected department.
+  const lookupIds = new Set();
+  const original = await snapshot(input, lookupIds, input.signal);
   const { member, team, role } = original;
   const { commandName, subcommand, options } = input;
   const cms = commandName.startsWith('cms-');
+  const lookupTeam = !cms && !validUuid(options.department) ? role.label : undefined;
   const field = cms ? (subcommand ? 'role' : 'collection') : 'department';
   let dispatched = false;
   const notes = [];
@@ -219,7 +230,17 @@ export async function prepareWebsiteAccess(input) {
       ...(!cms && {
         departmentId: role.id.toLowerCase(),
         assignedTeam: team?.slug,
-        lookupTeam: validUuid(options.department) ? undefined : role.label,
+        lookupTeam,
+        fillsLookup(transfers) {
+          if (!lookupTeam) return false;
+          const projected = new Set(lookupIds);
+          // Team Tracking matches substrings in both slugs and UUIDs.
+          for (const { departmentId, assignedTeam } of transfers) {
+            if (assignedTeam.includes(lookupTeam) || departmentId.includes(lookupTeam))
+              projected.add(departmentId);
+          }
+          return projected.size >= RECRUITMENT_ROLE_LIMIT;
+        },
       }),
     }),
     options: Object.freeze({
@@ -236,8 +257,8 @@ export async function prepareWebsiteAccess(input) {
       // authority for the receipt without requiring the removed grant.
       const matches =
         dispatched && options.recipient
-          ? isDeepStrictEqual(role, await resolveRole(input))
-          : isDeepStrictEqual(original, await snapshot(input));
+          ? isDeepStrictEqual(role, await resolveRole(input, lookupIds))
+          : isDeepStrictEqual(original, await snapshot(input, lookupIds));
       if (!matches)
         throw new Error('The role, recipient or team changed. Ask again for a new preview.');
     },
