@@ -4,15 +4,16 @@ import { collectionLabel } from './commands/cms-assign-team.js';
 import { validDepartment } from './commands/recruitment-access.js';
 
 // Expose two fixed tools within /chat's 32-definition limit. Each operation
-// still goes through the same authorization, confirmation and slash handler.
+// uses the same command authorization. Only confirmed changes reach a write handler.
 export function createWebsiteAccessTools(commandTool) {
   return ['cms', 'recruitment'].map((domain) => {
     const cms = domain === 'cms';
     const field = cms ? 'role' : 'department';
+    const search = commandTool([domain + '-access'], 'search');
     const operations = new Map([
-      ['grant', commandTool(domain + '-access', 'grant')],
-      ['revoke', commandTool(domain + '-access', 'revoke')],
-      ['assign_team', commandTool(domain + '-assign-team', null)],
+      ['grant', commandTool([domain + '-access', 'grant', true], 'access')],
+      ['revoke', commandTool([domain + '-access', 'revoke', true], 'access')],
+      ['assign_team', commandTool([domain + '-assign-team', null, true], 'access')],
     ]);
     return {
       terminal: true,
@@ -22,16 +23,21 @@ export function createWebsiteAccessTools(commandTool) {
           cms
             ? 'Manage website CMS collection roles (including the separate analytics role).'
             : 'Manage one hiring department role covering BOTH posting and applicant review. Never use this for CMS content.',
-          'Use grant (add access) or revoke (remove access) with user for a linked member. Use assign_team with team to register or transfer ownership (superuser only).',
+          cms
+            ? 'To find CMS collections use action search with an optional partial collection label or role ID in query.'
+            : 'To find recruitment departments use action search with an optional partial owning team slug or department UUID in query.',
+          'Search uses only action and optional query. Omit query to list manageable matches. Results go privately to the user. For uncertain targets, search first and let the user specify an exact choice in a new request.',
+          'All changes require the exact role or department. Use grant (add access) or revoke (remove access) with user for a linked member. Use assign_team with team to register or transfer ownership (superuser only).',
           `Use one call per member and role, all together, up to ${MAX_HELPER_ACTIONS} changes. Ask to split larger requests. Never propose a subset. Finish document lookups first.`,
           'Never guess IDs or promote someone. Ask for clarification if details are missing. Each write needs private confirmation.',
         ].join(' '),
         input_schema: {
           type: 'object',
           additionalProperties: false,
-          required: ['action', field],
+          required: ['action'],
           properties: {
-            action: { type: 'string', enum: [...operations.keys()] },
+            action: { type: 'string', enum: ['search', ...operations.keys()] },
+            query: search.definition.input_schema.properties.query,
             [field]: {
               type: 'string',
               minLength: 1,
@@ -56,6 +62,10 @@ export function createWebsiteAccessTools(commandTool) {
         },
       },
       async run(input, context) {
+        if (input?.action === 'search') {
+          const { action: _action, ...filters } = input;
+          return search.run(filters, context);
+        }
         const operation = operations.get(input?.action);
         const owner = input?.action === 'assign_team';
         const expected = ['action', field, owner ? 'team' : 'user'];

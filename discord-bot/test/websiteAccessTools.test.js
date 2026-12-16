@@ -69,7 +69,14 @@ test('both access tools are terminal and fit the LLM catalog with all existing t
     assert.ok(ctx.toolRegistry.terminalTools.has(name), name);
     const schema = ctx.toolRegistry.definitions.find((d) => d.name === name).input_schema;
     assert.equal(schema.additionalProperties, false);
-    assert.deepEqual([...schema.properties.action.enum].sort(), ['assign_team', 'grant', 'revoke']);
+    assert.deepEqual(schema.required, ['action']);
+    assert.equal(schema.properties.query.type, 'string');
+    assert.deepEqual([...schema.properties.action.enum].sort(), [
+      'assign_team',
+      'grant',
+      'revoke',
+      'search',
+    ]);
   }
   assert.ok(ctx.toolRegistry.definitions.length <= 32);
 });
@@ -357,4 +364,181 @@ test('one confirmed request can remove one recipient and add another to the same
       ],
     );
   }
+});
+
+test('a linked member can search team labels and slugs privately in a server', async () => {
+  const f = fixture('member');
+  f.ctx.directory.listTeams = async ({ activeOnly }) => {
+    assert.equal(activeOnly, true);
+    return [
+      { label: 'Applied AI', slug: 'engineering', active: true },
+      { label: 'Engineering @everyone', slug: 'eng2', active: true },
+      { label: 'Marketing', slug: 'mkt', active: true },
+    ];
+  };
+  const request = { ...f.request, discordGuildId: '300', checkSurface: async () => {} };
+  const result = await f.ctx.toolRegistry.handlers.get('team_list')(
+    { query: 'Eng' },
+    { request, principal: f.principal },
+  );
+  assert.deepEqual(result.content, { status: 'private_result' });
+  assert.equal(result.action.confirm, false);
+  assert.equal(result.action.publicRead, false);
+  const reply = await result.action.execute();
+  assert.ok(reply.ephemeral && !reply.publicReply);
+  assert.match(reply.content, /Applied AI.*engineering/);
+  assert.match(reply.content, /Engineering.*eng2/);
+  assert.doesNotMatch(reply.content, /Marketing|@everyone/);
+  assert.deepEqual(f.writes, []);
+});
+
+test('CMS search matches labels and IDs, lists manageable roles, and withholds stale results', async () => {
+  const f = fixture();
+  f.ctx.directory.listCmsRoleOptions = async () => assert.fail('cannot browse owner options');
+  for (const query of [' PrOj ', 'engineering-p']) {
+    const result = await f.run('cms_access', { action: 'search', query });
+    assert.deepEqual(result.content, { status: 'private_result' });
+    assert.ok(!result.action.confirm && !result.action.publicRead);
+    const reply = await result.action.execute();
+    assert.ok(reply.ephemeral && !reply.publicReply);
+    assert.match(reply.content, /Projects.*engineering-page/);
+    assert.doesNotMatch(reply.content, /Events/);
+  }
+  const all = await f.run('cms_access', { action: 'search' });
+  assert.match((await all.action.execute()).content, /Events/);
+  f.state.roles = ['engineering-page'];
+  await assert.rejects(all.action.check());
+  const none = await f.run('cms_access', { action: 'search', query: 'events' });
+  assert.match((await none.action.execute()).content, /no match/i);
+  assert.deepEqual(f.writes, []);
+});
+
+test('recruitment search distinguishes multiple IDs for a team and supports UUID fragments', async () => {
+  const f = fixture();
+  const second = '36c555ca-a634-4fb1-8098-6a31046dbcc7';
+  f.state.departments.push({ department_id: second, team_slug: 'engineering' });
+  const queries = [];
+  f.ctx.directory.listManageableRecruitmentRoles = async ({ requesterId, query }) => {
+    assert.equal(requesterId, 'manager');
+    queries.push(query);
+    return f.state.departments.filter(
+      (r) => r.department_id.includes(query) || r.team_slug.includes(query),
+    );
+  };
+  const result = await f.run('recruitment_access', { action: 'search', query: 'ENG' });
+  assert.deepEqual(result.content, { status: 'private_result' });
+  assert.ok(!result.action.confirm && !result.action.publicRead);
+  const reply = await result.action.execute();
+  assert.ok(reply.ephemeral && !reply.publicReply);
+  assert.ok(reply.content.includes(department) && reply.content.includes(second));
+  assert.match(reply.content, /engineering/);
+  const id = await f.run('recruitment_access', { action: 'search', query: '36C555' });
+  const match = await id.action.execute();
+  assert.ok(match.content.includes(second) && !match.content.includes(department));
+  assert.ok(queries.includes('eng') && queries.includes('36c555'));
+  assert.deepEqual(f.writes, []);
+});
+
+test('website search rejects unauthorized callers, injected options and lost permission', async () => {
+  for (const name of ['cms_access', 'recruitment_access']) {
+    const search = { action: 'search', query: 'eng' };
+    assert.equal((await fixture('member').run(name, search)).is_error, true);
+    const f = fixture();
+    for (const extra of [
+      { user },
+      { requesterId: 'other' },
+      { team: 'engineering' },
+      { role: 'events' },
+      { department },
+      { query: {} },
+      { query: 'x'.repeat(65) },
+    ]) {
+      assert.equal((await f.run(name, { ...search, ...extra })).is_error, true);
+    }
+    const prepared = await f.run(name, search);
+    f.state.caller.access_level = 'member';
+    await assert.rejects(prepared.action.execute());
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+test('a simulated helper search sends three private results only to the requester', async () => {
+  const f = fixture();
+  f.ctx.directory.listTeams = async () => [f.state.team];
+  let calls = 0;
+  f.ctx.llmClient.chat = async ({ tools }) => {
+    calls++;
+    assert.ok(tools.find((t) => t.name === 'team_list').input_schema.properties.query);
+    return {
+      stop_reason: 'tool_use',
+      usage: { output_tokens: 100 },
+      content_blocks: [
+        { type: 'tool_use', id: 'a', name: 'team_list', input: { query: 'eng' } },
+        {
+          type: 'tool_use',
+          id: 'b',
+          name: 'cms_access',
+          input: { action: 'search', query: 'proj' },
+        },
+        { type: 'tool_use', id: 'c', name: 'recruitment_access', input: { action: 'search' } },
+      ],
+    };
+  };
+  const { action } = await f.ctx.toolExecutor.run({
+    request: { ...f.request, discordGuildId: '300', checkSurface: async () => {} },
+    principal: f.principal,
+    messages: [
+      { role: 'user', content: 'Find the teams, collections and departments I can manage.' },
+    ],
+  });
+  assert.ok(!action.confirm && !action.publicRead);
+  const token = f.ctx.helperActions.add(action);
+  assert.equal(f.ctx.helperActions.take(token, 'other'), null);
+  const result = await f.ctx.helperActions.take(token, '100').execute();
+  assert.equal(result.replies.length, 3);
+  assert.ok(result.replies.every((reply) => reply.ephemeral && !reply.publicReply));
+  assert.match(result.replies[0].content, /Engineering/);
+  assert.match(result.replies[1].content, /Projects/);
+  assert.ok(result.replies[2].content.includes(department));
+  assert.equal(calls, 1);
+  assert.deepEqual(f.writes, []);
+});
+
+test('team search prioritizes exact matches, caps results and tolerates directory reordering', async () => {
+  const f = fixture('member');
+  const teams = Array.from({ length: 30 }, (_, i) => ({
+    slug: 'eng' + i,
+    label: 'Engineering team ' + i,
+    active: true,
+  }));
+  teams.push({ slug: 'eng', label: 'Exact choice', active: true });
+  f.ctx.directory.listTeams = async () => teams;
+  const { action } = await f.run('team_list', { query: 'Eng' });
+  const { content } = await action.execute();
+  const lines = content.split('\n').filter((line) => line.startsWith('•'));
+  assert.equal(lines.length, 25);
+  assert.match(lines[0], /Exact choice/);
+  assert.match(content, /narrow/i);
+  teams.reverse();
+  await action.check();
+  f.ctx.directory.listTeams = async () => {
+    throw new Error('provider unavailable');
+  };
+  await assert.rejects(action.check());
+});
+
+test('a read-only query cannot be smuggled into a grant or owner change', async () => {
+  const f = fixture('superuser');
+  for (const [name, target] of [
+    ['cms_access', { role: 'Projects' }],
+    ['recruitment_access', { department }],
+  ]) {
+    for (const args of [
+      { action: 'grant', user },
+      { action: 'assign_team', team: 'engineering' },
+    ]) {
+      assert.ok((await f.run(name, { ...target, ...args, query: 'eng' })).is_error);
+    }
+  }
+  assert.deepEqual(f.writes, []);
 });

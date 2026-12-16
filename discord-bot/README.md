@@ -466,15 +466,37 @@ scope set). Deploy the directory search API from #359 before enabling this path.
 
 | Capability | Available actions |
 | --- | --- |
-| Directory and help | List teams, view a roster, my teams, who am I, help, bug-report link |
+| Directory and help | List or search teams, view a roster, my teams, who am I, help, bug-report link |
 | Documents | List, add, remove; search and read use the retrieval rules below |
 | Team administration | Create, rename, add/remove members, update team roles/flags, seed a person |
-| Website CMS | Assign an owning team, grant or revoke one CMS role |
-| Recruitment | Assign an owning team, grant or revoke posting and review access together |
+| Website CMS | Search manageable collections, assign an owning team, grant or revoke one CMS role |
+| Recruitment | Search manageable departments, assign an owning team, grant or revoke posting and review access together |
 | Google Groups | View sync status, request a sync |
 | Channel access | Show, set, append, clear the current channel's team access |
 | Helper limits | Show or change request limits |
 | Meetings | Recording status, start, stop, and questions about the current recording |
+
+### Find a team, collection or department in chat
+
+With helper tools enabled, ask Misty in a DM or a server conversation.
+
+- `@Misty find teams matching eng` searches team names and slugs.
+- `@Misty find CMS collections matching proj` matches labels such as Projects
+  and role IDs such as `engineering-page`.
+- `@Misty find recruitment departments matching eng` searches owning team
+  slugs and department UUIDs. Misty stores each department by UUID.
+- `@Misty which CMS roles and recruitment departments can I manage?`
+  lists the roles you can manage without a search term.
+
+Team search requires a linked account. CMS and recruitment searches use the
+same admin and owning team checks as the corresponding access commands.
+The list includes roles where you can still revoke access after a team is
+deactivated. New grants require an active owning team.
+
+Searches ignore capitalization and support partial matches. Only the requester
+sees the results. If you see 25 matches, narrow your query. To make a change,
+send a new request with the exact match and mention the recipient. Search
+results never enter model history. A search by itself makes no changes.
 
 ### Website access in helper chat
 
@@ -516,7 +538,7 @@ use the bot's scoped service credentials; this does not mint personal API keys.
 Account linking and email verification remain explicit slash-command flows.
 
 Command results are rendered directly and do not enter model history. In server
-conversations, team lists, team rosters, help and bug-report links reply publicly
+conversations, unfiltered team lists, rosters, help and bug-report links reply publicly
 without a button. Public help is a shared guide that does not reveal the
 requester's access level; use `/help` privately for personalized command help.
 Other command results stay private by default, including

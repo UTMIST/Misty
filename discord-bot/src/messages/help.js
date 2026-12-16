@@ -1,11 +1,11 @@
 const websiteExamples = new Map([
   [
     'cms-access',
-    'Try `@Misty give @Sam CMS access to Projects` or ask to revoke it. Mention the member and use the exact collection label or role ID.',
+    'Find roles with `@Misty find CMS collections matching proj`. Then try `@Misty give @Sam CMS access to Projects` or ask to revoke it. Mention the member and use the exact collection label or role ID.',
   ],
   [
     'recruitment-access',
-    'Try `@Misty remove @Sam from engineering recruitment` or ask to grant access. Mention the member and use a unique owning team slug or department UUID. This changes both posting and applicant review access.',
+    'Find IDs with `@Misty find recruitment departments matching eng`. Then try `@Misty remove @Sam from engineering recruitment` or ask to grant access. Mention the member and use a unique owning team slug or department UUID. This changes both posting and applicant review access.',
   ],
   [
     'cms-assign-team',
@@ -84,6 +84,11 @@ export function buildCommandDetailEmbed(command, { shared = false } = {}) {
     });
   }
   if (command.name === 'team') {
+    fields.push({
+      name: 'Find a team in chat',
+      value:
+        'With helper tools enabled, try `@Misty find teams matching eng`. Search matches team names and slugs privately. An unfiltered team list is public in a server.',
+    });
     fields.push({
       name: 'Member changes in chat',
       value:

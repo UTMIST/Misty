@@ -81,3 +81,29 @@ export function renderActionSummary({
     .filter(Boolean)
     .join('\n');
 }
+
+const searchLabels = {
+  team: ['Teams', 'Use the exact team slug for changes.'],
+  'cms-access': ['CMS roles you can manage', 'Use the collection label or role ID for changes.'],
+  'recruitment-access': [
+    'Recruitment departments you can manage',
+    'Use the full department UUID when a team owns multiple departments.',
+  ],
+};
+
+export function renderSearchSummary(commandName, query) {
+  return 'Private search · ' + searchLabels[commandName][0] + (query ? ' · ' + text(query) : '');
+}
+
+export function renderDirectoryMatches(commandName, matches) {
+  const [title, hint] = searchLabels[commandName];
+  if (!matches.length) return '**' + title + '**\nNo matches. Try a shorter search.';
+  return [
+    '**' + title + '**',
+    ...matches.slice(0, 25).map(({ label, id }) => '• ' + text(label) + ' · ' + text(id)),
+    ...(matches.length >= 25
+      ? ['Showing up to 25 matches. Narrow your search for more specific results.']
+      : []),
+    hint,
+  ].join('\n');
+}
