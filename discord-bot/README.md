@@ -493,10 +493,23 @@ same admin and owning team checks as the corresponding access commands.
 The list includes roles where you can still revoke access after a team is
 deactivated. New grants require an active owning team.
 
-Searches ignore capitalization and support partial matches. Only the requester
-sees the results. If you see 25 matches, narrow your query. To make a change,
-send a new request with the exact match and mention the recipient. Search
-results never enter model history. A search by itself makes no changes.
+Searches ignore capitalization and support partial matches. If there is no
+literal match, Misty can suggest teams, CMS roles or recruitment owner slugs
+with one missing, extra, replaced or swapped letter. Adjacent swaps count as
+one spelling mistake. Suggestions require at least four letters. Recruitment
+spelling suggestions check the first 25 manageable departments.
+
+For example, ask `@Misty add @Sam to engnieering`. If Engineering is
+the only close match, Misty shows both spellings in the private confirmation.
+Check the team and member before approving. If the team is unclear, Misty
+shows a private lookup and holds the whole request. Repeat it with the exact
+team slug. This applies to adding, removing and updating team members.
+Spelling suggestions never select people, department UUIDs or website grants.
+
+Only the requester sees search results. If you see 25 matches, narrow your
+query. To make a change after a search, send a new request with the exact
+match and mention the recipient. Search results never enter model history.
+A search by itself makes no changes.
 
 ### Website access in helper chat
 

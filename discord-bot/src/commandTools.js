@@ -1,4 +1,4 @@
-import { createDirectorySearch, queryOption } from './directorySearch.js';
+import { createDirectorySearch, queryOption, suggestMembershipTeam } from './directorySearch.js';
 import { commands } from './commands/index.js';
 import { createWebsiteAccessTools, prepareWebsiteAccess } from './websiteAccessTools.js';
 import { authorizeCommand, dispatch } from './router.js';
@@ -141,7 +141,7 @@ export function createCommandTools({ appContext }) {
     const promotion = commandName === 'promote';
     const personTarget = bulkMembers || promotion;
     const delivery = teamList
-      ? 'To search teams privately, pass a partial team name or slug in query. Omit query for the public team list in server conversations'
+      ? 'To search teams privately, pass the supplied team name or slug in query. Supports partial names and spelling suggestions. Omit query for the public team list in server conversations'
       : PUBLIC_READS.has(name)
         ? 'Replies publicly in server conversations'
         : commandName === 'record'
@@ -152,7 +152,7 @@ export function createCommandTools({ appContext }) {
       actionCount: (input) => (bulkMembers && Array.isArray(input?.user) ? input.user.length : 1),
       definition: {
         name,
-        description: `${operation.description}. Authenticates the requesting user. ${delivery}${confirm ? ' after private user confirmation' : ''}. Include ALL requested actions in the same tool-call response, up to ${MAX_HELPER_ACTIONS} actions total, separately from the four document-tool calls allowed. ${bulkMembers ? 'Accepts directory names, exact primary/registered alternate emails, combined name/email references, and explicit mention IDs, including people without Discord links. Pass EVERY requested member as an array in user for a bulk change; mixed references are allowed. Resolution is private and bounded; no candidates or email details are returned to the model. Ambiguous, missing, conflicting or duplicate targets withhold the entire proposal. Ask for more detail without listing candidates or guessing. ' : ''}${promotion ? 'Changes only the global access level (member < admin < superuser), never team roles or team-admin flags. Accepts a directory name, exact primary/registered alternate email, combined name/email reference, or explicit mention ID; call once per person. The requester is always the authenticated user; never supply their rank. Ambiguous, missing or ineligible targets withhold the proposal. Ask for more detail without listing candidates or guessing. ' : ''}If the full request exceeds the action limit or lacks required details, ask the user to split or clarify it; never propose only a subset. Finish any document searches or reads in earlier tool rounds; never mix them with command calls in the same response. Prepared batches end the assistant turn; command results are not returned to the model. If every preparation fails, explain the errors or ask for missing details without further tool calls.`,
+        description: `${operation.description}. Authenticates the requesting user. ${delivery}${confirm ? ' after private user confirmation' : ''}. Include ALL requested actions in the same tool-call response, up to ${MAX_HELPER_ACTIONS} actions total, separately from the four document-tool calls allowed. ${bulkMembers ? 'Preserve the supplied team spelling. A single close match can be proposed privately for confirmation. Never guess a team. Accepts directory names, exact primary/registered alternate emails, combined name/email references, and explicit mention IDs, including people without Discord links. Pass EVERY requested member as an array in user for a bulk change; mixed references are allowed. Resolution is private and bounded; no candidates or email details are returned to the model. Ambiguous, missing, conflicting or duplicate targets withhold the entire proposal. Ask for more detail without listing candidates or guessing. ' : ''}${promotion ? 'Changes only the global access level (member < admin < superuser), never team roles or team-admin flags. Accepts a directory name, exact primary/registered alternate email, combined name/email reference, or explicit mention ID; call once per person. The requester is always the authenticated user; never supply their rank. Ambiguous, missing or ineligible targets withhold the proposal. Ask for more detail without listing candidates or guessing. ' : ''}If the full request exceeds the action limit or lacks required details, ask the user to split or clarify it; never propose only a subset. Finish any document searches or reads in earlier tool rounds; never mix them with command calls in the same response. Prepared batches end the assistant turn; command results are not returned to the model. If every preparation fails, explain the errors or ask for missing details without further tool calls.`,
         input_schema: {
           type: 'object',
           additionalProperties: false,
@@ -210,7 +210,7 @@ export function createCommandTools({ appContext }) {
           const actions = [];
           for (const member of members) {
             const result = await tool.run(member, { request, principal, withDeadline });
-            if (result.is_error || !result.action) return result;
+            if (result.is_error || !result.action || result.action.clarifyTeam) return result;
             actions.push(result.action);
           }
           try {
@@ -253,6 +253,7 @@ export function createCommandTools({ appContext }) {
         let website;
         let target;
         let targetTeam;
+        let teamSpelling;
         let targetMembership;
         let promotionTarget;
         let promotionApplied = false;
@@ -285,6 +286,15 @@ export function createCommandTools({ appContext }) {
             if (Date.now() >= intent.expiresAt) throw new Error('This action expired. Ask again.');
             if (search) await search.check();
             if (website) await website.check();
+            if (teamSpelling) {
+              const suggestion = await suggestMembershipTeam(
+                appContext.directory,
+                teamSpelling,
+                checks,
+              );
+              if (suggestion?.id !== targetTeam.id)
+                throw new Error('The team suggestion changed. Ask again.');
+            }
             if (target) {
               const currentPerson = await appContext.directory.getPerson(target.id);
               const currentTeam = await appContext.directory.getTeam(targetTeam.id);
@@ -325,9 +335,27 @@ export function createCommandTools({ appContext }) {
             content: { error: 'This action is not available to your account.' },
           };
         }
-        if (mode === 'search' || (teamList && options.query !== undefined)) {
-          search = createDirectorySearch(commandName, options, caller.id, appContext.directory);
+        function privateSearch(filters) {
+          search = createDirectorySearch(commandName, filters, caller.id, appContext.directory);
+          const action = {
+            userId: intent.discordUserId,
+            confirm: false,
+            publicRead: false,
+            clarifyTeam: filters.clarify === true,
+            summary: search.summary,
+            check,
+            setExpiresAt(value) {
+              expiresAt = value;
+            },
+            async execute(checks = new Map()) {
+              await action.check(checks);
+              return search.execute();
+            },
+          };
+          return { content: { status: 'private_result' }, action };
         }
+        if (mode === 'search' || (teamList && options.query !== undefined))
+          return privateSearch(options);
         if (mode === 'access') {
           try {
             website = await withDeadline((signal) =>
@@ -357,7 +385,17 @@ export function createCommandTools({ appContext }) {
             const person = await withDeadline(() =>
               resolvePersonTarget(appContext.directory, { reference: options.user }),
             );
-            const team = await withDeadline(() => appContext.directory.getTeamBySlug(options.team));
+            const teamInput = options.team.trim().toLowerCase();
+            let team = await withDeadline(() => appContext.directory.getTeamBySlug(teamInput));
+            // Only a definite miss permits a suggestion. An outage or retired
+            // team must never redirect a membership change to another team.
+            if (team === null && [...options.team].length <= 64) {
+              team = await withDeadline(() =>
+                suggestMembershipTeam(appContext.directory, teamInput),
+              );
+              if (!team) return privateSearch({ query: teamInput, clarify: true });
+              teamSpelling = options.team;
+            }
             if (!team || team.active === false) throw new Error('team unavailable');
             if (subcommand === 'update') {
               const prepared = await withDeadline(() =>
@@ -380,6 +418,7 @@ export function createCommandTools({ appContext }) {
                 ...(options.user.id && { id: options.user.id }),
                 personId: person.id,
               }),
+              team: team.slug,
               teamId: team.id,
             });
           } catch (error) {
@@ -427,7 +466,6 @@ export function createCommandTools({ appContext }) {
         // Preparation decides whether to open a private interaction. The
         // recording adapter rechecks the exact origin/session when publishing.
         const publicRead = Boolean(
-          !search &&
           request.discordGuildId &&
           (PUBLIC_READS.has(name) ||
             (name === 'record_status' &&
@@ -476,27 +514,25 @@ export function createCommandTools({ appContext }) {
           }),
           ...(promotionTarget && { promotionTarget: promotionTarget.id }),
           ...(website && { websiteTarget: website.key }),
-          summary:
-            search?.summary ??
-            renderActionSummary({
-              website,
-              commandName,
-              subcommand,
-              operation,
-              options,
-              request,
-              people,
-              team,
-              membership: targetMembership,
-              promotion: promotionTarget,
-            }),
+          summary: renderActionSummary({
+            website,
+            teamSpelling,
+            commandName,
+            subcommand,
+            operation,
+            options,
+            request,
+            people,
+            team,
+            membership: targetMembership,
+            promotion: promotionTarget,
+          }),
           check,
           setExpiresAt(value) {
             expiresAt = value;
           },
           async execute(checks = new Map()) {
             await action.check(checks);
-            if (search) return search.execute();
             if (commandName === 'record' || commandName === 'qna') {
               if (!runMeeting) return { content: 'Use this action in a server channel.' };
               return runMeeting({ commandName, subcommand, options }, checks);

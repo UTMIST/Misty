@@ -542,3 +542,29 @@ test('a read-only query cannot be smuggled into a grant or owner change', async 
   }
   assert.deepEqual(f.writes, []);
 });
+
+test('private searches suggest nearby team and collection spellings without correcting IDs', async () => {
+  const f = fixture();
+  f.ctx.directory.listTeams = async () => [f.state.team];
+  f.ctx.directory.listManageableRecruitmentRoles = async ({ requesterId, query }) => {
+    assert.equal(requesterId, 'manager');
+    return f.state.departments.filter(
+      (r) => r.team_slug.includes(query) || r.department_id.includes(query),
+    );
+  };
+  for (const [name, input, expected] of [
+    ['team_list', { query: 'engnieering' }, /Engineering/],
+    ['cms_access', { action: 'search', query: 'Proejcts' }, /Projects/],
+    ['recruitment_access', { action: 'search', query: 'enginering' }, /engineering/],
+  ]) {
+    const result = await f.run(name, input);
+    assert.deepEqual(result.content, { status: 'private_result' });
+    const reply = await result.action.execute();
+    assert.match(reply.content, /did you mean/i);
+    assert.match(reply.content, expected);
+  }
+  const wrongId = department.slice(0, -1) + '8';
+  const { action } = await f.run('recruitment_access', { action: 'search', query: wrongId });
+  assert.match((await action.execute()).content, /no matches/i);
+  assert.deepEqual(f.writes, []);
+});

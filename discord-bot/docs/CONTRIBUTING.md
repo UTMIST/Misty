@@ -428,9 +428,17 @@ team in the private preview. Candidate lists never enter tool/model history.
 Stable IDs come from the authenticated directory response, never model-supplied
 `personId`/selection fields. Preparation first passes the shared router policy,
 then pins person and team IDs. Fresh checks before execution and each result
-part require the same active records and displayed fields; execution does not
-repeat discovery. Slash command user options remain compatible and team
-services use the same resolver for existing mentions and bound IDs.
+part require the same active records and displayed fields. Execution uses the
+pinned IDs. Slash command user options remain compatible and team services use
+the same resolver for existing mentions and bound IDs.
+
+For a missing team slug only, the helper may propose a unique active team
+by label or a single spelling edit. This applies to team member additions,
+removals and updates. Show the original spelling and resolved team in private.
+Recheck that the same team is still the only match before executing. If the
+target is unclear, return a private search and withhold the entire batch.
+A retired team or failed directory call must never redirect a change. Keep
+spelling suggestions out of person resolution and website writes.
 
 Resolve the complete bulk proposal before offering it. Repeated references to
 one person/team, including across separate tool calls, withhold the whole batch.

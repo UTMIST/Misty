@@ -87,7 +87,7 @@ export function buildCommandDetailEmbed(command, { shared = false } = {}) {
     fields.push({
       name: 'Find a team in chat',
       value:
-        'With helper tools enabled, try `@Misty find teams matching eng`. Search matches team names and slugs privately. An unfiltered team list is public in a server.',
+        'With helper tools enabled, try `@Misty find teams matching eng`. Search matches team names and slugs privately. If you misspell a team while adding, removing or updating a member, check the suggested team before confirming. An unfiltered team list is public in a server.',
     });
     fields.push({
       name: 'Member changes in chat',

@@ -17,6 +17,12 @@ export class ActionBudgetExceeded extends Error {
 export function combineHelperActions(actions) {
   actions = actions.flatMap((action) => action.actions ?? [action]);
   if (actions.length > MAX_HELPER_ACTIONS) throw new Error('Too many proposed actions.');
+  if (actions.some((action) => action.userId !== actions[0].userId)) {
+    throw new Error('Actions must belong to the same requester.');
+  }
+  // Unresolved team names produce a private clarification, never a partial batch.
+  const clarification = actions.find((action) => action.clarifyTeam);
+  if (clarification) return clarification;
   const targets = actions.flatMap((action) => [
     ...(action.membershipTarget
       ? [JSON.stringify([action.membershipTarget.personId, action.membershipTarget.teamId])]
@@ -27,9 +33,6 @@ export function combineHelperActions(actions) {
   if (new Set(targets).size !== targets.length)
     throw new Error('Duplicate member targets. Nothing was changed.');
   if (actions.length === 1) return actions[0];
-  if (actions.some((action) => action.userId !== actions[0].userId)) {
-    throw new Error('Actions must belong to the same requester.');
-  }
   const batch = {
     actions,
     userId: actions[0].userId,

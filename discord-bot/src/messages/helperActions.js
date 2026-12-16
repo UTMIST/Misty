@@ -26,6 +26,7 @@ export function renderActionSummary({
   membership: currentMembership,
   promotion,
   website,
+  teamSpelling,
 }) {
   const member = options.user && people[options.user.personId ?? options.user.id];
   const userLabel = options.user
@@ -59,6 +60,9 @@ export function renderActionSummary({
     return [`${label}: ${rendered}`];
   });
   return [
+    ...(teamSpelling
+      ? [`Did you mean ${teamLabel} for “${text(teamSpelling)}”? Check the team before confirming.`]
+      : []),
     heading,
     ...(website?.notes ?? []).map(text),
     ...args,
@@ -95,11 +99,17 @@ export function renderSearchSummary(commandName, query) {
   return 'Private search · ' + searchLabels[commandName][0] + (query ? ' · ' + text(query) : '');
 }
 
-export function renderDirectoryMatches(commandName, matches) {
+export function renderDirectoryMatches(commandName, matches, { suggested, clarify }) {
   const [title, hint] = searchLabels[commandName];
-  if (!matches.length) return '**' + title + '**\nNo matches. Try a shorter search.';
+  const notice = clarify
+    ? ['Nothing was changed. Repeat the full request with the exact team slug.']
+    : [];
+  if (!matches.length)
+    return [...notice, '**' + title + '**', 'No matches. Try a shorter search.'].join('\n');
   return [
+    ...notice,
     '**' + title + '**',
+    ...(suggested ? ['Did you mean one of these?'] : []),
     ...matches.slice(0, 25).map(({ label, id }) => '• ' + text(label) + ' · ' + text(id)),
     ...(matches.length >= 25
       ? ['Showing up to 25 matches. Narrow your search for more specific results.']

@@ -1,3 +1,4 @@
+import { checkOnce } from './helperChecks.js';
 import { collectionLabel } from './commands/cms-assign-team.js';
 import { validDepartment } from './commands/recruitment-access.js';
 import { renderDirectoryMatches, renderSearchSummary } from './messages/helperActions.js';
@@ -8,6 +9,56 @@ export const queryOption = {
   maxLength: 64,
   description: 'Optional case-insensitive search text. Use only for a private, read-only search.',
 };
+
+// Only compare whole names. Keep short acronyms, numbers and identifiers exact.
+function canSuggest(value) {
+  return /^[\p{L} ._-]{4,64}$/u.test(value) && (value.match(/\p{L}/gu)?.length ?? 0) >= 4;
+}
+
+// One insertion, deletion, substitution or swap of adjacent characters.
+function nearby(query, value) {
+  if (!canSuggest(query)) return false;
+  const name = value.toLowerCase();
+  if (!canSuggest(name)) return false;
+  const a = [...query];
+  const b = [...name];
+  if (Math.abs(a.length - b.length) > 1) return false;
+  let i = 0;
+  while (i < a.length && a[i] === b[i]) i++;
+  if (a.length !== b.length) {
+    const [shorter, longer] = a.length < b.length ? [a, b] : [b, a];
+    return shorter.slice(i).join('') === longer.slice(i + 1).join('');
+  }
+  return (
+    i < a.length &&
+    (a.slice(i + 1).join('') === b.slice(i + 1).join('') ||
+      (a[i] === b[i + 1] &&
+        a[i + 1] === b[i] &&
+        a.slice(i + 2).join('') === b.slice(i + 2).join('')))
+  );
+}
+
+export async function suggestMembershipTeam(directory, spelling, checks = new Map()) {
+  const query = spelling.trim().toLowerCase();
+  if (!canSuggest(query)) return null;
+  const teams = await checkOnce(checks, 'active-teams-for-spelling', () =>
+    directory.listTeams({ activeOnly: true }),
+  );
+  const active = teams.filter((t) => t.active === true && t.id && t.slug && t.label);
+  const exact = active.filter((t) => t.slug === query || t.label.toLowerCase() === query);
+  if (exact.length) return exact.length === 1 ? exact[0] : null;
+  const close = active.filter((t) => nearby(query, t.slug) || nearby(query, t.label));
+  if (close.length !== 1) return null;
+  // A different team containing the supplied text also makes this ambiguous.
+  if (
+    active.some(
+      (t) =>
+        t.id !== close[0].id && (t.slug.includes(query) || t.label.toLowerCase().includes(query)),
+    )
+  )
+    return null;
+  return close[0];
+}
 
 // The command policy binds requesterId before any directory lookup. Only select
 // the identifier and label needed to choose an exact target.
@@ -20,10 +71,7 @@ export function createDirectorySearch(commandName, options, requesterId, directo
         const activeOnly = options.active_only ?? true;
         const teams = await directory.listTeams({ activeOnly });
         return teams
-          .filter(
-            (team) =>
-              (!activeOnly || team.active !== false) && (matches(team.label) || matches(team.slug)),
-          )
+          .filter((team) => !activeOnly || team.active !== false)
           .map((team) => ({ label: team.label, id: team.slug }));
       }
       case 'cms-access': {
@@ -34,22 +82,22 @@ export function createDirectorySearch(commandName, options, requesterId, directo
           query: '',
           grant: false,
         });
-        return roles
-          .map((id) => ({ label: collectionLabel(id), id }))
-          .filter(({ label, id }) => matches(label) || matches(id));
+        return roles.map((id) => ({ label: collectionLabel(id), id }));
       }
       case 'recruitment-access': {
         if (!/^[a-z0-9_. -]*$/.test(query)) return [];
-        const roles = await directory.listManageableRecruitmentRoles({
-          requesterId,
-          query,
-          grant: false,
-        });
+        const lookup = (term) =>
+          directory.listManageableRecruitmentRoles({
+            requesterId,
+            query: term,
+            grant: false,
+          });
+        let roles = await lookup(query);
+        // The server supports literal fragments. On a miss, check one scoped
+        // picker page for misspelled owner slugs. Never correct a department ID.
+        if (!roles.length && canSuggest(query)) roles = await lookup('');
         return roles
-          .filter(
-            ({ department_id, team_slug }) =>
-              validDepartment(department_id) && (matches(department_id) || matches(team_slug)),
-          )
+          .filter(({ department_id }) => validDepartment(department_id))
           .map(({ department_id, team_slug }) => ({ label: team_slug, id: department_id }));
       }
       default:
@@ -61,7 +109,19 @@ export function createDirectorySearch(commandName, options, requesterId, directo
   // every delivery so a membership change cannot expose stale search results.
   const exact = ({ label, id }) => label.toLowerCase() === query || id.toLowerCase() === query;
   const render = async () => {
-    const rows = await read();
+    const candidates = await read();
+    const literal = candidates.filter(({ label, id }) => matches(label) || matches(id));
+    const rows =
+      literal.length && !options.clarify
+        ? literal
+        : candidates.filter(
+            ({ label, id }) =>
+              matches(label) ||
+              matches(id) ||
+              nearby(query, label) ||
+              (commandName !== 'recruitment-access' && nearby(query, id)),
+          );
+
     // The team endpoint is unordered. Rank exact matches before the display
     // limit and make a reordered response safe to compare at delivery.
     rows.sort(
@@ -70,7 +130,10 @@ export function createDirectorySearch(commandName, options, requesterId, directo
         a.label.localeCompare(b.label) ||
         a.id.localeCompare(b.id),
     );
-    return renderDirectoryMatches(commandName, rows);
+    return renderDirectoryMatches(commandName, rows, {
+      suggested: !literal.length && rows.length > 0,
+      clarify: options.clarify === true,
+    });
   };
   let result;
   return {
