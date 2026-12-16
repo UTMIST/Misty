@@ -89,7 +89,8 @@ async function change({ principal, ctx, options, subcommand }) {
     });
     return renderRecruitmentAccess(result, subcommand);
   } catch (error) {
-    if (error instanceof DirectoryUnavailable) return renderRecruitmentAccess('UNCONFIRMED');
+    if (error instanceof DirectoryUnavailable && !ctx.propagateWriteErrors)
+      return renderRecruitmentAccess('UNCONFIRMED');
     throw error;
   }
 }

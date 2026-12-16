@@ -30,7 +30,7 @@ export function createWebsiteAccessTools(commandTool) {
           'Search uses only action and optional query. Omit query to list manageable matches. Results go privately to the user. For uncertain targets, search first and let the user specify an exact choice in a new request.',
           cms
             ? 'Use grant or revoke with role and user for a linked member.'
-            : 'Use grant with department and user. To remove access, use revoke with department and the explicit Misty recipient UUID. If missing, use list with department and optional query to privately show current grants. Ask for the person UUID in a new request. Never revoke by Discord mention.',
+            : 'Use grant with department and user. To remove access, use revoke with department and the explicit Misty recipient UUID. If missing, use list with department and optional query to privately show current grants. Ask for the person UUID in a new request. Never revoke by Discord mention. Ask for separate requests to change ownership and grant or revoke access in the same department.',
           'Use assign_team with the exact role or department and team to register or transfer ownership (superuser only).',
           `Use one call per member and role, all together, up to ${MAX_HELPER_ACTIONS} changes. Ask to split larger requests. Never propose a subset. Finish document lookups first.`,
           'Never guess IDs or promote someone. Ask for clarification if details are missing. Each write needs private confirmation.',
@@ -214,7 +214,14 @@ export async function prepareWebsiteAccess(input) {
     member,
     team,
     notes,
-    key: JSON.stringify([commandName, role.id, member?.id]),
+    target: Object.freeze({
+      key: JSON.stringify([commandName, role.id, member?.id]),
+      ...(!cms && {
+        departmentId: role.id.toLowerCase(),
+        assignedTeam: team?.slug,
+        lookupTeam: validUuid(options.department) ? undefined : role.label,
+      }),
+    }),
     options: Object.freeze({
       ...options,
       [field]: role.id,

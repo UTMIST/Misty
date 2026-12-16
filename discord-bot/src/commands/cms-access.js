@@ -47,7 +47,8 @@ async function changeAccess({ options, principal, ctx, subcommand }) {
     });
     return renderCmsAccess(result, grant);
   } catch (error) {
-    if (error instanceof DirectoryUnavailable) return renderCmsAccess('UNCONFIRMED', grant);
+    if (error instanceof DirectoryUnavailable && !ctx.propagateWriteErrors)
+      return renderCmsAccess('UNCONFIRMED', grant);
     throw error;
   }
 }

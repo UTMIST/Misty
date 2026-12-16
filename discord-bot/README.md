@@ -536,14 +536,20 @@ recipient's Misty person UUID from that list. You can also use the private
 
 You can combine up to 25 changes in one request. Identify each recipient.
 Review the whole batch before confirming. Changes run in order and a
-later failure can leave earlier changes in place.
+later failure can leave earlier changes in place. If Misty cannot confirm
+a change, it stops the batch. Check current access or ownership before
+asking again.
 
 Only a superuser can assign or transfer ownership. Existing grants stay in
-place. For registration, include the website's department UUID from the
-matching environment. For grants and revocations, use an exact CMS role ID
-or collection label, or the recruitment department UUID or unique owning
-team slug. If multiple departments have the same owner, include the exact
-UUID in the request. Complete a new mapping before asking for grants.
+place. Send a recruitment ownership change and any grants or revocations
+for that department in separate requests. If the transfer gives a team a
+second department, use both department UUIDs to change access in the other
+department in the same request. For registration, include the
+website's department UUID from the matching environment. For grants and
+revocations, use an exact CMS role ID or collection label, or the recruitment
+department UUID or unique owning team slug. If multiple departments have
+the same owner, include the exact UUID in the request.
+Complete a new mapping before asking for grants.
 
 An active Misty admin on the owning team or a superuser can grant and revoke
 access. The recruitment role covers both postings and applicant review.

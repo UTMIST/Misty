@@ -5,6 +5,7 @@ import { checkOnce } from './helperChecks.js';
 const ACTION_TTL_MS = 120000;
 export const MAX_HELPER_ACTIONS = 25;
 export class PendingActionsFull extends Error {}
+export class RecruitmentOwnershipConflict extends Error {}
 export class ActionBudgetExceeded extends Error {
   constructor() {
     super(
@@ -23,11 +24,24 @@ export function combineHelperActions(actions) {
   // Unresolved team names produce a private clarification, never a partial batch.
   const clarification = actions.find((action) => action.clarifyTeam);
   if (clarification) return clarification;
+  // A transfer can change the owner pinned by a grant preview or make
+  // another department's previously unique team slug ambiguous.
+  const recruitment = actions.map((a) => a.websiteTarget).filter((t) => t?.departmentId);
+  const transfers = recruitment.filter((target) => target.assignedTeam);
+  for (const grant of recruitment) {
+    if (grant.assignedTeam) continue;
+    if (
+      transfers.some(
+        (t) => t.departmentId === grant.departmentId || t.assignedTeam === grant.lookupTeam,
+      )
+    )
+      throw new RecruitmentOwnershipConflict('Separate department transfers from grant changes.');
+  }
   const targets = actions.flatMap((action) => [
     ...(action.membershipTarget
       ? [JSON.stringify([action.membershipTarget.personId, action.membershipTarget.teamId])]
       : []),
-    ...(action.websiteTarget ? [action.websiteTarget] : []),
+    ...(action.websiteTarget ? [action.websiteTarget.key] : []),
     ...(action.promotionTarget ? [JSON.stringify(['promote', action.promotionTarget])] : []),
   ]);
   if (new Set(targets).size !== targets.length)

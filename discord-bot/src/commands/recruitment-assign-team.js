@@ -39,7 +39,8 @@ export default defineCommand({
       });
       return renderRecruitmentAccess(result, 'owner');
     } catch (error) {
-      if (error instanceof DirectoryUnavailable) return renderRecruitmentAccess('UNCONFIRMED');
+      if (error instanceof DirectoryUnavailable && !ctx.propagateWriteErrors)
+        return renderRecruitmentAccess('UNCONFIRMED');
       throw error;
     }
   },

@@ -514,7 +514,7 @@ export function createCommandTools({ appContext }) {
             membershipTarget: Object.freeze({ personId: target.id, teamId: targetTeam.id }),
           }),
           ...(promotionTarget && { promotionTarget: promotionTarget.id }),
-          ...(website && { websiteTarget: website.key }),
+          ...(website && { websiteTarget: website.target }),
           summary: renderActionSummary({
             website,
             teamSpelling,

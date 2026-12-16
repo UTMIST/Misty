@@ -61,7 +61,8 @@ export default defineCommand({
       });
       return renderCmsOwnerChange(result, collectionLabel(collection), team);
     } catch (error) {
-      if (error instanceof DirectoryUnavailable) return renderCmsOwnerChange('UNCONFIRMED');
+      if (error instanceof DirectoryUnavailable && !ctx.propagateWriteErrors)
+        return renderCmsOwnerChange('UNCONFIRMED');
       throw error;
     }
   },

@@ -20,6 +20,8 @@ export const INCOMPLETE_ACTION =
   "I couldn't prepare the full request, so nothing was changed. Check command access with `/help` privately and include the required arguments, then ask again.";
 export const MIXED_ACTION_REQUEST =
   'Please ask for document research and commands separately. Nothing was changed.';
+export const RECRUITMENT_OWNERSHIP_CONFLICT =
+  'Nothing was changed. Send recruitment ownership changes and grants or revocations in separate requests. If they involve different departments, you can also use both department UUIDs.';
 
 // Derive the trusted retrieval context from the answer's destination. This is
 // the single place scope is decided, from the surface, never from the model:
@@ -123,6 +125,8 @@ export async function prepareHelperReply(
         observe('withheld');
         return { content: WITHHELD_ANSWER };
       case OUTCOME.INCOMPLETE_ACTION:
+        if (result.reason === 'recruitment_ownership_conflict')
+          return { content: RECRUITMENT_OWNERSHIP_CONFLICT };
         return {
           content: result.reason === 'mixed_tools' ? MIXED_ACTION_REQUEST : INCOMPLETE_ACTION,
         };

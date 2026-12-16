@@ -1,9 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { DirectoryUnavailable } from '../src/clients/directoryClient.js';
 import { commands } from '../src/commands/index.js';
 import { createAppContext } from '../src/context.js';
 import { createHelperRequest } from '../src/adapters/discord/mentions.js';
-import { combineHelperActions } from '../src/helperActions.js';
+import { combineHelperActions, RecruitmentOwnershipConflict } from '../src/helperActions.js';
+import { prepareHelperReply } from '../src/helperFlow.js';
+import { dispatch } from '../src/router.js';
 
 const department = '25d94f10-ea0e-47f9-b34e-1e66d0b1d477';
 const user = '123456789012345678';
@@ -289,6 +292,172 @@ test('the LLM receives no preview or receipt and only the requester can claim bo
   assert.ok(receipt.replies.every((r) => r.ephemeral && !r.publicReply));
   assert.equal(f.writes.length, 2);
   assert.equal(calls, 1);
+});
+
+for (const [tool, input, method] of [
+  ['cms_access', { action: 'grant', role: 'Projects', user }, 'changeCmsAccess'],
+  ['cms_access', { action: 'revoke', role: 'Projects', user }, 'changeCmsAccess'],
+  [
+    'cms_access',
+    { action: 'assign_team', role: 'Projects', team: 'engineering' },
+    'assignCmsRoleOwner',
+  ],
+  ['recruitment_access', { action: 'grant', department, user }, 'changeRecruitmentAccess'],
+  ['recruitment_access', { action: 'revoke', department, recipient }, 'changeRecruitmentAccess'],
+  [
+    'recruitment_access',
+    { action: 'assign_team', department, team: 'engineering' },
+    'assignRecruitmentOwner',
+  ],
+]) {
+  test(`uncertain ${tool} ${input.action} stops the batch and keeps the slash warning`, async () => {
+    const f = fixture('superuser');
+    const write = f.ctx.directory[method];
+    f.ctx.directory[method] = async (args) => {
+      await write(args);
+      throw new DirectoryUnavailable('response lost');
+    };
+    const first = await f.run(tool, input);
+    const cms = tool === 'cms_access';
+    const next = cms
+      ? await f.run('recruitment_access', { action: 'grant', department, user })
+      : await f.run('cms_access', { action: 'grant', role: 'events', user });
+    const { replies } = await combineHelperActions([first.action, next.action]).execute();
+    assert.equal(f.writes.length, 1);
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].safeFailure, true);
+    assert.match(replies[0].content, /remaining actions were not run.*check the current state/i);
+    assert.doesNotMatch(replies[0].content, /response lost/);
+
+    const owner = input.action === 'assign_team';
+    const options = cms ? { [owner ? 'collection' : 'role']: 'engineering-page' } : { department };
+    if (owner) options.team = input.team;
+    else if (input.recipient) options.recipient = recipient;
+    else options.user = { id: user };
+    const slash = await dispatch(
+      {
+        commandName: (cms ? 'cms' : 'recruitment') + (owner ? '-assign-team' : '-access'),
+        subcommand: owner ? null : input.action,
+        discordUserId: '100',
+        options,
+      },
+      { commands, appContext: f.ctx },
+    );
+    assert.equal(slash.ephemeral, true);
+    assert.match(slash.content, /could not confirm.*check.*before retrying/i);
+    assert.equal(f.writes.length, 2);
+  });
+}
+
+test('a definite website rejection does not stop an independent write', async () => {
+  const f = fixture();
+  f.ctx.directory.changeCmsAccess = async () => 'FORBIDDEN';
+  const first = await f.run('cms_access', { action: 'grant', role: 'events', user });
+  const next = await f.run('recruitment_access', { action: 'grant', user, department });
+  const { replies } = await combineHelperActions([first.action, next.action]).execute();
+  assert.match(replies[0].content, /refused/i);
+  assert.deepEqual(
+    f.writes.map((write) => write.command),
+    ['recruitment-access'],
+  );
+});
+
+test('a department transfer and grant or revoke require separate requests in either order', async () => {
+  for (const change of [
+    { action: 'grant', department: 'engineering', user },
+    { action: 'revoke', department, recipient },
+  ]) {
+    const transfer = {
+      action: 'assign_team',
+      department: department.toUpperCase(),
+      team: 'design',
+    };
+    for (const inputs of [
+      [transfer, change],
+      [change, transfer],
+    ]) {
+      const f = fixture('superuser');
+      f.state.team = { id: 'team2', slug: 'design', label: 'Design', active: true };
+      f.ctx.llmClient.chat = async () => ({
+        stop_reason: 'tool_use',
+        usage: { output_tokens: 80 },
+        content_blocks: inputs.map((input, i) => ({
+          type: 'tool_use',
+          id: String(i),
+          name: 'recruitment_access',
+          input,
+        })),
+      });
+      const result = await prepareHelperReply(
+        f.ctx,
+        [{ role: 'user', text: 'Transfer the department and update access.' }],
+        f.principal,
+        { kind: 'person' },
+        f.request,
+      );
+      assert.equal(result.action, undefined);
+      assert.match(result.content, /separate requests/i);
+      assert.match(result.content, /nothing was changed/i);
+      assert.ok(!result.content.includes(department));
+      assert.deepEqual(f.writes, []);
+    }
+  }
+});
+
+test('a transfer that makes a team name ambiguous requires an explicit department UUID', async () => {
+  const other = '36c555ca-a634-4fb1-8098-6a31046dbcc7';
+  const f = fixture(
+    'superuser',
+    `Transfer ${other} to engineering. For ${department}, grant <@${user}> and revoke ${recipient}.`,
+  );
+  f.state.departments.push({ department_id: other, team_slug: 'operations' });
+  const assign = f.ctx.directory.assignRecruitmentOwner;
+  f.ctx.directory.assignRecruitmentOwner = async (args) => {
+    const row = f.state.departments.find((d) => d.department_id === args.departmentId);
+    row.team_slug = args.teamSlug;
+    return assign(args);
+  };
+  const { action: transfer } = await f.run('recruitment_access', {
+    action: 'assign_team',
+    department: other,
+    team: 'engineering',
+  });
+  for (const change of [
+    { action: 'grant', user },
+    { action: 'revoke', recipient },
+  ]) {
+    const { action } = await f.run('recruitment_access', { ...change, department: 'Engineering' });
+    assert.throws(() => combineHelperActions([transfer, action]), RecruitmentOwnershipConflict);
+    assert.throws(() => combineHelperActions([action, transfer]), RecruitmentOwnershipConflict);
+  }
+  assert.deepEqual(f.writes, []);
+  const grant = await f.run('recruitment_access', { action: 'grant', department, user });
+  const { replies } = await combineHelperActions([transfer, grant.action]).execute();
+  assert.deepEqual(
+    f.writes.map((write) => write.departmentId),
+    [other, department],
+  );
+  for (const reply of replies) await reply.check();
+});
+
+test('a transfer can be combined with an access change in a different department', async () => {
+  const f = fixture('superuser');
+  const other = '36c555ca-a634-4fb1-8098-6a31046dbcc7';
+  f.state.departments[0].team_slug = 'operations';
+  f.state.departments.push({ department_id: other, team_slug: 'design' });
+  const transfer = await f.run('recruitment_access', {
+    action: 'assign_team',
+    department,
+    team: 'engineering',
+  });
+  const grant = await f.run('recruitment_access', { action: 'grant', department: 'design', user });
+  const batch = combineHelperActions([transfer.action, grant.action]);
+  assert.equal(batch.confirm, true);
+  await batch.execute();
+  assert.deepEqual(
+    f.writes.map((write) => write.departmentId),
+    [department, other],
+  );
 });
 
 test('a second operation on the same grant and a partial role match cannot authorize changes', async () => {

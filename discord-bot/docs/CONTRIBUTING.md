@@ -290,7 +290,14 @@ visibility. The rules the loop enforces:
   before dispatch and the caller's authority again for the receipt.
   Match only exact permitted roles and unambiguous owning team slugs.
   Recheck the resolved role, recipient or owning team before confirmation
-  and execution. Keep directory candidates out of model results. Test with
+  and execution. Recruitment previews pin the owning team. Compare resolved
+  department UUIDs and reject a batch that mixes ownership and grant changes
+  for the same department before offering confirmation, in either order.
+  Also reject transfers that make a grant's team slug ambiguous. A grant
+  using a different department's explicit UUID remains valid.
+  If a website write raises `DirectoryUnavailable`, propagate it on helper
+  dispatch to stop the batch. Slash commands keep their `UNCONFIRMED` reply.
+  Keep directory candidates out of model results. Test with
   fake directory and model calls in `test/websiteAccessTools.test.js`.
 - **Writes require private confirmation.** A prepared command has not executed.
   The Discord adapter sends a short argument/destination preview before its
