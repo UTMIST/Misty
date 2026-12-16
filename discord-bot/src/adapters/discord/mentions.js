@@ -17,7 +17,7 @@ export function createHelperRequest(message, appContext, botId) {
     Array.from(content.matchAll(/<@!?(\d{1,20})>/g), (match) => match[1]),
   );
   mentionedUsers.delete(botId);
-  const departmentIds = new Set(
+  const messageUuids = new Set(
     content.toLowerCase().match(/\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b/g) ?? [],
   );
   const guildId = message.guild?.id ?? message.guildId ?? null;
@@ -46,7 +46,7 @@ export function createHelperRequest(message, appContext, botId) {
   return Object.freeze({
     discordUserId: userId,
     mentionsUser: (id) => mentionedUsers.has(id),
-    includesDepartment: (id) => departmentIds.has(id),
+    includesUuid: (id) => messageUuids.has(id),
     discordHandle: message.author.username,
     discordGuildId: guildId,
     discordChannelId: parent ?? sourceChannel.id,

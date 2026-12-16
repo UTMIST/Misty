@@ -16,6 +16,7 @@ from contracts.recruitment import (
     RecruitmentAccess,
     RecruitmentChange,
     RecruitmentForbidden,
+    RecruitmentRecipient,
     RecruitmentRole,
     RecruitmentRoleExists,
     RecruitmentTargetMissing,
@@ -467,6 +468,32 @@ class PostgresStorageAdapter:
                 RecruitmentRole(department_id=row.id, team_slug=row.slug)
                 for row in conn.execute(stmt)
             ]
+
+    def list_recruitment_recipients(
+        self, requester_id: UUID, department_id: UUID, query: str
+    ) -> list[RecruitmentRecipient]:
+        recipient = people.alias("recipient")
+        grants = recruitment_grants.c
+        stmt = (
+            select(grants.person_id, recipient.c.display_name)
+            .select_from(recruitment_grants)
+            .join(recruitment_roles, recruitment_roles.c.id == grants.role_id)
+            .join(people, people.c.id == requester_id)
+            .join(recipient, recipient.c.id == grants.person_id)
+            .where(
+                grants.role_id == department_id,
+                grants.revoked_at.is_(None),
+                _manageable_by(requester_id, recruitment_roles.c.team_id),
+                or_(
+                    func.strpos(func.lower(recipient.c.display_name), query) > 0,
+                    func.strpos(grants.person_id.cast(Text), query) > 0,
+                ),
+            )
+            .order_by(grants.person_id)
+            .limit(25)
+        )
+        with self._engine.connect() as conn:
+            return [RecruitmentRecipient(**row) for row in conn.execute(stmt).mappings()]
 
     def get_recruitment_access(self, person_id: UUID) -> RecruitmentAccess:
         grants = recruitment_grants.c

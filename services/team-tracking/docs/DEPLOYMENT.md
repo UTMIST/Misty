@@ -121,8 +121,11 @@ and the Discord bot key `recruitment:write:delegated`. Register the bot commands
 2. An active Misty admin on the owning team or a superuser runs
    `/recruitment-access grant`. Pick the department by team or UUID and select
    the linked Discord member. The role covers posting and review.
-3. Verify the [gateway response](../../gateway/docs/API.md#website-recruitment-access)
-   before and after `/recruitment-access revoke`. Check an unrelated department
+3. Use `/recruitment-access list` to verify the recipient's Misty person UUID.
+   In `/recruitment-access revoke`, select the department, then the original
+   person by that UUID, even if their Discord link changed.
+   Verify the [gateway response](../../gateway/docs/API.md#website-recruitment-access)
+   before and after revocation. Check an unrelated department
    stays inaccessible. Audit grants on ownership changes since they carry over.
 
 Downgrading 018 removes role mappings and grant history. Export them first if needed.

@@ -7,16 +7,23 @@ import { combineHelperActions } from '../src/helperActions.js';
 
 const department = '25d94f10-ea0e-47f9-b34e-1e66d0b1d477';
 const user = '123456789012345678';
+const recipient = '51e54b8d-11cf-4015-b332-012345678901';
 
 function fixture(
   level = 'admin',
-  content = 'Grant <@!' + user + '> access to Engineering and Projects ' + department,
+  content = 'Grant <@!' +
+    user +
+    '> access to Engineering and Projects ' +
+    department +
+    ' and revoke ' +
+    recipient,
 ) {
   const ctx = createAppContext({ helperToolsEnabled: true });
   const state = {
     caller: { id: 'manager', active: true, access_level: level },
     target: { id: 'recipient', display_name: 'Sam', active: true },
     team: { id: 'team1', slug: 'engineering', label: 'Engineering', active: true },
+    grants: [{ person_id: recipient, display_name: 'Original Sam' }],
     roles: ['engineering-page', 'events'],
     departments: [{ department_id: department, team_slug: 'engineering' }],
   };
@@ -43,6 +50,13 @@ function fixture(
     async listManageableRecruitmentRoles({ requesterId }) {
       assert.equal(requesterId, 'manager');
       return state.departments;
+    },
+    async listRecruitmentRecipients({ requesterId, departmentId, query }) {
+      assert.equal(requesterId, 'manager');
+      assert.equal(departmentId, department);
+      return state.grants.filter(
+        (g) => g.person_id.includes(query) || g.display_name.toLowerCase().includes(query),
+      );
     },
     changeCmsAccess: write('cms-access'),
     changeRecruitmentAccess: write('recruitment-access'),
@@ -74,6 +88,7 @@ test('both access tools are terminal and fit the LLM catalog with all existing t
     assert.deepEqual([...schema.properties.action.enum].sort(), [
       'assign_team',
       'grant',
+      ...(name === 'recruitment_access' ? ['list'] : []),
       'revoke',
       'search',
     ]);
@@ -81,13 +96,13 @@ test('both access tools are terminal and fit the LLM catalog with all existing t
   assert.ok(ctx.toolRegistry.definitions.length <= 32);
 });
 
-test('grant and revoke resolve exact labels, bind the linked recipient and require a private confirmation', async () => {
+test('grant and revoke resolve exact labels, bind the selected recipient and require a private confirmation', async () => {
   for (const grant of [true, false]) {
     for (const cms of [true, false]) {
       const { run, writes } = fixture();
       const input = {
         action: grant ? 'grant' : 'revoke',
-        user,
+        ...(cms || grant ? { user } : { recipient }),
         ...(cms ? { role: 'Projects' } : { department: 'Engineering' }),
       };
       const result = await run(cms ? 'cms_access' : 'recruitment_access', input);
@@ -108,7 +123,7 @@ test('grant and revoke resolve exact labels, bind the linked recipient and requi
         {
           command: cms ? 'cms-access' : 'recruitment-access',
           requesterId: 'manager',
-          personId: 'recipient',
+          personId: cms || grant ? 'recipient' : recipient,
           ...(cms ? { roleId: 'engineering-page' } : { departmentId: department }),
           grant,
         },
@@ -185,7 +200,7 @@ test('ambiguous departments need an explicit UUID and no candidate data enters m
     department_id: '36c555ca-a634-4fb1-8098-6a31046dbcc7',
     team_slug: 'engineering',
   });
-  const input = { action: 'revoke', user, department: 'engineering' };
+  const input = { action: 'revoke', recipient, department: 'engineering' };
   const failed = await run('recruitment_access', input);
   assert.ok(failed.is_error);
   assert.match(failed.content.error, /UUID/);
@@ -301,7 +316,11 @@ test('expired actions, changed owners and directory outages fail closed', async 
     },
   ]) {
     const f = fixture();
-    const { action } = await f.run('recruitment_access', { action: 'revoke', user, department });
+    const { action } = await f.run('recruitment_access', {
+      action: 'revoke',
+      recipient,
+      department,
+    });
     change(f, action);
     await assert.rejects(action.execute());
     assert.deepEqual(f.writes, []);
@@ -332,7 +351,14 @@ test('one confirmed request can remove one recipient and add another to the same
   const second = '223456789012345678';
   for (const cms of [true, false]) {
     const label = cms ? 'Projects CMS' : 'engineering recruitment';
-    const content = 'Remove <@' + user + '> from ' + label + ' and add <@' + second + '>';
+    const content =
+      'Remove ' +
+      (cms ? '<@' + user + '>' : recipient) +
+      ' from ' +
+      label +
+      ' and add <@' +
+      second +
+      '>';
     const f = fixture('admin', content);
     const lookup = f.ctx.directory.getPersonByDiscordId;
     f.ctx.directory.getPersonByDiscordId = async (id) =>
@@ -343,7 +369,12 @@ test('one confirmed request can remove one recipient and add another to the same
       stop_reason: 'tool_use',
       usage: { output_tokens: 80 },
       content_blocks: [
-        { type: 'tool_use', id: 'a', name, input: { user, ...role, action: 'revoke' } },
+        {
+          type: 'tool_use',
+          id: 'a',
+          name,
+          input: { ...(cms ? { user } : { recipient }), ...role, action: 'revoke' },
+        },
         { type: 'tool_use', id: 'b', name, input: { user: second, ...role, action: 'grant' } },
       ],
     });
@@ -359,7 +390,7 @@ test('one confirmed request can remove one recipient and add another to the same
     assert.deepEqual(
       f.writes.map(({ personId, grant }) => [personId, grant]),
       [
-        ['recipient', false],
+        [cms ? 'recipient' : recipient, false],
         ['new', true],
       ],
     );
@@ -566,5 +597,67 @@ test('private searches suggest nearby team and collection spellings without corr
   const wrongId = department.slice(0, -1) + '8';
   const { action } = await f.run('recruitment_access', { action: 'search', query: wrongId });
   assert.match((await action.execute()).content, /no matches/i);
+  assert.deepEqual(f.writes, []);
+});
+
+test('chat lists grants privately and revokes only an explicit original Misty identity', async () => {
+  const f = fixture('admin', 'Remove ' + recipient + ' from engineering');
+  const lookup = { action: 'list', department: 'engineering', query: 'sam' };
+  for (const invalid of [
+    { user },
+    { requesterId: 'other' },
+    { recipient },
+    { query: 'x'.repeat(65) },
+  ]) {
+    assert.ok((await f.run('recruitment_access', { ...lookup, ...invalid })).is_error);
+  }
+  assert.ok((await fixture('member').run('recruitment_access', lookup)).is_error);
+  const listing = await f.run('recruitment_access', lookup);
+  assert.deepEqual(listing.content, { status: 'private_result' });
+  assert.equal(listing.action.publicRead, false);
+  assert.equal(listing.action.confirm, false);
+  const result = await listing.action.execute();
+  assert.equal(result.ephemeral, true);
+  assert.match(result.content, /Original Sam/);
+  assert.ok(result.content.includes(recipient));
+  const revoke = { action: 'revoke', department: 'engineering', recipient };
+  const { action } = await f.run('recruitment_access', revoke);
+  assert.match(action.summary, /Original Sam/);
+  assert.ok(action.summary.includes(recipient));
+  assert.equal(action.confirm, true);
+  assert.deepEqual(f.writes, []);
+  f.state.target.id = 'new-discord-owner';
+  await action.execute();
+  assert.deepEqual(f.writes, [
+    {
+      command: 'recruitment-access',
+      requesterId: 'manager',
+      personId: recipient,
+      departmentId: department,
+      grant: false,
+    },
+  ]);
+  f.state.grants = [];
+  await action.check();
+  await assert.rejects(listing.action.check());
+  assert.ok((await f.run('recruitment_access', revoke)).is_error);
+  f.state.departments = [];
+  await assert.rejects(action.check());
+});
+
+test('recruitment revoke rejects a mention, invented ID or stale grant before writing', async () => {
+  const f = fixture();
+  const revoke = { action: 'revoke', department, recipient };
+  for (const input of [
+    { action: 'revoke', department, user },
+    { ...revoke, user },
+    { ...revoke, recipient: user },
+  ])
+    assert.ok((await f.run('recruitment_access', input)).is_error);
+  const guessed = fixture('admin', 'Remove someone from engineering ' + department);
+  assert.ok((await guessed.run('recruitment_access', revoke)).is_error);
+  const { action } = await f.run('recruitment_access', revoke);
+  f.state.grants = [];
+  await assert.rejects(action.execute());
   assert.deepEqual(f.writes, []);
 });

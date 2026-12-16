@@ -370,12 +370,13 @@ export function createCommandTools({ appContext }) {
               }),
             );
             options = website.options;
+            if (subcommand === 'list') return privateSearch(options);
           } catch {
             return {
               is_error: true,
               content: {
                 error:
-                  'Could not verify the access change. Ask Misty to search teams, CMS collections or recruitment departments first. Mention the linked member for grants or revocations. For ambiguous teams, use the full department UUID.',
+                  'Could not verify the access change. Ask Misty to search teams, CMS collections or recruitment departments first. Use a linked mention for grants and CMS revocations. For recruitment revocations, list grants and supply the original Misty person UUID. For ambiguous teams, use the full department UUID.',
               },
             };
           }
@@ -563,6 +564,7 @@ export function createCommandTools({ appContext }) {
                   }
                 : intent;
             const payload = await dispatch(executionIntent, { commands, appContext, checks });
+            website?.onDispatched();
             return publicRead ? { ...payload, publicReply: { payload } } : payload;
           },
         };

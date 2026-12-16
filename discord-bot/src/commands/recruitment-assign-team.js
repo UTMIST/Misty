@@ -1,7 +1,7 @@
 import { DirectoryUnavailable } from '../clients/directoryClient.js';
 import { defineCommand } from '../defineCommand.js';
 import { renderRecruitmentAccess } from '../messages/recruitmentAccess.js';
-import { validDepartment } from './recruitment-access.js';
+import { validUuid } from './recruitment-access.js';
 import { allTeamsAutocomplete } from './teamAutocomplete.js';
 
 export default defineCommand({
@@ -26,7 +26,7 @@ export default defineCommand({
   ],
   async handler({ options, principal, ctx }) {
     if (
-      !validDepartment(options.department) ||
+      !validUuid(options.department) ||
       typeof options.team !== 'string' ||
       !/^[a-z0-9_.]+$/.test(options.team)
     )

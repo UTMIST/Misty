@@ -283,7 +283,11 @@ visibility. The rules the loop enforces:
   `recruitment_access` dispatch `assign_team`, `grant` or `revoke`
   through the matching command policy. Together with existing tools this
   fills the LLM service's 32-definition limit. Keep the full catalog test.
-  Bind recipient mentions and department UUIDs to the triggering message.
+  Bind mentions and UUIDs to the triggering message. Recruitment `list` uses
+  the private search flow for a single manageable department. Recruitment
+  `revoke` requires the original Misty person UUID from an existing grant.
+  A Discord mention may now resolve to a different person. Recheck the grant
+  before dispatch and the caller's authority again for the receipt.
   Match only exact permitted roles and unambiguous owning team slugs.
   Recheck the resolved role, recipient or owning team before confirmation
   and execution. Keep directory candidates out of model results. Test with

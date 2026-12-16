@@ -10,6 +10,7 @@ from contracts.recruitment import (
     RecruitmentForbidden,
     RecruitmentGrant,
     RecruitmentOwnership,
+    RecruitmentRecipient,
     RecruitmentRole,
     RecruitmentTargetMissing,
 )
@@ -166,6 +167,24 @@ class InMemoryStorageAdapter:
                         RecruitmentRole(department_id=department_id, team_slug=team.slug)
                     )
             return options[:25]
+
+    def list_recruitment_recipients(
+        self, requester_id: UUID, department_id: UUID, query: str
+    ) -> list[RecruitmentRecipient]:
+        with self._website_role_lock:
+            owner = self._recruitment_owners.get(department_id)
+            if not owner or not self._can_manage_role(requester_id, owner.team_id):
+                return []
+            matches = []
+            for grant in self._recruitment_grants.values():
+                if grant.role_id != department_id or grant.revoked_at is not None:
+                    continue
+                person = self._people[grant.person_id]
+                if query in person.display_name.lower() or query in str(person.id):
+                    matches.append(
+                        RecruitmentRecipient(person_id=person.id, display_name=person.display_name)
+                    )
+            return sorted(matches, key=lambda item: item.person_id)[:25]
 
     def get_recruitment_access(self, person_id: UUID) -> RecruitmentAccess:
         with self._website_role_lock:

@@ -30,7 +30,12 @@ from contracts.types import (
 
 
 from contracts.github import GitHubTeamMapping
-from contracts.recruitment import RecruitmentAccess, RecruitmentChange, RecruitmentRole
+from contracts.recruitment import (
+    RecruitmentAccess,
+    RecruitmentChange,
+    RecruitmentRecipient,
+    RecruitmentRole,
+)
 from contracts.cms import CmsAccess, CmsAccessChange, WebsiteCmsRoleId
 
 
@@ -76,6 +81,12 @@ class StorageAdapter(Protocol):
         self, requester_id: UUID, query: str, *, grant: bool
     ) -> list[RecruitmentRole]:
         """Up to 25 departments this requester can grant or revoke."""
+        ...
+
+    def list_recruitment_recipients(
+        self, requester_id: UUID, department_id: UUID, query: str
+    ) -> list[RecruitmentRecipient]:
+        """Up to 25 unrevoked grants visible to this department's managers."""
         ...
 
     def get_recruitment_access(self, person_id: UUID) -> RecruitmentAccess:

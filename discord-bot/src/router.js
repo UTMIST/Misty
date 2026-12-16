@@ -197,6 +197,7 @@ export async function dispatchAutocomplete(intent, { commands, appContext }) {
   try {
     const suggestions = await option.autocomplete({
       typed: intent.typed ?? '',
+      options: intent.options ?? {},
       principal,
       ctx: appContext,
     });

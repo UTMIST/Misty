@@ -5,7 +5,7 @@ const websiteExamples = new Map([
   ],
   [
     'recruitment-access',
-    'Find IDs with `@Misty find recruitment departments matching eng`. Then try `@Misty remove @Sam from engineering recruitment` or ask to grant access. Mention the member and use a unique owning team slug or department UUID. This changes both posting and applicant review access.',
+    'Try `@Misty grant @Sam recruitment access for engineering`. To revoke, ask `@Misty list recruitment grants for engineering`, then DM Misty the removal request with the original person UUID. Use a unique owning team slug or department UUID. This changes both posting and applicant review access.',
   ],
   [
     'cms-assign-team',

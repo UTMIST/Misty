@@ -1,6 +1,7 @@
 import { checkOnce } from './helperChecks.js';
 import { collectionLabel } from './commands/cms-assign-team.js';
-import { validDepartment } from './commands/recruitment-access.js';
+import { validUuid } from './commands/recruitment-access.js';
+import { renderRecruitmentRecipients } from './messages/recruitmentAccess.js';
 import { renderDirectoryMatches, renderSearchSummary } from './messages/helperActions.js';
 
 export const queryOption = {
@@ -97,7 +98,7 @@ export function createDirectorySearch(commandName, options, requesterId, directo
         // picker page for misspelled owner slugs. Never correct a department ID.
         if (!roles.length && canSuggest(query)) roles = await lookup('');
         return roles
-          .filter(({ department_id }) => validDepartment(department_id))
+          .filter(({ department_id }) => validUuid(department_id))
           .map(({ department_id, team_slug }) => ({ label: team_slug, id: department_id }));
       }
       default:
@@ -109,6 +110,15 @@ export function createDirectorySearch(commandName, options, requesterId, directo
   // every delivery so a membership change cannot expose stale search results.
   const exact = ({ label, id }) => label.toLowerCase() === query || id.toLowerCase() === query;
   const render = async () => {
+    if (commandName === 'recruitment-access' && options.department) {
+      const rows = await directory.listRecruitmentRecipients({
+        requesterId,
+        departmentId: options.department,
+        query,
+      });
+      if (rows.some((row) => !validUuid(row.person_id))) throw new Error('Invalid recipient ID');
+      return renderRecruitmentRecipients(rows).content;
+    }
     const candidates = await read();
     const literal = candidates.filter(({ label, id }) => matches(label) || matches(id));
     const rows =
@@ -137,7 +147,9 @@ export function createDirectorySearch(commandName, options, requesterId, directo
   };
   let result;
   return {
-    summary: renderSearchSummary(commandName, query),
+    summary: options.department
+      ? 'Private recruitment grants · ' + options.department
+      : renderSearchSummary(commandName, query),
     async execute() {
       result = await render();
       return { content: result, ephemeral: true };

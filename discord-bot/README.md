@@ -262,8 +262,13 @@ and skips them.
 - `/channel-access clear` (admin) — clear the channel's team list (no document access).
 - `/recruitment-assign-team department:<website UUID> team:<team>` lets a
   superuser register or transfer a hiring department. Existing grants carry over.
-- `/recruitment-access grant user:<@mention> department:<department>` and
-  `/recruitment-access revoke` manage one role for posting and applicant review.
+- `/recruitment-access grant user:<@mention> department:<department>` grants one
+  role for posting and applicant review to a linked Discord member.
+  Use `/recruitment-access list department:<department> [query:<name or Misty ID>]`
+  to see up to 25 existing grants. To remove one, choose the department first in
+  `/recruitment-access revoke department:<department> recipient:<Misty person>`.
+  Verify the name and person UUID in the picker. This works even if the original
+  recipient unlinked Discord or the Discord account now belongs to someone else.
   Search the picker by owning team or department UUID. Active directory admins
   can manage roles owned by their current teams. Active superusers can manage
   every role. All recipients need an explicit grant, including admins.
@@ -487,6 +492,8 @@ With helper tools enabled, ask Misty in a DM or a server conversation.
   slugs and department UUIDs. Misty stores each department by UUID.
 - `@Misty which CMS roles and recruitment departments can I manage?`
   lists the roles you can manage without a search term.
+- `@Misty list recruitment grants for engineering` privately shows current
+  recipients and their Misty person UUIDs. You can filter by name or UUID.
 
 Team search requires a linked account. CMS and recruitment searches use the
 same admin and owning team checks as the corresponding access commands.
@@ -508,23 +515,26 @@ Spelling suggestions never select people, department UUIDs or website grants.
 
 Only the requester sees search results. If you see 25 matches, narrow your
 query. To make a change after a search, send a new request with the exact
-match and mention the recipient. Search results never enter model history.
+match. Search results never enter model history.
 A search by itself makes no changes.
 
 ### Website access in helper chat
 
 With `HELPER_TOOLS_ENABLED` on, try these requests in a Discord message or DM.
-Use a real Discord mention for the recipient in the same message.
+Use a real Discord mention for grants and CMS revocations. For recruitment
+revocations, list the department's grants first. In a DM, include the original
+recipient's Misty person UUID from that list. You can also use the private
+`/recruitment-access revoke` picker without copying a UUID into chat.
 
 - `@Misty give @Sam CMS access to Projects`
 - `@Misty revoke @Sam's CMS access to website-pages`
 - `@Misty grant @Sam recruitment access for engineering`
-- `@Misty revoke recruitment access for @Sam in engineering`
-- `@Misty remove @Sam from engineering recruitment and add @Alex`
+- `@Misty revoke recruitment access for <Misty person UUID> in engineering`
+- `@Misty remove <Misty person UUID> from engineering recruitment and add @Alex`
 - `@Misty assign the Projects CMS collection to the engineering team`
 - `@Misty assign recruitment department <website UUID> to the engineering team`
 
-You can combine up to 25 changes in one request. Mention each member.
+You can combine up to 25 changes in one request. Identify each recipient.
 Review the whole batch before confirming. Changes run in order and a
 later failure can leave earlier changes in place.
 

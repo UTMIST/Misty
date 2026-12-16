@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { MAX_HELPER_ACTIONS } from './helperActions.js';
 import { collectionLabel } from './commands/cms-assign-team.js';
-import { validDepartment } from './commands/recruitment-access.js';
+import { validUuid } from './commands/recruitment-access.js';
 
 // Expose two fixed tools within /chat's 32-definition limit. Each operation
 // uses the same command authorization. Only confirmed changes reach a write handler.
@@ -15,6 +15,7 @@ export function createWebsiteAccessTools(commandTool) {
       ['revoke', commandTool([domain + '-access', 'revoke', true], 'access')],
       ['assign_team', commandTool([domain + '-assign-team', null, true], 'access')],
     ]);
+    if (!cms) operations.set('list', commandTool(['recruitment-access', 'list'], 'access'));
     return {
       terminal: true,
       definition: {
@@ -27,7 +28,10 @@ export function createWebsiteAccessTools(commandTool) {
             ? 'To find CMS collections use action search with an optional partial collection label or role ID in query.'
             : 'To find recruitment departments use action search with an optional partial owning team slug or department UUID in query.',
           'Search uses only action and optional query. Omit query to list manageable matches. Results go privately to the user. For uncertain targets, search first and let the user specify an exact choice in a new request.',
-          'All changes require the exact role or department. Use grant (add access) or revoke (remove access) with user for a linked member. Use assign_team with team to register or transfer ownership (superuser only).',
+          cms
+            ? 'Use grant or revoke with role and user for a linked member.'
+            : 'Use grant with department and user. To remove access, use revoke with department and the explicit Misty recipient UUID. If missing, use list with department and optional query to privately show current grants. Ask for the person UUID in a new request. Never revoke by Discord mention.',
+          'Use assign_team with the exact role or department and team to register or transfer ownership (superuser only).',
           `Use one call per member and role, all together, up to ${MAX_HELPER_ACTIONS} changes. Ask to split larger requests. Never propose a subset. Finish document lookups first.`,
           'Never guess IDs or promote someone. Ask for clarification if details are missing. Each write needs private confirmation.',
         ].join(' '),
@@ -44,14 +48,24 @@ export function createWebsiteAccessTools(commandTool) {
               maxLength: 64,
               description: cms
                 ? 'Exact CMS role ID or collection label, e.g. website-pages, Projects, Events, Site Settings.'
-                : 'Website department UUID from the current message. Grant/revoke also accept a unique exact owning team slug.',
+                : 'Website department UUID from the current message. List, grant and revoke also accept a unique exact owning team slug.',
             },
             user: {
               type: 'string',
               pattern: '^[0-9]{1,20}$',
               description:
-                'Grant/revoke only. Discord ID from an explicit user mention in the current message.',
+                (cms ? 'Grant/revoke' : 'Grant') +
+                ' only. Discord ID from an explicit user mention in the current message.',
             },
+            ...(!cms && {
+              recipient: {
+                type: 'string',
+                minLength: 36,
+                maxLength: 36,
+                description:
+                  'Revoke only. Misty person UUID explicitly supplied in the current message.',
+              },
+            }),
             team: {
               type: 'string',
               pattern: '^[a-z0-9_.]+$',
@@ -67,8 +81,16 @@ export function createWebsiteAccessTools(commandTool) {
           return search.run(filters, context);
         }
         const operation = operations.get(input?.action);
+        if (!cms && input?.action === 'list') {
+          const { action: _action, ...filters } = input;
+          if (filters.query?.length > 64 || filters.department?.length > 64)
+            return { is_error: true, content: { error: 'Use at most 64 characters per filter.' } };
+          return operation.run(filters, context);
+        }
         const owner = input?.action === 'assign_team';
-        const expected = ['action', field, owner ? 'team' : 'user'];
+        const revokeGrant = !cms && input?.action === 'revoke';
+        const target = owner ? 'team' : revokeGrant ? 'recipient' : 'user';
+        const expected = ['action', field, target];
         if (
           !operation ||
           Array.isArray(input) ||
@@ -76,21 +98,24 @@ export function createWebsiteAccessTools(commandTool) {
           !expected.every((k) => Object.hasOwn(input, k) && typeof input[k] === 'string') ||
           !input[field].trim() ||
           input[field].length > 64 ||
-          (owner
-            ? input.team.length > 100 || !/^[a-z0-9_.]+$/.test(input.team)
-            : !context.request?.mentionsUser?.(input.user))
+          (owner && (input.team.length > 100 || !/^[a-z0-9_.]+$/.test(input.team))) ||
+          (target === 'user' && !context.request?.mentionsUser?.(input.user)) ||
+          (revokeGrant &&
+            (!validUuid(input.recipient) ||
+              !context.request?.includesUuid?.(input.recipient.toLowerCase())))
         ) {
           return {
             is_error: true,
             content: {
-              error:
-                'Include an exact role or department and either a current user mention for grant/revoke or a team slug for assign_team.',
+              error: revokeGrant
+                ? 'List recruitment grants and ask for the original Misty person UUID in a new request.'
+                : 'Include an exact role or department and a current user mention or an owning team slug.',
             },
           };
         }
         const args = {
           [cms && owner ? 'collection' : field]: input[field].trim(),
-          ...(owner ? { team: input.team } : { user: input.user }),
+          [target]: input[target],
         };
         return operation.run(args, context);
       },
@@ -121,8 +146,8 @@ async function resolveRole(
     return { id: role, label: collectionLabel(role) };
   }
   const query = options.department.toLowerCase();
-  const uuid = validDepartment(query);
-  if (uuid && !request.includesDepartment(query)) throw new Error('Missing department UUID');
+  const uuid = validUuid(query);
+  if (uuid && !request.includesUuid(query)) throw new Error('Missing department UUID');
   if (!subcommand) {
     if (!uuid) throw new Error('A website UUID is required for registration');
     return { id: query };
@@ -139,7 +164,7 @@ async function resolveRole(
   const role = unique(
     roles.filter((item) => (uuid ? item.department_id === query : item.team_slug === query)),
   );
-  if (!validDepartment(role.department_id) || !role.team_slug) throw new Error('Invalid role');
+  if (!validUuid(role.department_id) || !role.team_slug) throw new Error('Invalid role');
   return { id: role.department_id, label: role.team_slug };
 }
 
@@ -151,6 +176,18 @@ async function snapshot(input, signal) {
     if (!team?.id || team.active !== true || team.slug !== options.team)
       throw new Error('Team unavailable');
     return { role, team: { id: team.id, label: team.label, slug: team.slug } };
+  }
+  if (subcommand === 'list') return { role };
+  if (options.recipient) {
+    const id = options.recipient.toLowerCase();
+    const grants = await directory.listRecruitmentRecipients({
+      requesterId: input.requesterId,
+      departmentId: role.id,
+      query: id,
+      signal,
+    });
+    const grant = unique(grants.filter((row) => row.person_id === id && row.display_name));
+    return { role, member: { id, display_name: grant.display_name } };
   }
   const member = await directory.getPersonByDiscordId(options.user.id);
   if (!member?.id || !member.display_name || (subcommand === 'grant' && member.active !== true))
@@ -167,9 +204,11 @@ export async function prepareWebsiteAccess(input) {
   const { commandName, subcommand, options } = input;
   const cms = commandName.startsWith('cms-');
   const field = cms ? (subcommand ? 'role' : 'collection') : 'department';
+  let dispatched = false;
   const notes = [];
   if (role.label) notes.push(cms ? 'Website role · ' + role.label : 'Owning team · ' + role.label);
   if (!cms && member) notes.push('This changes both posting and applicant review access.');
+  if (options.recipient) notes.push('Revoke the grant held by ' + member.display_name + '.');
   if (team) notes.push('Existing member grants will be retained.');
   return {
     member,
@@ -179,10 +218,20 @@ export async function prepareWebsiteAccess(input) {
     options: Object.freeze({
       ...options,
       [field]: role.id,
-      ...(member && { user: Object.freeze({ id: options.user.id, personId: member.id }) }),
+      ...(options.user && { user: Object.freeze({ id: options.user.id, personId: member.id }) }),
+      ...(options.recipient && { recipient: member.id }),
     }),
+    onDispatched() {
+      dispatched = true;
+    },
     async check() {
-      if (!isDeepStrictEqual(original, await snapshot(input)))
+      // A successful revoke removes its own picker row. Recheck management
+      // authority for the receipt without requiring the removed grant.
+      const matches =
+        dispatched && options.recipient
+          ? isDeepStrictEqual(role, await resolveRole(input))
+          : isDeepStrictEqual(original, await snapshot(input));
+      if (!matches)
         throw new Error('The role, recipient or team changed. Ask again for a new preview.');
     },
   };

@@ -68,6 +68,14 @@ def check_recruitment_access(storage, today):
         assert result.status_code == 200 and result.headers["Cache-Control"] == "no-store"
         return result.json()
 
+    holders = f"{base}/roles/{first}/grants"
+    holder = {"person_id": str(director.id), "display_name": director.display_name}
+
+    def grants(p, department=first, **params):
+        result = client.get(f"{base}/roles/{department}/grants", headers=actor(p), params=params)
+        assert result.status_code == 200 and result.headers["Cache-Control"] == "no-store"
+        return result.json()
+
     def access(p):
         result = client.get(f"{base}/people/{p.id}", headers=read)
         assert result.status_code == 200 and result.headers["Cache-Control"] == "no-store"
@@ -83,10 +91,12 @@ def check_recruitment_access(storage, today):
         assert client.get(path).status_code == 401
         assert client.get(path, headers=key("cms:read")).status_code == 403
         assert client.patch(change, headers=delegated, json=grant).status_code == 400
+        assert client.get(holders, headers=delegated).status_code == 400
         for headers in [read, key("admin"), key("cms:configure:delegated")]:
             headers["X-On-Behalf-Of"] = str(root.id)
             assert client.put(owner, headers=headers, json={"team_slug": "eng"}).status_code == 403
             assert client.patch(change, headers=headers, json=grant).status_code == 403
+            assert client.get(holders, headers=headers).status_code == 403
         for extra in [
             {"requester_id": str(root.id)},
             {"permission": "review"},
@@ -114,17 +124,25 @@ def check_recruitment_access(storage, today):
         # An active recipient needs neither team membership nor directory admin.
         assert edit(vp).json() == changed
         assert edit(vp).json() == same
+        assert grants(root, q="DIR") == [holder]
+        assert grants(vp, q=str(director.id).upper()) == [holder]
+        assert grants(vp, q="absent") == []
+        for p in (other, local, director):
+            assert grants(p) == []
         assert edit(root, department_id=second).json() == changed
         assert access(director) == {**empty, "department_ids": [first, second]}
         assert storage.get_cms_access(director.id).roles == []
         assert edit(director, grant=False).status_code == 403
         storage.update_membership(membership.id, TeamMembershipUpdate(ended_at=today), actor="test")
         assert roles(vp) == []
+        assert grants(vp) == []
         assert edit(vp, grant=False).status_code == 403
         assert assign(first, "ops").json() == changed
         assert access(director) == {**empty, "department_ids": [first, second]}
         assert edit(other, grant=False).json() == changed
         assert edit(other, grant=False).json() == same
+        assert grants(other) == []
+        assert grants(other, second) == [holder]
         assert access(director) == {**empty, "department_ids": [second]}
         assert edit(other).json() == changed
         # The picker can go stale between choosing a role and confirming it.
@@ -135,6 +153,7 @@ def check_recruitment_access(storage, today):
         storage.update_team(ops.id, TeamUpdate(active=False), actor="test")
         assert access(director) == empty
         assert roles(other) == []
+        assert grants(other) == [holder]
         assert len(roles(other, grant=False)) == 2
         assert assign(first, "ops").status_code == 404
         assert edit(root).status_code == 404
@@ -142,6 +161,7 @@ def check_recruitment_access(storage, today):
         assert assign(second, "eng").json() == changed
         storage.update_person(director.id, PersonUpdate(active=False), actor="test")
         assert access(director) == {**empty, "active": False}
+        assert grants(root, second) == [holder]
         assert edit(root, department_id=second).status_code == 404
         assert edit(root, department_id=second, grant=False).json() == changed
         storage.update_person(root.id, PersonUpdate(active=False), actor="test")
