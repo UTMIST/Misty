@@ -1,4 +1,4 @@
-// Flat config (ESLint 9). The bot is ESM ("type": "module") on Node 20+.
+// Flat config (ESLint 9). The bot is ESM ("type": "module").
 //
 // Scope note: this lints the bot only. The Python services are gated by ruff —
 // see the per-service CI jobs in .github/workflows/ci.yml.

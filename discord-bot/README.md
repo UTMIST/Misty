@@ -376,10 +376,7 @@ parallel to team-tracking's scoped-key auth.
 
 ## Setup
 
-1. **Node 22.12.0+** meets the locked `@discordjs/voice` dependency's declared
-   runtime floor. The package's `engines` field still permits Node 20, and the
-   Docker image and CI still use Node 20. That mismatch needs a separate runtime
-   update and compatibility check; Node 20 compatibility is not established here.
+1. Install **Node 24 or newer**. Use Node 24 to match the Docker image and CI.
 2. `cp .env.example .env` and fill in:
    - Discord app credentials (`DISCORD_TOKEN`, `DISCORD_CLIENT_ID`).
    - `DISCORD_GUILD_ID` — dedicated testing guild ID. **Beta** commands register

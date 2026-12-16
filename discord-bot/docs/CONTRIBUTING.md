@@ -3,7 +3,7 @@
 Task walkthroughs for working on `discord-bot`. Assumes you've read the [README](../README.md), which covers the architecture, env vars, and the complete cold-start sequence. This doc is the *how do I change it* companion.
 
 The bot uses Node.js with `discord.js` and no build step. See the
-[runtime prerequisite and current Node 20 mismatch](../README.md#setup) before
+[runtime prerequisite](../README.md#setup) before
 installing dependencies.
 
 ## Conventions you need to know first
@@ -133,7 +133,8 @@ surrounding style: ES modules, 2-space indent, semicolons, JSDoc blocks on expor
 functions. See the configuration notes in the checklist below.
 
 CI's `node-test` job runs `npm ci`, `npm test`, `npm run lint`, and
-`npm run format:check`. The separate Docker build job includes a parse smoke test.
+`npm run format:check`. The Docker build job checks that the bot image can
+parse `src/index.js` and import `@discordjs/voice`.
 
 ## Gotchas
 
