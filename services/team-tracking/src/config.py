@@ -14,7 +14,7 @@ DEFAULT_DEV_API_KEY = "dev-api-key-change-me"
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
-    database_url: str = (
+    database_url: SecretStr = SecretStr(
         "postgresql+psycopg://team_tracking:dev_password@localhost:5433/team_tracking"
     )
     # The env-bootstrap admin key. This is SecretStr, not str: a plain str

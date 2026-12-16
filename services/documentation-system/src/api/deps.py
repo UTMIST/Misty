@@ -32,7 +32,9 @@ def get_meeting_writer() -> MeetingWriter:
 
 @lru_cache(maxsize=1)
 def _default_engine() -> Engine:
-    return create_engine(get_settings().database_url, future=True, pool_pre_ping=True)
+    return create_engine(
+        get_settings().database_url.get_secret_value(), future=True, pool_pre_ping=True
+    )
 
 
 def get_storage() -> StorageAdapter:
@@ -49,7 +51,7 @@ def open_freshness_storage():
     """A private, bounded PostgreSQL read without borrowing the API connection pool."""
     from src.storage.postgres import PostgresStorageAdapter
 
-    url = make_url(get_settings().database_url)
+    url = make_url(get_settings().database_url.get_secret_value())
     options = (
         *url.normalized_query.get("options", ()),
         "-c statement_timeout=5000 -c default_transaction_read_only=on",

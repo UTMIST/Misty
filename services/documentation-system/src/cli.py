@@ -21,7 +21,7 @@ def _adapter():
     # ever runs against a real DB, so importing here keeps src.cli importable now.
     from src.storage.postgres import PostgresStorageAdapter
 
-    engine = create_engine(get_settings().database_url, future=True)
+    engine = create_engine(get_settings().database_url.get_secret_value(), future=True)
     return PostgresStorageAdapter(engine)
 
 

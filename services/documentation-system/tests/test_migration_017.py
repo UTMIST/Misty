@@ -48,7 +48,7 @@ def _snapshot(engine):
 
 
 def test_migration_017_keys_sets_by_model_and_refuses_lossy_downgrade():
-    engine = create_engine(get_settings().database_url)
+    engine = create_engine(get_settings().database_url.get_secret_value())
     cfg = Config("alembic.ini")
     cfg.set_main_option("script_location", "migrations")
     adapter = PostgresStorageAdapter(engine)

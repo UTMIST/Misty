@@ -57,6 +57,26 @@ def test_non_local_refuses_blank_or_padded_default(secret):
         verify_production_secrets(_settings(directory_api_key=SecretStr(secret)))
 
 
+def test_database_url_is_masked_but_sqlalchemy_receives_the_password(monkeypatch):
+    from src.api import deps
+
+    url = "postgresql+psycopg://user:synthetic%40password@db.invalid/test"
+    monkeypatch.setenv("DATABASE_URL", url)
+    settings = Settings(_env_file=None)
+    assert "synthetic" not in repr(settings)
+    assert "synthetic" not in str(settings)
+    assert "synthetic" not in settings.model_dump_json()
+    assert settings.database_url.get_secret_value() == url
+
+    monkeypatch.setattr(deps, "get_settings", lambda: settings)
+    # Bypass the shared cache. SQLAlchemy parses the URL without opening a connection.
+    engine = deps._default_engine.__wrapped__()
+    try:
+        assert engine.url.password == "synthetic@password"
+    finally:
+        engine.dispose()
+
+
 def test_directory_key_is_redacted_in_repr():
     s = _settings(directory_api_key=SecretStr("super-secret-value"))
     assert "super-secret-value" not in repr(s)

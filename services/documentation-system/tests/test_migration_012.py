@@ -22,7 +22,7 @@ pytestmark = pytest.mark.skipif(
 
 
 def test_meeting_schema_round_trip_and_restart():
-    engine = create_engine(get_settings().database_url)
+    engine = create_engine(get_settings().database_url.get_secret_value())
     cfg = Config("alembic.ini")
     adapter = PostgresStorageAdapter(engine)
     doc = make_doc(adapter)

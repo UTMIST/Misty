@@ -14,7 +14,9 @@ DEFAULT_DEV_HMAC_SECRET = "dev-hmac-secret-change-me"
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
-    database_url: str = "postgresql+psycopg://verification:dev_password@localhost:5434/verification"
+    database_url: SecretStr = SecretStr(
+        "postgresql+psycopg://verification:dev_password@localhost:5434/verification"
+    )
     api_key: SecretStr = SecretStr(DEFAULT_DEV_API_KEY)
     consumer_keys: SecretStr = SecretStr("")
     code_hmac_secret: SecretStr = SecretStr(DEFAULT_DEV_HMAC_SECRET)
@@ -54,7 +56,7 @@ def verify_production_secrets(settings: Settings | None = None) -> None:
         problems.append("API_KEY")
     if settings.code_hmac_secret.get_secret_value() == DEFAULT_DEV_HMAC_SECRET:
         problems.append("CODE_HMAC_SECRET")
-    if "dev_password@localhost" in settings.database_url:
+    if "dev_password@localhost" in settings.database_url.get_secret_value():
         problems.append("DATABASE_URL")
     if settings.email_backend == "fake":
         # The fake sender silently drops mail — a non-local deploy on it would

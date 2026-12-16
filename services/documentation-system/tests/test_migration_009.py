@@ -86,7 +86,7 @@ def test_postgres_registry_round_trip():
 
     cfg = Config("alembic.ini")
     cfg.set_main_option("script_location", "migrations")
-    engine = create_engine(get_settings().database_url)
+    engine = create_engine(get_settings().database_url.get_secret_value())
     try:
         command.downgrade(cfg, "008")
         with engine.connect() as conn:

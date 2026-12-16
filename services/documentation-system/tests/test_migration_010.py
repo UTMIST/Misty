@@ -21,7 +21,7 @@ pytestmark = pytest.mark.skipif(
 
 
 def test_migration_010_preserves_chunks_and_marks_unknown_title_stale():
-    engine = create_engine(get_settings().database_url)
+    engine = create_engine(get_settings().database_url.get_secret_value())
     cfg = Config("alembic.ini")
     cfg.set_main_option("script_location", "migrations")
     adapter = PostgresStorageAdapter(engine)

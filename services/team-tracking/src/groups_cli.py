@@ -37,7 +37,9 @@ def main(argv: list[str] | None = None) -> int:
     if groups is None:
         print("ERROR: Google Groups is not configured (see .env.example).", file=sys.stderr)
         return 2
-    storage = PostgresStorageAdapter(create_engine(settings.database_url, future=True))
+    storage = PostgresStorageAdapter(
+        create_engine(settings.database_url.get_secret_value(), future=True)
+    )
 
     if args.team:
         team = storage.get_team_by_slug(args.team)

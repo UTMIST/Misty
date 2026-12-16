@@ -20,7 +20,7 @@ pytestmark = pytest.mark.skipif(
 
 
 def test_migration_011_round_trip_preserves_catalog():
-    engine = create_engine(get_settings().database_url)
+    engine = create_engine(get_settings().database_url.get_secret_value())
     cfg = Config("alembic.ini")
     cfg.set_main_option("script_location", "migrations")
     adapter = PostgresStorageAdapter(engine)

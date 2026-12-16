@@ -22,7 +22,7 @@ from src.storage.postgres import PostgresStorageAdapter
 
 
 def _adapter() -> PostgresStorageAdapter:
-    engine = create_engine(get_settings().database_url, future=True)
+    engine = create_engine(get_settings().database_url.get_secret_value(), future=True)
     return PostgresStorageAdapter(engine)
 
 

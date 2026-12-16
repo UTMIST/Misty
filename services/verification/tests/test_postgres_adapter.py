@@ -10,7 +10,7 @@ from src.storage.postgres import PostgresVerificationStore
 
 @pytest.fixture(scope="module")
 def engine():
-    return create_engine(get_settings().database_url, future=True)
+    return create_engine(get_settings().database_url.get_secret_value(), future=True)
 
 
 @pytest.fixture

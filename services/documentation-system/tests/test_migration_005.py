@@ -23,12 +23,11 @@ pytestmark = pytest.mark.skipif(
 def _alembic_cfg() -> Config:
     cfg = Config("alembic.ini")
     cfg.set_main_option("script_location", "migrations")
-    cfg.set_main_option("sqlalchemy.url", get_settings().database_url)
     return cfg
 
 
 def test_migration_005_creates_doc_content_and_cascades():
-    engine = create_engine(get_settings().database_url, future=True)
+    engine = create_engine(get_settings().database_url.get_secret_value(), future=True)
     cfg = _alembic_cfg()
     try:
         command.upgrade(cfg, "head")
@@ -62,7 +61,7 @@ def test_migration_005_creates_doc_content_and_cascades():
 
 
 def test_migration_005_downgrade_drops_table():
-    engine = create_engine(get_settings().database_url, future=True)
+    engine = create_engine(get_settings().database_url.get_secret_value(), future=True)
     cfg = _alembic_cfg()
     try:
         command.upgrade(cfg, "head")

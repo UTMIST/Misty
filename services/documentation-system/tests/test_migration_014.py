@@ -23,7 +23,7 @@ pytestmark = pytest.mark.skipif(
 
 
 def test_deletion_receipt_round_trip_preserves_tombstone_and_index_state():
-    engine = create_engine(get_settings().database_url)
+    engine = create_engine(get_settings().database_url.get_secret_value())
     cfg = Config("alembic.ini")
     adapter = PostgresStorageAdapter(engine)
     unrelated = make_doc(adapter)

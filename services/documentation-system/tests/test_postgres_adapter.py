@@ -396,7 +396,7 @@ def test_old_title_writer_rechecks_after_new_title_and_index_commit(adapter):
 
 @pytest.fixture
 def adapter(request):
-    engine = create_engine(get_settings().database_url, future=True)
+    engine = create_engine(get_settings().database_url.get_secret_value(), future=True)
     request.addfinalizer(engine.dispose)
     with engine.begin() as conn:
         conn.execute(
@@ -417,7 +417,7 @@ def test_readiness_query(adapter):
 def test_source_refresh_guard_across_connections(adapter):
     from tests.source_refresh_guard_cases import assert_refresh_guard
 
-    peer_engine = create_engine(get_settings().database_url, future=True)
+    peer_engine = create_engine(get_settings().database_url.get_secret_value(), future=True)
     try:
         assert_refresh_guard(adapter, PostgresStorageAdapter(peer_engine))
     finally:
@@ -1034,9 +1034,9 @@ def test_email_submission_storage_error_omits_private_mail_parameters(adapter):
         updated_by="email-poller",
     )
 
-    blocker = create_engine(get_settings().database_url, future=True)
+    blocker = create_engine(get_settings().database_url.get_secret_value(), future=True)
     timed = create_engine(
-        get_settings().database_url,
+        get_settings().database_url.get_secret_value(),
         future=True,
         connect_args={"options": "-c lock_timeout=50ms"},
     )

@@ -27,12 +27,11 @@ pytestmark = pytest.mark.skipif(
 def _alembic_cfg() -> Config:
     cfg = Config("alembic.ini")
     cfg.set_main_option("script_location", "migrations")
-    cfg.set_main_option("sqlalchemy.url", get_settings().database_url)
     return cfg
 
 
 def test_migration_004_backfills_duplicates_then_indexes():
-    engine = create_engine(get_settings().database_url, future=True)
+    engine = create_engine(get_settings().database_url.get_secret_value(), future=True)
     cfg = _alembic_cfg()
     try:
         # Reset to before the unique index so we can plant duplicates.
