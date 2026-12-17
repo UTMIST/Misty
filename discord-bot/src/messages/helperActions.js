@@ -25,6 +25,8 @@ export function renderActionSummary({
   team,
   membership: currentMembership,
   promotion,
+  website,
+  teamSpelling,
 }) {
   const member = options.user && people[options.user.personId ?? options.user.id];
   const userLabel = options.user
@@ -51,14 +53,18 @@ export function renderActionSummary({
     const definition = operation.options.find((option) => option.name === key);
     const rendered =
       definition?.type === 'user'
-        ? `${people[value.id]?.display_name ? `${text(people[value.id].display_name)} ` : ''}(<@${value.id}>)`
+        ? userLabel
         : key === 'team' || (commandName === 'team' && key === 'slug')
           ? teamLabel
           : text(JSON.stringify(value));
     return [`${label}: ${rendered}`];
   });
   return [
+    ...(teamSpelling
+      ? [`Did you mean ${teamLabel} for “${text(teamSpelling)}”? Check the team before confirming.`]
+      : []),
     heading,
+    ...(website?.notes ?? []).map(text),
     ...args,
     request.discordGuildId
       ? `Requested in: <#${request.sourceChannelId ?? request.discordChannelId}> · ${text(request.guildLabel ?? request.discordGuildId)}`
@@ -78,4 +84,36 @@ export function renderActionSummary({
   ]
     .filter(Boolean)
     .join('\n');
+}
+
+const searchLabels = {
+  team: ['Teams', 'Use the exact team slug for changes.'],
+  'cms-access': ['CMS roles you can manage', 'Use the collection label or role ID for changes.'],
+  'recruitment-access': [
+    'Recruitment departments you can manage',
+    'Use the full department UUID when a team owns multiple departments.',
+  ],
+};
+
+export function renderSearchSummary(commandName, query) {
+  return 'Private search · ' + searchLabels[commandName][0] + (query ? ' · ' + text(query) : '');
+}
+
+export function renderDirectoryMatches(commandName, matches, { suggested, clarify }) {
+  const [title, hint] = searchLabels[commandName];
+  const notice = clarify
+    ? ['Nothing was changed. Repeat the full request with the exact team slug.']
+    : [];
+  if (!matches.length)
+    return [...notice, '**' + title + '**', 'No matches. Try a shorter search.'].join('\n');
+  return [
+    ...notice,
+    '**' + title + '**',
+    ...(suggested ? ['Did you mean one of these?'] : []),
+    ...matches.slice(0, 25).map(({ label, id }) => '• ' + text(label) + ' · ' + text(id)),
+    ...(matches.length >= 25
+      ? ['Showing up to 25 matches. Narrow your search for more specific results.']
+      : []),
+    hint,
+  ].join('\n');
 }

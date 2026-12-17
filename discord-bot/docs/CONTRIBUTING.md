@@ -272,6 +272,37 @@ visibility. The rules the loop enforces:
   document results must be consumed in earlier rounds. No command executes
   during preparation. Optional preview name lookups fall back to mentions and
   slugs on provider errors; they still respect the overall turn deadline.
+- **Directory searches are private terminal reads.** `team_list` with a
+  `query`, plus `cms_access` and `recruitment_access` with `action: search`,
+  share `src/directorySearch.js`. The last two allow omitting `query` to list
+  manageable roles. Validate through the corresponding command policy, bind
+  the requester at authorization and recheck visible results before delivery.
+  Return only labels and IDs directly to the user. Partial matches are for
+  discovery. Never pass them to a write handler or to model history.
+- **Website access uses two terminal tools.** Changes via `cms_access` and
+  `recruitment_access` dispatch `assign_team`, `grant` or `revoke`
+  through the matching command policy. Together with existing tools this
+  fills the LLM service's 32-definition limit. Keep the full catalog test.
+  Bind mentions and UUIDs to the triggering message. Recruitment `list` uses
+  the private search flow for a single manageable department. Recruitment
+  `revoke` requires the original Misty person UUID from an existing grant.
+  A Discord mention may now resolve to a different person. Recheck the grant
+  before dispatch and the caller's authority again for the receipt.
+  Match only exact permitted roles and unambiguous owning team slugs.
+  Recheck the resolved role, recipient or owning team before confirmation
+  and execution. Recruitment previews pin the owning team. Compare resolved
+  department UUIDs and reject a batch that mixes ownership and grant changes
+  for the same department before offering confirmation, in either order.
+  Also reject transfers that make a grant's team slug ambiguous or fill
+  the 25-result page. Team Tracking matches substrings in both team slugs
+  and department UUIDs. Count each department once across the current page
+  and all proposed transfers, then repeat the check with fresh results
+  before execution. A grant using a different department's explicit UUID
+  remains valid.
+  If a website write raises `DirectoryUnavailable`, propagate it on helper
+  dispatch to stop the batch. Slash commands keep their `UNCONFIRMED` reply.
+  Keep directory candidates out of model results. Test with
+  fake directory and model calls in `test/websiteAccessTools.test.js`.
 - **Writes require private confirmation.** A prepared command has not executed.
   The Discord adapter sends a short argument/destination preview before its
   confirmation buttons. Long previews use requester-only Previous/Next buttons
@@ -299,8 +330,8 @@ visibility. The rules the loop enforces:
   are still authorized. A static partial-failure receipt contains no command
   arguments or protected data and can be delivered even after permission loss.
   Access or expiry failures still withhold the affected result.
-  `team_list`, `team_roster`, `help` and `bug` explicitly project public replies;
-  public help lists common commands independently of the requester's privileges,
+  `team_list` without a query, `team_roster`, `help` and `bug` allow public replies.
+  Public help lists common commands independently of the requester's privileges,
   while slash/DM help remains personalized. Helper dispatch authorization errors
   throw instead of becoming public account-specific reply payloads.
   All other ordinary commands remain private, regardless of a renderer's
@@ -412,9 +443,17 @@ team in the private preview. Candidate lists never enter tool/model history.
 Stable IDs come from the authenticated directory response, never model-supplied
 `personId`/selection fields. Preparation first passes the shared router policy,
 then pins person and team IDs. Fresh checks before execution and each result
-part require the same active records and displayed fields; execution does not
-repeat discovery. Slash command user options remain compatible and team
-services use the same resolver for existing mentions and bound IDs.
+part require the same active records and displayed fields. Execution uses the
+pinned IDs. Slash command user options remain compatible and team services use
+the same resolver for existing mentions and bound IDs.
+
+For a missing team slug only, the helper may propose a unique active team
+by label or a single spelling edit. This applies to team member additions,
+removals and updates. Show the original spelling and resolved team in private.
+Recheck that the same team is still the only match before executing. If the
+target is unclear, return a private search and withhold the entire batch.
+A retired team or failed directory call must never redirect a change. Keep
+spelling suggestions out of person resolution and website writes.
 
 Resolve the complete bulk proposal before offering it. Repeated references to
 one person/team, including across separate tool calls, withhold the whole batch.

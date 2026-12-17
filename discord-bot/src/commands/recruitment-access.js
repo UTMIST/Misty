@@ -69,7 +69,10 @@ async function change({ principal, ctx, options, subcommand }) {
   let personId = options.recipient;
   if (grant) {
     try {
-      const target = await ctx.directory.getPersonByDiscordId(options.user.id);
+      // The helper binds the linked identity at the private confirmation.
+      const target = options.user.personId
+        ? { id: options.user.personId }
+        : await ctx.directory.getPersonByDiscordId(options.user.id);
       if (!target) return renderRecruitmentAccess('UNLINKED');
       personId = target.id;
     } catch (error) {
@@ -86,7 +89,8 @@ async function change({ principal, ctx, options, subcommand }) {
     });
     return renderRecruitmentAccess(result, subcommand);
   } catch (error) {
-    if (error instanceof DirectoryUnavailable) return renderRecruitmentAccess('UNCONFIRMED');
+    if (error instanceof DirectoryUnavailable && !ctx.propagateWriteErrors)
+      return renderRecruitmentAccess('UNCONFIRMED');
     throw error;
   }
 }

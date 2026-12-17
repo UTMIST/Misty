@@ -1,4 +1,6 @@
+import { createDirectorySearch, queryOption, suggestMembershipTeam } from './directorySearch.js';
 import { commands } from './commands/index.js';
+import { createWebsiteAccessTools, prepareWebsiteAccess } from './websiteAccessTools.js';
 import { authorizeCommand, dispatch } from './router.js';
 import { renderActionSummary } from './messages/helperActions.js';
 import { checkOnce } from './helperChecks.js';
@@ -123,29 +125,39 @@ function validatedOptions(input, options, personTargets = false) {
 
 /** Tools prepare terminal UI actions; command results never enter model history. */
 export function createCommandTools({ appContext }) {
-  return OPERATIONS.map(([commandName, subcommand = null, confirm = false]) => {
+  function commandTool([commandName, subcommand = null, confirm = false], mode) {
     const command = commands.get(commandName);
     const operation = subcommand ? command.subcommands.find((s) => s.name === subcommand) : command;
     const name = [commandName, subcommand].filter(Boolean).join('_').replaceAll('-', '_');
+    // Only the helper accepts a search query. Slash command metadata stays unchanged.
+    const teamList = name === 'team_list';
+    const fields =
+      mode === 'search'
+        ? [queryOption]
+        : teamList
+          ? [...operation.options, queryOption]
+          : operation.options;
     const bulkMembers = commandName === 'team' && ['add', 'remove', 'update'].includes(subcommand);
     const promotion = commandName === 'promote';
     const personTarget = bulkMembers || promotion;
-    const delivery = PUBLIC_READS.has(name)
-      ? 'Replies publicly in server conversations'
-      : commandName === 'record'
-        ? 'Recording status and successful changes may be announced only in the meeting origin channel; other results are private'
-        : 'Delivers a private result';
+    const delivery = teamList
+      ? 'To search teams privately, pass the supplied team name or slug in query. Supports partial names and spelling suggestions. Omit query for the public team list in server conversations'
+      : PUBLIC_READS.has(name)
+        ? 'Replies publicly in server conversations'
+        : commandName === 'record'
+          ? 'Recording status and successful changes may be announced only in the meeting origin channel; other results are private'
+          : 'Delivers a private result';
     const tool = {
       terminal: true,
       actionCount: (input) => (bulkMembers && Array.isArray(input?.user) ? input.user.length : 1),
       definition: {
         name,
-        description: `${operation.description}. Authenticates the requesting user. ${delivery}${confirm ? ' after private user confirmation' : ''}. Include ALL requested actions in the same tool-call response, up to ${MAX_HELPER_ACTIONS} actions total, separately from the four document-tool calls allowed. ${bulkMembers ? 'Accepts directory names, exact primary/registered alternate emails, combined name/email references, and explicit mention IDs, including people without Discord links. Pass EVERY requested member as an array in user for a bulk change; mixed references are allowed. Resolution is private and bounded; no candidates or email details are returned to the model. Ambiguous, missing, conflicting or duplicate targets withhold the entire proposal. Ask for more detail without listing candidates or guessing. ' : ''}${promotion ? 'Changes only the global access level (member < admin < superuser), never team roles or team-admin flags. Accepts a directory name, exact primary/registered alternate email, combined name/email reference, or explicit mention ID; call once per person. The requester is always the authenticated user; never supply their rank. Ambiguous, missing or ineligible targets withhold the proposal. Ask for more detail without listing candidates or guessing. ' : ''}If the full request exceeds the action limit or lacks required details, ask the user to split or clarify it; never propose only a subset. Finish any document searches or reads in earlier tool rounds; never mix them with command calls in the same response. Prepared batches end the assistant turn; command results are not returned to the model. If every preparation fails, explain the errors or ask for missing details without further tool calls.`,
+        description: `${operation.description}. Authenticates the requesting user. ${delivery}${confirm ? ' after private user confirmation' : ''}. Include ALL requested actions in the same tool-call response, up to ${MAX_HELPER_ACTIONS} actions total, separately from the four document-tool calls allowed. ${bulkMembers ? 'Preserve the supplied team spelling. A single close match can be proposed privately for confirmation. Never guess a team. Accepts directory names, exact primary/registered alternate emails, combined name/email references, and explicit mention IDs, including people without Discord links. Pass EVERY requested member as an array in user for a bulk change; mixed references are allowed. Resolution is private and bounded; no candidates or email details are returned to the model. Ambiguous, missing, conflicting or duplicate targets withhold the entire proposal. Ask for more detail without listing candidates or guessing. ' : ''}${promotion ? 'Changes only the global access level (member < admin < superuser), never team roles or team-admin flags. Accepts a directory name, exact primary/registered alternate email, combined name/email reference, or explicit mention ID; call once per person. The requester is always the authenticated user; never supply their rank. Ambiguous, missing or ineligible targets withhold the proposal. Ask for more detail without listing candidates or guessing. ' : ''}If the full request exceeds the action limit or lacks required details, ask the user to split or clarify it; never propose only a subset. Finish any document searches or reads in earlier tool rounds; never mix them with command calls in the same response. Prepared batches end the assistant turn; command results are not returned to the model. If every preparation fails, explain the errors or ask for missing details without further tool calls.`,
         input_schema: {
           type: 'object',
           additionalProperties: false,
           properties: Object.fromEntries(
-            operation.options.map((o) => [
+            fields.map((o) => [
               o.name,
               bulkMembers && o.name === 'user'
                 ? {
@@ -167,7 +179,7 @@ export function createCommandTools({ appContext }) {
                   : optionSchema(o),
             ]),
           ),
-          required: operation.options.filter((o) => o.required).map((o) => o.name),
+          required: fields.filter((o) => o.required).map((o) => o.name),
         },
       },
       async run(input, { request, principal, withDeadline = (fn) => fn() }) {
@@ -198,7 +210,7 @@ export function createCommandTools({ appContext }) {
           const actions = [];
           for (const member of members) {
             const result = await tool.run(member, { request, principal, withDeadline });
-            if (result.is_error || !result.action) return result;
+            if (result.is_error || !result.action || result.action.clarifyTeam) return result;
             actions.push(result.action);
           }
           try {
@@ -218,7 +230,7 @@ export function createCommandTools({ appContext }) {
         }
         let options;
         try {
-          options = validatedOptions(input, operation.options, personTarget);
+          options = validatedOptions(input, fields, personTarget);
         } catch (error) {
           return { is_error: true, content: { error: error.message } };
         }
@@ -237,8 +249,11 @@ export function createCommandTools({ appContext }) {
           return { is_error: true, content: { error: 'Authenticated requester is required.' } };
         }
         let expiresAt = Date.now() + 120000;
+        let search;
+        let website;
         let target;
         let targetTeam;
+        let teamSpelling;
         let targetMembership;
         let promotionTarget;
         let promotionApplied = false;
@@ -269,6 +284,17 @@ export function createCommandTools({ appContext }) {
             if (request.checkSurface)
               await checkOnce(checks, request.checkSurface, request.checkSurface);
             if (Date.now() >= intent.expiresAt) throw new Error('This action expired. Ask again.');
+            if (search) await search.check();
+            if (website) await website.check();
+            if (teamSpelling) {
+              const suggestion = await suggestMembershipTeam(
+                appContext.directory,
+                teamSpelling,
+                checks,
+              );
+              if (suggestion?.id !== targetTeam.id)
+                throw new Error('The team suggestion changed. Ask again.');
+            }
             if (target) {
               const currentPerson = await appContext.directory.getPerson(target.id);
               const currentTeam = await appContext.directory.getTeam(targetTeam.id);
@@ -309,12 +335,68 @@ export function createCommandTools({ appContext }) {
             content: { error: 'This action is not available to your account.' },
           };
         }
+        function privateSearch(filters) {
+          search = createDirectorySearch(commandName, filters, caller.id, appContext.directory);
+          const action = {
+            userId: intent.discordUserId,
+            confirm: false,
+            publicRead: false,
+            clarifyTeam: filters.clarify === true,
+            summary: search.summary,
+            check,
+            setExpiresAt(value) {
+              expiresAt = value;
+            },
+            async execute(checks = new Map()) {
+              await action.check(checks);
+              return search.execute();
+            },
+          };
+          return { content: { status: 'private_result' }, action };
+        }
+        if (mode === 'search' || (teamList && options.query !== undefined))
+          return privateSearch(options);
+        if (mode === 'access') {
+          try {
+            website = await withDeadline((signal) =>
+              prepareWebsiteAccess({
+                commandName,
+                subcommand,
+                options,
+                request,
+                requesterId: caller.id,
+                directory: appContext.directory,
+                signal,
+              }),
+            );
+            options = website.options;
+            if (subcommand === 'list') return privateSearch(options);
+          } catch {
+            return {
+              is_error: true,
+              content: {
+                error:
+                  'Could not verify the access change. Ask Misty to search teams, CMS collections or recruitment departments first. Use a linked mention for grants and CMS revocations. For recruitment revocations, list grants and supply the original Misty person UUID. For ambiguous teams, use the full department UUID.',
+              },
+            };
+          }
+        }
         if (bulkMembers) {
           try {
             const person = await withDeadline(() =>
               resolvePersonTarget(appContext.directory, { reference: options.user }),
             );
-            const team = await withDeadline(() => appContext.directory.getTeamBySlug(options.team));
+            const teamInput = options.team.trim().toLowerCase();
+            let team = await withDeadline(() => appContext.directory.getTeamBySlug(teamInput));
+            // Only a definite miss permits a suggestion. An outage or retired
+            // team must never redirect a membership change to another team.
+            if (team === null && [...options.team].length <= 64) {
+              team = await withDeadline(() =>
+                suggestMembershipTeam(appContext.directory, teamInput),
+              );
+              if (!team) return privateSearch({ query: teamInput, clarify: true });
+              teamSpelling = options.team;
+            }
             if (!team || team.active === false) throw new Error('team unavailable');
             if (subcommand === 'update') {
               const prepared = await withDeadline(() =>
@@ -337,6 +419,7 @@ export function createCommandTools({ appContext }) {
                 ...(options.user.id && { id: options.user.id }),
                 personId: person.id,
               }),
+              team: team.slug,
               teamId: team.id,
             });
           } catch (error) {
@@ -403,14 +486,22 @@ export function createCommandTools({ appContext }) {
               return null;
             }
           });
+        if (website?.member) people[website.member.id] = website.member;
         for (const option of operation.options) {
-          if (!target && !promotionTarget && option.type === 'user' && options[option.name]) {
+          if (
+            !website &&
+            !target &&
+            !promotionTarget &&
+            option.type === 'user' &&
+            options[option.name]
+          ) {
             const id = options[option.name].id;
             people[id] = await readLabel(() => appContext.directory.getPersonByDiscordId(id));
           }
         }
         const teamSlug = options.team ?? (commandName === 'team' ? options.slug : null);
         const team =
+          website?.team ??
           targetTeam ??
           (teamSlug && !(commandName === 'team' && subcommand === 'create')
             ? await readLabel(() => appContext.directory.getTeamBySlug(teamSlug))
@@ -423,7 +514,10 @@ export function createCommandTools({ appContext }) {
             membershipTarget: Object.freeze({ personId: target.id, teamId: targetTeam.id }),
           }),
           ...(promotionTarget && { promotionTarget: promotionTarget.id }),
+          ...(website && { websiteTarget: website.target }),
           summary: renderActionSummary({
+            website,
+            teamSpelling,
             commandName,
             subcommand,
             operation,
@@ -470,6 +564,7 @@ export function createCommandTools({ appContext }) {
                   }
                 : intent;
             const payload = await dispatch(executionIntent, { commands, appContext, checks });
+            website?.onDispatched();
             return publicRead ? { ...payload, publicReply: { payload } } : payload;
           },
         };
@@ -486,5 +581,6 @@ export function createCommandTools({ appContext }) {
       },
     };
     return tool;
-  });
+  }
+  return [...OPERATIONS.map((spec) => commandTool(spec)), ...createWebsiteAccessTools(commandTool)];
 }
