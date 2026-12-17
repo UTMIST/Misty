@@ -2,6 +2,7 @@ name: Release version
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
     branches: [staging, main]
   push:
     branches: [staging, main]

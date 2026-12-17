@@ -24,10 +24,12 @@ def docker(*args, env=None):
     return result.stdout.strip()
 
 
-def http(base, path, *, key=None, payload=None, method=None):
+def http(base, path, *, key=None, payload=None, method=None, on_behalf_of=None):
     headers = {"Content-Type": "application/json"}
     if key:
         headers["X-API-Key"] = key
+    if on_behalf_of:
+        headers["X-On-Behalf-Of"] = on_behalf_of
     data = json.dumps(payload).encode() if payload is not None else None
     request = Request(base + path, data=data, headers=headers, method=method)
     try:
@@ -49,6 +51,115 @@ def wait_for(check):
             pass
         time.sleep(0.25)
     raise RuntimeError("local smoke service did not become ready")
+
+
+def check_website_access(
+    directory, directory_url, gateway_url, bootstrap, website_key, editor_id, issuer
+):
+    status, admin = http(
+        directory_url,
+        "/people",
+        key=bootstrap,
+        payload={
+            "display_name": "CMS smoke Admin",
+            "primary_email": "cms-admin@example.test",
+            "access_level": "admin",
+        },
+    )
+    assert status == 201
+    status, superuser = http(
+        directory_url,
+        "/people",
+        key=bootstrap,
+        payload={
+            "display_name": "CMS smoke Superuser",
+            "primary_email": "cms-superuser@example.test",
+            "access_level": "superuser",
+        },
+    )
+    assert status == 201
+    status, team = http(
+        directory_url, "/teams", key=bootstrap, payload={"slug": "cms_smoke", "label": "CMS smoke"}
+    )
+    assert status == 201
+    for person_id in (admin["id"], editor_id):
+        assert (
+            http(
+                directory_url,
+                "/memberships",
+                key=bootstrap,
+                payload={"person_id": person_id, "team_id": team["id"]},
+            )[0]
+            == 201
+        )
+    provisioner = docker(
+        "exec",
+        directory,
+        "team-tracking-keys",
+        "issue",
+        "--name",
+        "discord-cms-ownership",
+        "--scopes",
+        "cms:configure:delegated",
+        "recruitment:write:delegated",
+    )
+    assert http(
+        directory_url,
+        "/cms-access/roles/engineering-page/owner",
+        key=provisioner,
+        payload={"team_slug": "cms_smoke"},
+        method="PUT",
+        on_behalf_of=superuser["id"],
+    ) == (200, {"changed": True})
+
+    recruitment_path = f"/v1/auth/people/{editor_id}/recruitment-access"
+    dept = str(uuid4())
+    assert http(
+        directory_url,
+        f"/recruitment-access/roles/{dept}/owner",
+        key=provisioner,
+        payload={"team_slug": "cms_smoke"},
+        method="PUT",
+        on_behalf_of=superuser["id"],
+    ) == (200, {"changed": True})
+    for grant in (True, False):
+        assert http(
+            directory_url,
+            "/recruitment-access/assignments",
+            key=provisioner,
+            method="PATCH",
+            on_behalf_of=admin["id"],
+            payload={"person_id": editor_id, "department_id": dept, "grant": grant},
+        ) == (200, {"changed": True})
+        assert http(gateway_url, recruitment_path, key=website_key) == (
+            200,
+            {"issuer": issuer, "active": True, "department_ids": [dept] if grant else []},
+        )
+        assert http(
+            gateway_url, f"/v1/auth/people/{admin['id']}/recruitment-access", key=website_key
+        ) == (200, {"issuer": issuer, "active": True, "department_ids": []})
+
+    path = f"/v1/auth/people/{editor_id}/cms-access"
+    no_roles = (200, {"active": True, "roles": [], "issuer": issuer})
+    assert http(gateway_url, path, key=website_key) == no_roles
+    assignment = {
+        "person_id": editor_id,
+        "requester_id": admin["id"],
+        "role_id": "engineering-page",
+    }
+    for grant in (True, False):
+        assert http(
+            directory_url,
+            "/cms-access/assignments",
+            key=bootstrap,
+            method="PATCH",
+            payload={**assignment, "grant": grant},
+        ) == (200, {"changed": True})
+        expected_roles = ["engineering-page"] if grant else []
+        assert http(gateway_url, path, key=website_key) == (
+            200,
+            {"active": True, "roles": expected_roles, "issuer": issuer},
+        )
 
 
 def main():
@@ -170,6 +281,8 @@ def main():
             "--scopes",
             "identifiers:read",
             "people:read",
+            "cms:read",
+            "recruitment:read",
         )
         assert internal_key.startswith("tt_")
         gateway_url = start(
@@ -397,6 +510,30 @@ def main():
         assert http(gateway_url, status_path, key=compute_key) == (
             200,
             {"active": True, "issuer": "misty:staging"},
+        )
+        website_key = docker(
+            "exec",
+            gateway,
+            "gateway-keys",
+            "issue",
+            "--name",
+            "website",
+            "--scopes",
+            "cms:read",
+            "recruitment:read",
+        )
+        check_website_access(
+            directory,
+            directory_url,
+            gateway_url,
+            bootstrap,
+            website_key,
+            person["id"],
+            "misty:staging",
+        )
+        print(
+            "PASS: CMS and recruitment grants and revocations reach the scoped website lookups",
+            flush=True,
         )
         assert (
             http(

@@ -82,7 +82,7 @@ It reads `services/team-tracking/.env`, with exported variables taking precedenc
 uv --directory services/team-tracking --project . run python -m src.cli issue --name discord-bot \
   --scopes people:read people:write people:elevate identifiers:read identifiers:write \
            teams:read teams:write memberships:read memberships:write role_kinds:read \
-           channels:read channels:write
+           channels:read channels:write cms:read cms:write cms:configure:delegated recruitment:write:delegated
 # Copy the tt_... key into discord-bot/.env as DIRECTORY_API_KEY.
 # Verify the token starts with tt_ — a doc_-prefixed key means the shared venv
 # resolved documentation-system's CLI instead, and team-tracking will reject it.
@@ -260,6 +260,31 @@ and skips them.
   existing list without removing ones already configured (atomic union through
   the directory's append endpoint).
 - `/channel-access clear` (admin) — clear the channel's team list (no document access).
+- `/recruitment-assign-team department:<website UUID> team:<team>` lets a
+  superuser register or transfer a hiring department. Existing grants carry over.
+- `/recruitment-access grant user:<@mention> department:<department>` grants one
+  role for posting and applicant review to a linked Discord member.
+  Use `/recruitment-access list department:<department> [query:<name or Misty ID>]`
+  to see up to 25 existing grants. To remove one, choose the department first in
+  `/recruitment-access revoke department:<department> recipient:<Misty person>`.
+  Verify the name and person UUID in the picker. This works even if the original
+  recipient unlinked Discord or the Discord account now belongs to someone else.
+  Search the picker by owning team or department UUID. Active directory admins
+  can manage roles owned by their current teams. Active superusers can manage
+  every role. All recipients need an explicit grant, including admins.
+  Replies are private. The bot needs the literal `recruitment:write:delegated`
+  scope in the [matching environment](../services/team-tracking/docs/DEPLOYMENT.md#recruitment-permissions).
+- `/cms-assign-team collection:<collection> team:<team>` (superuser) — register
+  a website CMS role or transfer it to another active team. Existing editor
+  grants carry over. The bot's directory key requires the literal
+  `cms:configure:delegated` scope.
+- `/cms-access grant user:<@mention> role:<role-id>` and
+  `/cms-access revoke user:<@mention> role:<role-id>` — manage website CMS access.
+  Active Misty superusers can change assignments across all teams. Active admins
+  can manage roles owned by their current teams. The `role` dropdown filters the
+  registered roles the caller can manage.
+  The bot's directory key requires `cms:read` for the
+  dropdown and `cms:write` for assignments. See [CMS role provisioning](../services/team-tracking/docs/DEPLOYMENT.md#provision-website-cms-roles).
 - `/doc <add|list|remove>` (linked; `remove` is admin) — catalog and look up UTMIST documents and links.
 - `/doc search query:<text>` (linked) — search the documents you can access and get the top matches
   as titles and links. Replies are always private, because results include your own Drive shares.
@@ -446,13 +471,94 @@ scope set). Deploy the directory search API from #359 before enabling this path.
 
 | Capability | Available actions |
 | --- | --- |
-| Directory and help | List teams, view a roster, my teams, who am I, help, bug-report link |
+| Directory and help | List or search teams, view a roster, my teams, who am I, help, bug-report link |
 | Documents | List, add, remove; search and read use the retrieval rules below |
 | Team administration | Create, rename, add/remove members, update team roles/flags, seed a person |
+| Website CMS | Search manageable collections, assign an owning team, grant or revoke one CMS role |
+| Recruitment | Search manageable departments, assign an owning team, grant or revoke posting and review access together |
 | Google Groups | View sync status, request a sync |
 | Channel access | Show, set, append, clear the current channel's team access |
 | Helper limits | Show or change request limits |
 | Meetings | Recording status, start, stop, and questions about the current recording |
+
+### Find a team, collection or department in chat
+
+With helper tools enabled, ask Misty in a DM or a server conversation.
+
+- `@Misty find teams matching eng` searches team names and slugs.
+- `@Misty find CMS collections matching proj` matches labels such as Projects
+  and role IDs such as `engineering-page`.
+- `@Misty find recruitment departments matching eng` searches owning team
+  slugs and department UUIDs. Misty stores each department by UUID.
+- `@Misty which CMS roles and recruitment departments can I manage?`
+  lists the roles you can manage without a search term.
+- `@Misty list recruitment grants for engineering` privately shows current
+  recipients and their Misty person UUIDs. You can filter by name or UUID.
+
+Team search requires a linked account. CMS and recruitment searches use the
+same admin and owning team checks as the corresponding access commands.
+The list includes roles where you can still revoke access after a team is
+deactivated. New grants require an active owning team.
+
+Searches ignore capitalization and support partial matches. If there is no
+literal match, Misty can suggest teams, CMS roles or recruitment owner slugs
+with one missing, extra, replaced or swapped letter. Adjacent swaps count as
+one spelling mistake. Suggestions require at least four letters. Recruitment
+spelling suggestions check the first 25 manageable departments.
+
+For example, ask `@Misty add @Sam to engnieering`. If Engineering is
+the only close match, Misty shows both spellings in the private confirmation.
+Check the team and member before approving. If the team is unclear, Misty
+shows a private lookup and holds the whole request. Repeat it with the exact
+team slug. This applies to adding, removing and updating team members.
+Spelling suggestions never select people, department UUIDs or website grants.
+
+Only the requester sees search results. If you see 25 matches, narrow your
+query. To make a change after a search, send a new request with the exact
+match. Search results never enter model history.
+A search by itself makes no changes.
+
+### Website access in helper chat
+
+With `HELPER_TOOLS_ENABLED` on, try these requests in a Discord message or DM.
+Use a real Discord mention for grants and CMS revocations. For recruitment
+revocations, list the department's grants first. In a DM, include the original
+recipient's Misty person UUID from that list. You can also use the private
+`/recruitment-access revoke` picker without copying a UUID into chat.
+
+- `@Misty give @Sam CMS access to Projects`
+- `@Misty revoke @Sam's CMS access to website-pages`
+- `@Misty grant @Sam recruitment access for engineering`
+- `@Misty revoke recruitment access for <Misty person UUID> in engineering`
+- `@Misty remove <Misty person UUID> from engineering recruitment and add @Alex`
+- `@Misty assign the Projects CMS collection to the engineering team`
+- `@Misty assign recruitment department <website UUID> to the engineering team`
+
+You can combine up to 25 changes in one request. Identify each recipient.
+Review the whole batch before confirming. Changes run in order and a
+later failure can leave earlier changes in place. If Misty cannot confirm
+a change, it stops the batch. Check current access or ownership before
+asking again.
+
+Only a superuser can assign or transfer ownership. Existing grants stay in
+place. Send a recruitment ownership change and any grants or revocations
+for that department in separate requests. To change access in a different
+department in the same request, use its UUID if the transfer would make the
+team name ambiguous or bring the search to 25 matches. A search for
+`engineering` also matches `data_engineering`. For registration, include
+the website's department UUID from the matching environment. For grants and
+revocations, use an exact CMS role ID or collection label, or the recruitment
+department UUID or unique owning team slug. If multiple departments have
+the same owner, include the exact UUID in the request.
+Complete a new mapping before asking for grants.
+
+An active Misty admin on the owning team or a superuser can grant and revoke
+access. The recruitment role covers both postings and applicant review.
+Check the member, role and destination in the private confirmation before
+approving. If the details change, ask again. These actions use the same
+directory permissions as the corresponding slash commands.
+
+### Helper execution and privacy
 
 Every tool requires the requesting Discord user's active linked directory
 account. Each command uses its existing permission policy, checked again before
@@ -462,7 +568,7 @@ use the bot's scoped service credentials; this does not mint personal API keys.
 Account linking and email verification remain explicit slash-command flows.
 
 Command results are rendered directly and do not enter model history. In server
-conversations, team lists, team rosters, help and bug-report links reply publicly
+conversations, unfiltered team lists, rosters, help and bug-report links reply publicly
 without a button. Public help is a shared guide that does not reveal the
 requester's access level; use `/help` privately for personalized command help.
 Other command results stay private by default, including

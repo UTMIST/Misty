@@ -66,7 +66,7 @@ The Postgres adapter uses **SQLAlchemy Core** — `Table` objects and SQL expres
 
 ## Temporal memberships
 
-`team_memberships` rows are **never hard-deleted**. A membership has `started_at` (defaults to today) and a nullable `ended_at`. When someone leaves a team, `ended_at` is set to a date rather than the row being removed. Consequences:
+`team_memberships` rows are **never hard-deleted**. A membership has `started_at` (defaults to the current UTC date) and a nullable `ended_at`. When someone leaves a team, `ended_at` is set to a date rather than the row being removed. Consequences:
 
 - The full membership history survives leadership transitions — essential for a rotating org.
 - Point-in-time queries work off the main table with no separate audit log: `GET /memberships?...&as_of=2024-12-15` returns rows where `started_at <= as_of AND (ended_at IS NULL OR ended_at > as_of)`.
@@ -335,6 +335,24 @@ Written before settings and membership calls and after every sync attempt (upser
 
 UTMIST has titles like "President", "VP Partnerships", "Treasurer". The schema models these through `team_memberships`, not a `positions` table. A **team-scoped** seat (VP Partnerships) is a membership on that team with `role_kind_id = 'executive'`; an **org-wide** seat (President) is a membership on a top-level `leadership` team. The title is derived from the `(role_kind, team)` composite — the string is never stored — so adding a position is a data operation, not a migration.
 
+### Website CMS roles
+
+`cms_roles` binds each website collection or global's role ID to an owning
+team UUID. An active superuser can assign an owner via the Discord bot, which
+holds the literal `cms:configure:delegated` scope. Owner transfers preserve
+editor grants and serialize with grant writes so managers are checked against
+the current owner. `cms_grants` records editor assignments separately from team
+membership. Active superusers can manage grants across all owning teams.
+Active directory admins with current membership on the owning team
+can grant or revoke the matching CMS role. This check trusts the directory's
+membership records, which directory admins can manage across teams, including
+their own memberships. Changes to an admin's directory membership can therefore
+change which CMS roles they manage. Editors receive each permission through an
+explicit grant.
+Revocation closes the assignment and records the requester alongside the
+attested API-key actor. A partial unique index permits one open grant per
+person and role while retaining history across regrants.
+
 ## Migrations layout
 
 Alembic manages the Postgres schema; migrations are written by hand and kept in sync with `schema.py`:
@@ -375,3 +393,20 @@ See [the identity/OAuth contract and operations guide](../../connectors/docs/GIT
 ## Managed GitHub team mappings (#405)
 
 See [the HTTP contract, adoption policy and recovery guide](GITHUB-TEAMS.md).
+
+## Recruitment permissions
+
+The website owns hiring department UUIDs. Each UUID is the primary key of a
+`recruitment_roles` row with one owning team. A team can own multiple roles.
+A superuser can transfer ownership without changing recipients. The directory
+serializes transfers with assignments and checks the same current admin,
+membership and superuser rules as CMS. This trusts admins who can change
+directory memberships, including their own. The policy does not check VP titles.
+
+`recruitment_grants` records each grant and soft revocation with the human
+requester and the service actor. One open grant per person and department
+permits posting and review. Membership determines who manages grants. Only
+explicit grants for active people and active owning teams reach the
+[gateway](../../gateway/docs/API.md#website-recruitment-access). Changes to a
+recipient's team membership do not revoke an explicit grant. Review grants
+when moving a department or offboarding someone.

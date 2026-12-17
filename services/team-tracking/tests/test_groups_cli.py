@@ -1,7 +1,7 @@
 """Scheduled-run completion is separate from recorded Google reconciliation status."""
 
 import json
-from datetime import date, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -37,12 +37,11 @@ def _summary(capsys):
 def test_rejected_member_is_recorded_without_stopping_other_work(storage, cli, monkeypatch, capsys):
     team = _team(storage, "first")
     existing = _member(storage, team, "existing@example.com")
-    departed = _member(
-        storage, team, "departed@example.com", started_at=date.today() - timedelta(days=2)
-    )
+    today = datetime.now(timezone.utc).date()
+    departed = _member(storage, team, "departed@example.com", started_at=today - timedelta(days=2))
     previous = sync_team(storage, cli, team.id, actor="setup")
     membership = storage.list_memberships(person_id=departed.id)[0]
-    storage.end_membership(membership.id, date.today(), actor="test")
+    storage.end_membership(membership.id, today, actor="test")
     storage.add_person_email(existing.id, "rejected@example.com", actor="test")
     _member(storage, team, "zaccepted@example.com")
     other = _team(storage, "second")

@@ -38,6 +38,8 @@ Each endpoint requires a specific scope. A key only reaches an endpoint if its s
 | Providers | `providers:read` |
 | Identifiers | `identifiers:read`, `identifiers:write` |
 | Channels | `channels:read`, `channels:write` |
+| Recruitment access | `recruitment:read`, `recruitment:write:delegated` |
+| CMS access | `cms:read`, `cms:write`, `cms:configure:delegated` |
 | Dev-only | `dev:spoof` — legacy marker; refused against `TT_ENV=production` at both issuance and request time |
 | Wildcard | `admin` — grants every scope, but does NOT satisfy the `dev:spoof` guard |
 
@@ -78,6 +80,83 @@ curl -sS -X POST http://localhost:8000/people \
 Error responses always include a `detail` field in the JSON body describing the problem.
 
 > The curl examples below use the dev bootstrap key `dev-api-key-change-me` so they work against a fresh local `.env`. In production, substitute a real issued `tt_<prefix>_<secret>` key with the scope the endpoint requires.
+
+---
+
+## Recruitment access
+
+Each website hiring department UUID identifies one recruitment role. The role
+covers posting and applicant review in that department.
+
+| Operation under `/recruitment-access` | Result |
+|---|---|
+| `GET /people/{person_id}` | Requires `recruitment:read`. Returns `active` and a sorted `department_ids` array. |
+| `PUT /roles/{department_id}/owner` | Send `{"team_slug":"engineering"}` to register a department or transfer its grants to another active team's management. Only active superusers can assign owners. |
+| `GET /roles` | Returns up to 25 manageable `department_id` and `team_slug` pairs. Filter by `q` and set `grant=false` for revocations. |
+| `GET /roles/{department_id}/grants` | Returns up to 25 unrevoked grants by person ID, including retired recipients. Filter by partial name or person UUID in `q`. Each result contains only `person_id` and `display_name`. Returns an empty list outside the caller's manageable departments. |
+| `PATCH /assignments` | Send `person_id`, `department_id` and a boolean `grant` to grant or revoke both capabilities together. |
+
+The last four operations require the literal `recruitment:write:delegated` scope
+on an issued bot key. The bot supplies the linked caller's Misty UUID in
+`X-On-Behalf-Of`. A missing requester returns 400, insufficient authority
+returns 403 and an unknown or ineligible target returns 404. A concurrent
+registration to a different owner returns 409. Repeating a completed write
+returns `{"changed":false}`.
+
+The picker and the write both check current authority. Active superusers can
+manage every registered role. Active directory admins need current membership
+on its owning team, from its start date up to but excluding its end date in UTC.
+The team-admin flag and job title grant no authority here. Any active person can
+receive an explicit grant. An admin can also revoke a retired person's grant or
+a grant for a retired team. Missing and retired people return `active:false` and
+an empty array. Retired teams suppress their roles until reactivation. Revoke
+any grants that should stay closed.
+
+## CMS access
+
+| Operation | Scope | Result |
+|---|---|---|
+| `GET /cms-access/roles` | `cms:read` | `200` with up to 25 manageable role IDs |
+| `GET /cms-access/role-options` | `cms:configure:delegated` and an attested superuser | `200` with every supported website role ID |
+| `PUT /cms-access/roles/{role_id}/owner` | `cms:configure:delegated` and an attested superuser | `200` with `{"changed":true}` or `{"changed":false}` |
+| `PATCH /cms-access/assignments` | `cms:write` | `200` with `{"changed":true}` or `{"changed":false}` |
+| `GET /cms-access/people/{person_id}` | `cms:read` | `200` with `{"active":true,"roles":["engineering-page"]}` |
+
+The Discord bot uses the two delegated endpoints and supplies the linked
+requester's Misty UUID in `X-On-Behalf-Of`. This requires the literal
+`cms:configure:delegated` scope on an issued key and an active superuser. Send
+`{"team_slug":"engineering"}` to the owner endpoint to register or transfer
+a role. A missing or inactive team returns `404`. Repeating an assignment to
+its current owner returns `changed:false`. A transfer changes who can manage
+the role's grants and preserves existing editor grants.
+
+The Discord role picker calls `GET /cms-access/roles` with the authenticated
+`requester_id`, optional `q` for a case-insensitive substring, and `grant=false`
+when revoking. Active superusers can select roles across all teams.
+Active directory admins can select roles owned by teams where
+they have a current membership. The lookup returns role IDs, and the write
+endpoint checks authority again when the command runs. Both use the UTC calendar
+date. A membership counts from its start date up to, but excluding, its end
+date. An open-ended membership has no cutoff.
+
+To change an assignment, send
+`{"requester_id":"<admin UUID>","person_id":"<editor UUID>","role_id":"engineering-page","grant":true}`.
+Use `grant:false` to revoke. Only a trusted service that authenticates the human
+requester may hold `cms:write`. Misty's Discord bot supplies `requester_id` from
+its authenticated principal. At write time, team-tracking requires the
+requester to be an active superuser or an active directory admin with current
+membership on the role's owning team.
+An unauthorized requester gets `403`. An unknown role or target gets `404`.
+New grants also require an active target and owning team. Authorized requesters
+can revoke grants for retired teams or people. Repeating a change when access
+is already in the requested state returns `changed:false`. The API key supplies
+`created_by` and `updated_by`.
+
+Reads return the sorted current role IDs backed by active teams. Missing and
+retired people both return `{"active":false,"roles":[]}`. Active people with
+no current grants receive `{"active":true,"roles":[]}`. Reactivation makes
+unrevoked grants eligible again. Revoke grants that should stay closed. See the
+[website gateway contract](../../gateway/docs/API.md#website-cms-access).
 
 ---
 
@@ -989,7 +1068,7 @@ Create a new membership. **Scope:** `memberships:write`.
 | `team_id` | UUID | yes | FK → teams.id; must exist |
 | `role_kind_id` | string | no | FK → role_kinds.id; defaults to `"member"` |
 | `is_team_admin` | boolean | no | Default `false` |
-| `started_at` | date | no | ISO 8601 date (e.g. `"2026-01-15"`); defaults to today at storage layer |
+| `started_at` | date | no | ISO 8601 date (e.g. `"2026-01-15"`). Defaults to the current UTC date. |
 | `ended_at` | date | no | ISO 8601 date; exclusive upper bound; null = no end date |
 
 **Response:** `TeamMembership` object, HTTP 201.

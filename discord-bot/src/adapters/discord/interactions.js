@@ -63,10 +63,18 @@ export function interactionToIntent(interaction, command) {
 }
 
 export function interactionToAutocompleteIntent(interaction) {
-  const focused = interaction.options.getFocused(true); // { name, value, ... }
+  const focused = interaction.options.getFocused(true);
+  const subcommand = interaction.options.getSubcommand(false);
+  const data = interaction.options.data ?? [];
+  const fields = subcommand ? (data.find((item) => item.name === subcommand)?.options ?? []) : data;
   return {
     commandName: interaction.commandName,
-    subcommand: interaction.options.getSubcommand(false),
+    subcommand,
+    options: Object.fromEntries(
+      fields
+        .filter((item) => item.name !== focused.name && typeof item.value === 'string')
+        .map((item) => [item.name, item.value]),
+    ),
     focusedOption: focused.name,
     typed: focused.value ?? '',
     discordUserId: interaction.user.id,

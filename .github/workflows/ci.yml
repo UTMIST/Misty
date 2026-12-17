@@ -2,6 +2,8 @@ name: CI
 
 on:
   pull_request:
+    # A base-branch change arrives as an edited pull request event.
+    types: [opened, synchronize, reopened, edited]
     branches: [main, staging]
   push:
     branches: [main, staging]

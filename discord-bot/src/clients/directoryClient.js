@@ -105,6 +105,31 @@ export function createDirectoryClient({ baseUrl, apiKey, fetchImpl = fetch }) {
     parseError: () => new DirectoryUnavailable('malformed directory response'),
   });
 
+  async function recruitmentResult(resp, parseJson) {
+    if (resp.status === 401) return 'DIRECTORY_KEY_REFUSED';
+    if (resp.status === 403) {
+      const body = await parseJson(resp).catch(() => null);
+      return body?.detail === 'missing scope: recruitment:write:delegated'
+        ? 'MISSING_SCOPE'
+        : 'FORBIDDEN';
+    }
+    if (resp.status === 404) {
+      const body = await parseJson(resp).catch(() => null);
+      return ['active team not found', 'member or department missing or ineligible'].includes(
+        body?.detail,
+      )
+        ? 'NOT_FOUND'
+        : 'ENDPOINT_MISSING';
+    }
+    if (resp.status === 409) return 'CONFLICT';
+    if (resp.status === 400 || resp.status === 422) return 'INVALID';
+    if (resp.status === 200) {
+      const body = await parseJson(resp);
+      if (typeof body?.changed === 'boolean') return body.changed ? 'CHANGED' : 'UNCHANGED';
+    }
+    throw new DirectoryUnavailable('unconfirmed recruitment role change');
+  }
+
   async function getByPath(path) {
     return send(path, {}, async (resp, parseJson) => {
       if (resp.status === 404) return null;
@@ -120,6 +145,160 @@ export function createDirectoryClient({ baseUrl, apiKey, fetchImpl = fetch }) {
 
     getPersonByDiscordId(snowflake) {
       return getByPath(`/people/by-identifier/discord/${encodeURIComponent(snowflake)}`);
+    },
+
+    async listManageableCmsRoles({ requesterId, query, grant, signal }) {
+      const params = new URLSearchParams({ requester_id: requesterId, q: query, grant });
+      return send(`/cms-access/roles?${params}`, { signal }, async (resp, parseJson) => {
+        if (!resp.ok) throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+        const roles = await parseJson(resp);
+        if (!Array.isArray(roles) || roles.some((role) => typeof role !== 'string' || !role)) {
+          throw new DirectoryUnavailable('malformed directory CMS role list');
+        }
+        return roles;
+      });
+    },
+
+    async listCmsRoleOptions({ requesterId, signal }) {
+      return send(
+        '/cms-access/role-options',
+        { headers: { 'X-On-Behalf-Of': requesterId }, signal },
+        async (resp, parseJson) => {
+          if (!resp.ok) throw new DirectoryUnavailable(`directory returned ${resp.status}`);
+          const roles = await parseJson(resp);
+          if (!Array.isArray(roles) || roles.some((role) => typeof role !== 'string' || !role)) {
+            throw new DirectoryUnavailable('malformed directory CMS role list');
+          }
+          return roles;
+        },
+      );
+    },
+
+    async assignCmsRoleOwner({ requesterId, roleId, teamSlug }) {
+      return send(
+        `/cms-access/roles/${encodeURIComponent(roleId)}/owner`,
+        {
+          method: 'PUT',
+          headers: { 'X-On-Behalf-Of': requesterId },
+          body: JSON.stringify({ team_slug: teamSlug }),
+        },
+        async (resp, parseJson) => {
+          if (resp.status === 403) {
+            const body = await parseJson(resp).catch(() => null);
+            return body?.detail === 'missing scope: cms:configure:delegated'
+              ? 'MISSING_SCOPE'
+              : 'FORBIDDEN';
+          }
+          if (resp.status === 401) return 'DIRECTORY_KEY_REFUSED';
+          if (resp.status === 404) return 'NOT_FOUND';
+          if (resp.status === 409) return 'CONFLICT';
+          if (resp.status === 422) return 'INVALID';
+          if (resp.ok) {
+            const body = await parseJson(resp);
+            if (typeof body?.changed === 'boolean') return body.changed ? 'CHANGED' : 'UNCHANGED';
+          }
+          throw new DirectoryUnavailable(`directory returned ${resp.status} for CMS ownership`);
+        },
+      );
+    },
+
+    async listManageableRecruitmentRoles({ requesterId, query, grant, signal }) {
+      const params = new URLSearchParams({ q: query, grant });
+      return send(
+        `/recruitment-access/roles?${params}`,
+        {
+          headers: { 'X-On-Behalf-Of': requesterId },
+          signal,
+        },
+        async (resp, parseJson) => {
+          if (!resp.ok) throw new DirectoryUnavailable('recruitment roles unavailable');
+          const roles = await parseJson(resp);
+          if (
+            !Array.isArray(roles) ||
+            roles.some(
+              (role) =>
+                typeof role?.department_id !== 'string' || typeof role?.team_slug !== 'string',
+            )
+          ) {
+            throw new DirectoryUnavailable('invalid recruitment roles');
+          }
+          return roles;
+        },
+      );
+    },
+
+    async listRecruitmentRecipients({ requesterId, departmentId, query, signal }) {
+      const params = new URLSearchParams({ q: query });
+      return send(
+        `/recruitment-access/roles/${encodeURIComponent(departmentId)}/grants?${params}`,
+        { headers: { 'X-On-Behalf-Of': requesterId }, signal },
+        async (resp, parseJson) => {
+          if (!resp.ok) throw new DirectoryUnavailable('recruitment grants unavailable');
+          const recipients = await parseJson(resp);
+          if (
+            !Array.isArray(recipients) ||
+            recipients.length > 25 ||
+            recipients.some(
+              (row) => typeof row?.person_id !== 'string' || typeof row?.display_name !== 'string',
+            )
+          )
+            throw new DirectoryUnavailable('invalid recruitment grants');
+          return recipients;
+        },
+      );
+    },
+
+    async assignRecruitmentOwner({ requesterId, departmentId, teamSlug }) {
+      return send(
+        `/recruitment-access/roles/${encodeURIComponent(departmentId)}/owner`,
+        {
+          method: 'PUT',
+          headers: { 'X-On-Behalf-Of': requesterId },
+          body: JSON.stringify({ team_slug: teamSlug }),
+        },
+        recruitmentResult,
+      );
+    },
+
+    async changeRecruitmentAccess({ requesterId, personId, departmentId, grant }) {
+      return send(
+        '/recruitment-access/assignments',
+        {
+          method: 'PATCH',
+          headers: { 'X-On-Behalf-Of': requesterId },
+          body: JSON.stringify({ person_id: personId, department_id: departmentId, grant }),
+        },
+        recruitmentResult,
+      );
+    },
+
+    async changeCmsAccess({ requesterId, personId, roleId, grant }) {
+      return send(
+        '/cms-access/assignments',
+        {
+          method: 'PATCH',
+          body: JSON.stringify({
+            requester_id: requesterId,
+            person_id: personId,
+            role_id: roleId,
+            grant,
+          }),
+        },
+        async (resp, parseJson) => {
+          if (resp.status === 403) {
+            const body = await parseJson(resp).catch(() => null);
+            return body?.detail === 'missing scope: cms:write' ? 'MISSING_SCOPE' : 'FORBIDDEN';
+          }
+          if (resp.status === 401) return 'DIRECTORY_KEY_REFUSED';
+          if (resp.status === 404) return 'NOT_FOUND';
+          if (resp.status === 422) return 'INVALID';
+          if (resp.status === 200) {
+            const body = await parseJson(resp);
+            if (typeof body?.changed === 'boolean') return body.changed ? 'CHANGED' : 'UNCHANGED';
+          }
+          throw new DirectoryUnavailable(`directory returned ${resp.status} for CMS access`);
+        },
+      );
     },
 
     async searchPeople({ name, email }, { signal } = {}) {

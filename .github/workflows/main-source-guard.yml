@@ -6,6 +6,7 @@ name: main-source-guard
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
     branches: [main]
 
 jobs:
@@ -13,8 +14,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Assert PR head is staging
+        env:
+          PR_HEAD_REF: ${{ github.head_ref }}
         run: |
-          head='${{ github.head_ref }}'
+          head="$PR_HEAD_REF"
           echo "PR head branch: $head"
           if [ "$head" != "staging" ]; then
             echo "::error::PRs to main may only come from the staging branch (got '$head'). Merge to staging first, then open a staging → main PR."

@@ -5,6 +5,7 @@ import { checkOnce } from './helperChecks.js';
 const ACTION_TTL_MS = 120000;
 export const MAX_HELPER_ACTIONS = 25;
 export class PendingActionsFull extends Error {}
+export class RecruitmentOwnershipConflict extends Error {}
 export class ActionBudgetExceeded extends Error {
   constructor() {
     super(
@@ -17,18 +18,40 @@ export class ActionBudgetExceeded extends Error {
 export function combineHelperActions(actions) {
   actions = actions.flatMap((action) => action.actions ?? [action]);
   if (actions.length > MAX_HELPER_ACTIONS) throw new Error('Too many proposed actions.');
+  if (actions.some((action) => action.userId !== actions[0].userId)) {
+    throw new Error('Actions must belong to the same requester.');
+  }
+  // Unresolved team names produce a private clarification, never a partial batch.
+  const clarification = actions.find((action) => action.clarifyTeam);
+  if (clarification) return clarification;
+  // A transfer can change the owner pinned by a grant preview or make
+  // another department's previously unique team slug ambiguous.
+  const recruitment = actions.map((a) => a.websiteTarget).filter((t) => t?.departmentId);
+  const transfers = recruitment.filter((target) => target.assignedTeam);
+  function checkTransfers() {
+    if (!transfers.length) return;
+    for (const grant of recruitment) {
+      if (grant.assignedTeam) continue;
+      if (
+        transfers.some(
+          (t) => t.departmentId === grant.departmentId || t.assignedTeam === grant.lookupTeam,
+        ) ||
+        grant.fillsLookup(transfers)
+      )
+        throw new RecruitmentOwnershipConflict('Separate department transfers from grant changes.');
+    }
+  }
+  checkTransfers();
   const targets = actions.flatMap((action) => [
     ...(action.membershipTarget
       ? [JSON.stringify([action.membershipTarget.personId, action.membershipTarget.teamId])]
       : []),
+    ...(action.websiteTarget ? [action.websiteTarget.key] : []),
     ...(action.promotionTarget ? [JSON.stringify(['promote', action.promotionTarget])] : []),
   ]);
   if (new Set(targets).size !== targets.length)
     throw new Error('Duplicate member targets. Nothing was changed.');
   if (actions.length === 1) return actions[0];
-  if (actions.some((action) => action.userId !== actions[0].userId)) {
-    throw new Error('Actions must belong to the same requester.');
-  }
   const batch = {
     actions,
     userId: actions[0].userId,
@@ -37,6 +60,7 @@ export function combineHelperActions(actions) {
     summary: actions.map((action, i) => `${i + 1}. ${action.summary}`).join('\n\n'),
     async check(checks = new Map()) {
       for (const action of actions) await checkOnce(checks, action, () => action.check(checks));
+      checkTransfers();
     },
     setExpiresAt(expiresAt) {
       for (const action of actions) action.setExpiresAt?.(expiresAt);

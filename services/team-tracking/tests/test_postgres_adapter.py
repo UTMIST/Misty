@@ -1,14 +1,19 @@
 import contextlib
 import logging
 import threading
-from datetime import date
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, timedelta
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
 
 from person_search_contract import check_person_search_contract
+from cms_access_cases import check_cms_access
+from conftest import freeze_membership_clock
+from contracts.cms import CmsAccessChange
+from contracts.recruitment import RecruitmentChange, RecruitmentForbidden
 from contracts.types import (
     PendingGroupChange,
     PersonCreate,
@@ -20,6 +25,7 @@ from contracts.types import (
     TeamMembershipUpdate,
     TeamUpdate,
 )
+from src.storage import postgres
 from src.storage.errors import UnknownParentTeamError
 from src.storage.postgres import PostgresStorageAdapter
 
@@ -35,6 +41,118 @@ def test_readiness_query(adapter):
 
 def test_person_search_contract(adapter):
     check_person_search_contract(adapter)
+
+
+def test_cms_access_contract(clean_db, monkeypatch):
+    today, other_timezone = freeze_membership_clock(monkeypatch, postgres, local_date_ahead=True)
+    engine = create_engine(clean_db.url, connect_args={"options": f"-c timezone={other_timezone}"})
+    try:
+        with engine.connect() as conn:
+            assert conn.scalar(text("SELECT CURRENT_DATE")) == today + timedelta(days=1)
+        check_cms_access(PostgresStorageAdapter(engine), today)
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture
+def cms_provisioner(adapter):
+    return adapter.create_person(
+        PersonCreate(
+            display_name="Provisioner",
+            primary_email="cms-provisioner@example.com",
+            access_level="superuser",
+        ),
+        actor="test",
+    )
+
+
+def test_cms_owner_transfer_preserves_creation_audit(adapter, clean_db, cms_provisioner):
+    engineering = adapter.create_team(
+        TeamCreate(slug="engineering", label="Engineering"), actor="test"
+    )
+    platform = adapter.create_team(TeamCreate(slug="platform", label="Platform"), actor="test")
+    assert adapter.assign_cms_role_owner(
+        "website-pages", engineering.slug, requester_id=cms_provisioner.id, actor="initial-bot"
+    )
+    assert adapter.assign_cms_role_owner(
+        "website-pages", platform.slug, requester_id=cms_provisioner.id, actor="current-bot"
+    )
+    assert not adapter.assign_cms_role_owner(
+        "website-pages", platform.slug, requester_id=cms_provisioner.id, actor="retry-bot"
+    )
+    with clean_db.connect() as conn:
+        assert conn.execute(
+            text("SELECT team_id, created_by, updated_by FROM cms_roles")
+        ).one() == (
+            platform.id,
+            "initial-bot",
+            "current-bot",
+        )
+
+
+def test_concurrent_cms_owner_assignments_to_same_team_are_idempotent(
+    adapter, clean_db, cms_provisioner
+):
+    team = adapter.create_team(TeamCreate(slug="engineering", label="Engineering"), actor="test")
+    initial_insert = threading.Barrier(2)
+
+    def synchronize_inserts(conn, cursor, statement, parameters, context, executemany):
+        if statement.startswith("INSERT INTO cms_roles"):
+            initial_insert.wait(timeout=5)
+
+    def assign():
+        return adapter.assign_cms_role_owner(
+            "engineering-page", team.slug, requester_id=cms_provisioner.id, actor="discord-bot"
+        )
+
+    event.listen(clean_db, "before_cursor_execute", synchronize_inserts)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            attempts = [executor.submit(assign) for _ in range(2)]
+            assert sorted(attempt.result(timeout=10) for attempt in attempts) == [False, True]
+    finally:
+        event.remove(clean_db, "before_cursor_execute", synchronize_inserts)
+
+
+def test_concurrent_cms_grants_preserve_history(adapter, clean_db, cms_provisioner):
+    team = adapter.create_team(TeamCreate(slug="engineering", label="Engineering"), actor="test")
+    adapter.assign_cms_role_owner(
+        "engineering-page", team.slug, requester_id=cms_provisioner.id, actor="test"
+    )
+    operator = adapter.create_person(
+        PersonCreate(display_name="Operator", primary_email="op@example.com", access_level="admin"),
+        actor="test",
+    )
+    target = adapter.create_person(
+        PersonCreate(display_name="Editor", primary_email="editor@example.com"), actor="test"
+    )
+    for person_id in (operator.id, target.id):
+        adapter.create_membership(
+            TeamMembershipCreate(person_id=person_id, team_id=team.id), actor="test"
+        )
+    change = CmsAccessChange(
+        requester_id=operator.id, person_id=target.id, role_id="engineering-page"
+    )
+    synchronized = threading.Barrier(2)
+
+    def grant():
+        synchronized.wait(timeout=5)
+        return adapter.change_cms_access(change, grant=True, actor="discord-bot")
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        attempts = [executor.submit(grant) for _ in range(2)]
+        assert sorted(attempt.result(timeout=5) for attempt in attempts) == [False, True]
+
+    assert adapter.change_cms_access(change, grant=False, actor="revoke-key")
+    assert adapter.change_cms_access(change, grant=True, actor="regrant-key")
+    with clean_db.connect() as conn:
+        rows = conn.execute(text("SELECT * FROM cms_grants ORDER BY revoked_at NULLS LAST")).all()
+    assert len(rows) == 2
+    assert rows[0].revoked_at is not None
+    assert rows[0].revoked_by_person_id == operator.id
+    assert rows[0].created_by == "discord-bot" and rows[0].updated_by == "revoke-key"
+    assert rows[1].revoked_at is None
+    assert rows[1].created_by == "regrant-key"
 
 
 def test_create_and_get_person(adapter):
@@ -769,7 +887,7 @@ def test_pg_pending_add_survives_a_new_adapter_and_provider(clean_db):
     engine = create_engine(clean_db.url, future=True)
     try:
         fresh = PostgresStorageAdapter(engine)
-        fresh.end_membership(membership.id, date.today(), actor="api")
+        fresh.end_membership(membership.id, membership.started_at, actor="api")
         provider, _ = _provider(FakeResponse(200, {}))
         waiting = sync_team(fresh, provider, team.id, actor="api")
         assert waiting.status == "failed" and waiting.pending_changes == pending.pending_changes
@@ -827,7 +945,7 @@ def test_pg_stale_sync_in_another_process_cannot_readd_a_revoked_member(clean_db
     )
     stale.start()
     assert groups.paused.wait(10)
-    api.end_membership(m.id, date.today(), actor="t")
+    api.end_membership(m.id, m.started_at, actor="t")
     fresh = threading.Thread(
         target=google_groups.sync_team, args=(api, groups, team.id), kwargs={"actor": "api"}
     )
@@ -890,3 +1008,84 @@ def test_verified_github_identity_contract(adapter):
     from github_identity_contract import check_github_identity_contract
 
     check_github_identity_contract(adapter)
+
+
+def test_recruitment_access(adapter, monkeypatch):
+    from recruitment_cases import check_recruitment_access
+
+    today, _ = freeze_membership_clock(monkeypatch, postgres, local_date_ahead=True)
+    check_recruitment_access(adapter, today)
+
+
+def test_recruitment_owner_denies_admin_before_waiting_for_locks(adapter, clean_db):
+    admin = adapter.create_person(
+        PersonCreate(display_name="Admin", primary_email="admin@example.com", access_level="admin"),
+        actor="seed",
+    )
+    engine = create_engine(clean_db.url, connect_args={"options": "-c lock_timeout=250ms"})
+    try:
+        with clean_db.begin() as blocker:
+            blocker.execute(text("LOCK TABLE recruitment_roles, teams IN ACCESS EXCLUSIVE MODE"))
+            with pytest.raises(RecruitmentForbidden):
+                PostgresStorageAdapter(engine).assign_recruitment_owner(
+                    uuid4(), "eng", requester_id=admin.id, actor="bot"
+                )
+    finally:
+        engine.dispose()
+
+
+def test_recruitment_owner_rechecks_superuser_after_team_lock(adapter, clean_db, cms_provisioner):
+    team = adapter.create_team(TeamCreate(slug="eng", label="Engineering"), actor="seed")
+
+    def demote_after_team_lock(conn, cursor, statement, parameters, context, executemany):
+        if "FROM teams" in statement and "FOR SHARE" in statement:
+            with clean_db.begin() as other:
+                other.execute(text("SET LOCAL lock_timeout = '1s'"))
+                other.execute(
+                    text("UPDATE people SET access_level = 'admin' WHERE id = :id"),
+                    {"id": cms_provisioner.id},
+                )
+
+    event.listen(clean_db, "after_cursor_execute", demote_after_team_lock)
+    try:
+        with pytest.raises(RecruitmentForbidden):
+            adapter.assign_recruitment_owner(
+                uuid4(), team.slug, requester_id=cms_provisioner.id, actor="bot"
+            )
+    finally:
+        event.remove(clean_db, "after_cursor_execute", demote_after_team_lock)
+    with clean_db.connect() as conn:
+        assert conn.scalar(text("SELECT count(*) FROM recruitment_roles")) == 0
+
+
+def test_recruitment_grant_history_survives_transfer_and_regrant(adapter, clean_db):
+    root = adapter.create_person(
+        PersonCreate(
+            display_name="Owner", primary_email="owner@example.com", access_level="superuser"
+        ),
+        actor="seed",
+    )
+    director = adapter.create_person(
+        PersonCreate(display_name="Director", primary_email="director@example.com"), actor="seed"
+    )
+    department = uuid4()
+    for slug in ("first", "second"):
+        adapter.create_team(TeamCreate(slug=slug, label=slug), actor="seed")
+        assert adapter.assign_recruitment_owner(department, slug, requester_id=root.id, actor=slug)
+        change = RecruitmentChange(person_id=director.id, department_id=department, grant=True)
+        if slug == "second":
+            assert adapter.change_recruitment_access(
+                change.model_copy(update={"grant": False}), requester_id=root.id, actor="revoker"
+            )
+        assert adapter.change_recruitment_access(change, requester_id=root.id, actor=slug)
+    with clean_db.connect() as conn:
+        assert conn.execute(text("SELECT created_by, updated_by FROM recruitment_roles")).one() == (
+            "first",
+            "second",
+        )
+        assert conn.execute(
+            text(
+                "SELECT created_by, updated_by, granted_by_person_id, revoked_by_person_id "
+                "FROM recruitment_grants ORDER BY created_by"
+            )
+        ).all() == [("first", "revoker", root.id, root.id), ("second", "second", root.id, None)]
