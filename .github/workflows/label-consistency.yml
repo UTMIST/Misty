@@ -12,6 +12,7 @@ on:
   push:
     branches: [staging, main]
   pull_request:
+    types: [opened, synchronize, reopened, edited]
     branches: [staging, main]
     # Deliberately NOT path-filtered. GitHub creates no check run for a workflow
     # skipped by a `paths:` filter, so requiring this in branch protection would

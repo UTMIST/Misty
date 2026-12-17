@@ -17,6 +17,7 @@ name: CODEOWNERS valid
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
     branches: [staging, main]
     paths:
       - ".github/CODEOWNERS"
