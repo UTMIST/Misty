@@ -270,10 +270,18 @@ Stopping involves three separate responsibilities:
 | Discard queued or late audio | Both | Each side keeps the turn's terminal state and refuses anything that arrives for it afterwards. |
 
 **Turn identity.** Every turn has an id unique within the session and a
-revision that increments when the requester resumes before playback. Every
-event, model job, synthesis request, audio chunk, and record entry carries
-both. A terminal turn is never reopened and its id is never reused; asking
-again creates a new turn. A retried request for a terminal turn is refused.
+revision. The revision is 1 when the turn is armed and increments each time the
+requester resumes after a commit. Only the service changes it. Every event,
+model job, synthesis request, audio chunk, and record entry carries both. A
+terminal turn is never reopened and its id is never reused; asking again
+creates a new turn. A retried request for a terminal turn is refused.
+
+The revision is fixed once the service serves the first speech fetch for it.
+From then on the turn is speaking, and the requester talking is an
+interruption, not a correction. The service decides by the order in which it
+handles the two, so an answer to superseded wording can never be fetched.
+[Event contract](#event-contract) says which events belong to a revision and
+which end the whole turn.
 
 **Competing requests.** One turn is active per recording. A second wake phrase
 while a turn is being prepared is declined with no feedback of its own. A
@@ -290,8 +298,13 @@ microphone re-broadcasts her voice.
   the interrupter's transcript matches what she was saying, and report that
   rate from the trial.
 - Echoed words land in that participant's transcript. The first release does
-  not remove them; segments that overlap her playback are flagged so the rate
-  can be measured.
+  not remove them. A human segment is flagged as suspected echo when it
+  overlaps her playback, or a short tail after it, and its words match the
+  sentence she was playing. Overlap alone is not enough: someone who talks over
+  her with their own words is interrupting, not echoing.
+- The flag is a structured field on the segment. It feeds the measured rate,
+  and it also keeps the segment out of evidence; see
+  [Keeping her claims from becoming evidence](#keeping-her-claims-from-becoming-evidence).
 
 ### What her voice does
 
@@ -339,6 +352,7 @@ stateDiagram-v2
     Speaking --> Completed: last sentence played
     Speaking --> Interrupted: human speech, stop phrase, or stop command
     Speaking --> Failed: voice connection lost
+    Speaking --> Cancelled: voice off, recording stop, VC move, requester left
     Armed --> Cancelled: stop, voice off, VC move, requester left
     Listening --> Cancelled: stop, voice off, VC move, requester left
     Preparing --> Cancelled: stop, voice off, VC move, requester left
@@ -380,7 +394,7 @@ sequenceDiagram
     V-->>S: audio
     S-->>B: answer ready
     Note over B: publish gate passes
-    B->>S: fetch speech, turn 7, sentence 1
+    B->>S: fetch speech, turn 7, revision 1, sentence 1
     B->>M: plays sentence 1
     B->>S: playback progress, sentence 1 played
     M->>B: starts talking during sentence 2
@@ -401,7 +415,7 @@ How each required scenario moves through the lifecycle:
 | Two speakers | Requester's stream alone defines the request; the floor check delays Ready → Speaking | She waits for a gap, or expires silently. |
 | Interruption | Speaking → Interrupted | She stops within the target time; nothing plays later. |
 | Stale response | Preparing or Ready → Expired | No speech; the mute icon returns; the text is available on request. |
-| Disconnect | Speaking → Failed, or any state → Cancelled | Playback ends. Nothing resumes on reconnect. The record keeps only sentences reported as played. |
+| Disconnect | Speaking → Failed, or any state → Cancelled | Playback ends. Nothing resumes on reconnect. The record keeps the sentences reported as played, and only those. |
 | Access change | Any state → Cancelled on a VC move or the requester leaving; otherwise the gate's rechecks apply | See [Audience and access](#audience-and-access). |
 | Stop and finalization | Any state → Cancelled | Playback stops before the capture drain; finalization does not wait for answer work. |
 
@@ -476,16 +490,49 @@ the [meeting API](../services/meeting/docs/API.md) and keeps both sides in
 step, as the [wire contract](MEETING-RECORDING.md#the-wire-contract-keep-both-sides-in-lock-step)
 requires.
 
-| Direction | Event | Carries |
-| --- | --- | --- |
-| Service → bot | `turn.armed` | turn id, speaker id |
-| Service → bot | `turn.committed` | turn id, revision |
-| Service → bot | `turn.answer_ready` | turn id, revision, sentence count, commit time |
-| Service → bot | `turn.ended` | turn id, terminal state |
-| Bot → service | `turn.arm` | speaker id, from `/voice ask` |
-| Bot → service | `turn.cancel` | turn id, reason |
-| Bot → service | `playback.progress` | turn id, sentence index, `played` |
-| Bot → service | `playback.stopped` | turn id, sentence index, reason |
+| Direction | Event | Carries | Applies to |
+| --- | --- | --- | --- |
+| Service → bot | `turn.armed` | turn id, revision 1, speaker id | Turn |
+| Service → bot | `turn.committed` | turn id, revision | Revision |
+| Service → bot | `turn.answer_ready` | turn id, revision, sentence count, commit time | Revision |
+| Service → bot | `turn.ended` | turn id, final revision, terminal state | Turn |
+| Bot → service | `turn.arm` | speaker id, from `/voice ask` | New turn |
+| Bot → service | `turn.cancel` | turn id, revision the bot last saw, reason | Turn |
+| Bot → service | `playback.progress` | turn id, revision, sentence index, `started` or `played` | Revision |
+| Bot → service | `playback.stopped` | turn id, revision, sentence index, reason | Revision; ends the turn |
+
+Speech fetches carry the turn id, revision, and sentence index, and follow the
+revision rules below.
+
+Revisions and ordering:
+
+- **A new revision replaces the old one.** `turn.committed` with a higher
+  revision voids everything prepared for the lower ones. Nothing cancels a
+  single revision; a correction is the only thing that ends one.
+- **Cancel and end apply to the whole turn.** `turn.cancel` and `turn.ended`
+  end the turn whatever revision it has reached. Every cancel the bot sends
+  comes from a person or a state change that means "stop" (a stop command,
+  voice off, a VC move, the requester leaving), so a cancel sent while the first
+  wording was current still ends the turn after a correction. The revision
+  on these two events is for the record and diagnostics, never for matching.
+- **Revision-scoped events must match.** The bot takes the highest revision in
+  any service frame as current, and drops a frame or audio for a lower one. The
+  service drops a playback report or speech fetch whose revision is not the
+  current one. Dropped frames are counted, not fatal.
+- **Frames cross, they do not reorder.** Each direction of the WebSocket is
+  ordered. The cases to handle are a frame passing one travelling the other
+  way, a duplicate, and a frame for a turn that has already ended.
+- **Terminal is final.** The first terminal state the service reaches is the
+  one recorded. A later cancel, end, or `playback.stopped` for that turn is
+  acknowledged by doing nothing. A bot that receives `turn.ended` for a turn it
+  is playing stops the player.
+- **A late `played` report is still a fact.** A `played` report for the turn's
+  final revision is accepted after the turn has ended, until the recording is
+  finalized. It records something that already happened and does not reopen the
+  turn. A report that arrives after finalization is dropped.
+- **Progress only moves forward.** A report for a sentence index at or below
+  one already reported as played, or any progress after `playback.stopped`, is
+  ignored.
 
 Rules:
 
@@ -709,18 +756,26 @@ time order, clearly labelled.
   | generated | Text exists | No |
   | queued | Audio handed to the player | No |
   | played | The bot reported the sentence finished | Yes |
-  | interrupted | Playback stopped during this sentence | Marker only; see below |
-  | failed | Playback or synthesis failed | No |
+  | cut off | Playback stopped during this sentence, for any reason | Marker only; see below |
+  | failed | Synthesis failed, or playback never started | No |
 
 - "Played" means Misty's voice connection sent it. The record does not claim
   any listener heard it.
-- An interrupted answer shows its fully played sentences and an "interrupted"
-  marker. The sentence that was cut off is not rendered, because sentence-level
-  progress cannot say how much of it was spoken. Sentences never played are not
-  kept after the turn ends. Word-level timing from a provider could later show
-  the spoken part of a cut sentence.
-- Expired, declined, cancelled, and failed turns leave nothing in the record.
-  Text shown through `/voice answer` is private and not persisted, like `/qna`.
+- **One rule decides what is kept: a sentence is in the record if and only if
+  the bot reported it played.** The turn's terminal state does not change that.
+  A turn that is interrupted, cancelled, or fails after sentence one played
+  keeps sentence one.
+- A turn that ends anywhere but `Completed` with at least one played sentence
+  shows those sentences and a marker saying the answer was cut short. The
+  marker names the cause only as interrupted, stopped, or failed.
+- A sentence that was cut off is not rendered, because sentence-level progress
+  cannot say how much of it was spoken. Sentences never played are not kept
+  after the turn ends. Word-level timing from a provider could later show the
+  spoken part of a cut sentence.
+- A turn with no played sentence leaves nothing in the record, whatever its
+  terminal state. Expired and declined turns are always in this group, and so
+  are turns cancelled or failed before playback.
+- Text shown through `/voice answer` is private and not persisted, like `/qna`.
 - Rendering uses the existing line shape, for example
   `[12:41] Misty (assistant): …`. Provenance is a structured field on the
   entry, not the label: a member can set a nickname that imitates the label,
@@ -735,6 +790,21 @@ time order, clearly labelled.
   member's, attributed to the member.
 - **Live Q&A and later voice answers.** Assistant entries are visible as
   context but cannot be cited. Citation validation accepts human segments only.
+- **Suspected echo.** A human segment flagged as
+  [suspected echo](#interruption) is her words in a participant's stream, not
+  that participant's statement. It stays in the transcript, flagged. It is
+  passed to the minutes prompt labelled as suspected echo and cannot support a
+  decision or action item. Citation validation rejects it, as it rejects an
+  assistant entry.
+- **Agreement is not echo.** The flag needs both the overlap with her playback
+  and matching words. "Yes, let's do that" said over her or after her is the
+  member's own speech and counts. A member who repeats her sentence after she
+  has finished is outside the playback window and counts too. The cost of the
+  rule is narrow: a member who says her exact words while she is saying them is
+  treated as echo, and has to say it again.
+- The playback window comes from the bot's `started` and `played` reports. The
+  length of the tail and the strictness of the match are set from the trial's
+  echo measurements.
 - **Saved records.** The saved Doc is cataloged for retrieval, so her lines
   could come back later as document evidence. Whether meeting-record content
   should exclude or mark assistant lines when it is chunked is an open question
@@ -954,6 +1024,14 @@ or a speech provider.
 - A retried speech fetch for a terminal turn is refused.
 - Interruption at each sentence boundary and mid-sentence leaves exactly the
   fully played sentences in the record.
+- Sentence one is reported played and synthesis of sentence two then fails:
+  the record keeps sentence one with a cut-short marker.
+- Sentence one is reported played and the turn is then cancelled by voice-off,
+  by a VC move, and by the requester leaving: each keeps sentence one with a
+  cut-short marker.
+- A turn that fails or is cancelled during sentence one leaves no record entry.
+- A `played` report that arrives after the turn has ended is recorded; one that
+  arrives after finalization is not.
 - Two wake phrases within the same instant produce one turn.
 
 **Duplicate and late audio**
@@ -964,10 +1042,31 @@ or a speech provider.
   later turn completes.
 - A duplicate `turn.answer_ready` does not play twice.
 
+**Revisions and ordering**
+
+- A cancel carrying revision 1 that arrives after revision 2 was committed ends
+  the turn; revision 2's answer is never played.
+- A speech fetch for revision 1 after revision 2 was committed is refused.
+- The requester speaking after the first speech fetch was served interrupts the
+  answer and does not create a revision.
+- A playback report whose revision is not current is dropped and changes
+  neither the turn's state nor the record.
+- `turn.cancel` crossing `turn.ended` leaves the state the service reached
+  first.
+- A `played` report for a sentence already reported, and any progress after
+  `playback.stopped`, changes nothing.
+
 **Echo**
 
 - Speech during playback whose text matches the current sentence does not arm
   a turn and is counted as suspected echo.
+- A participant's segment that overlaps her playback and matches her sentence
+  cannot support a decision in the minutes input and is rejected as a citation.
+- A participant who says "yes, let's do that" during or after her suggestion is
+  not flagged, and the segment is accepted as evidence.
+- A participant who repeats her sentence after playback ended is not flagged.
+- A segment that overlaps her playback with different words is an interruption
+  and is not flagged.
 - The activation and thinking sounds cannot start or stop a turn.
 
 **Transcript provenance**
