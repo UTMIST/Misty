@@ -38,7 +38,8 @@ def _http_error_reasons(exc) -> set[str]:
         payload = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
     except (UnicodeDecodeError, ValueError, TypeError):
         return set()
-    errors = payload.get("error", {}).get("errors", []) if isinstance(payload, dict) else []
+    err = payload.get("error") if isinstance(payload, dict) else None
+    errors = err.get("errors", []) if isinstance(err, dict) else []
     if not isinstance(errors, list):
         return set()
     return {
@@ -55,13 +56,13 @@ def _execute(request):
         return request.execute(num_retries=0)
     except HttpError as exc:
         status = exc.resp.status
-        reasons = _http_error_reasons(exc) if status == 403 else set()
+        reasons = frozenset(_http_error_reasons(exc)) if status in {400, 403} else frozenset()
         uncertain = (
             status >= 500
             or status in {408, 429}
             or (status == 403 and bool(reasons & _RETRYABLE_403_REASONS))
         )
-        raise EmailDocWriteError(f"google_{status}", uncertain=uncertain) from None
+        raise EmailDocWriteError(f"google_{status}", uncertain=uncertain, reasons=reasons) from None
     except Exception:
         raise EmailDocWriteError("google_transport", uncertain=True) from None
 
@@ -520,7 +521,11 @@ class GoogleEmailDocWriter:
                             raise EmailDocWriteError("sharing_incomplete")
                         existing_group_ids.add(perm_id)
                     except EmailDocWriteError as exc:
-                        if exc.uncertain or exc.code == "google_403":
+                        if (
+                            exc.uncertain
+                            or exc.code == "google_403"
+                            or (exc.code == "google_400" and "invalidSharingRequest" in exc.reasons)
+                        ):
                             group_create_inconclusive = True
                         grant_error = grant_error or exc
                 group_perm_ids_by_email[email] = existing_group_ids

@@ -647,9 +647,9 @@ def test_partial_delete_failure_still_attempts_remaining_obsolete_revocations():
 
 
 @pytest.mark.parametrize(
-    ("status", "body", "expected_code"),
+    ("status", "body", "expected_code", "expected_uncertain"),
     [
-        ("503", b"transient", "google_503"),
+        ("503", b"transient", "google_503", True),
         (
             "403",
             json.dumps(
@@ -661,11 +661,31 @@ def test_partial_delete_failure_still_attempts_remaining_obsolete_revocations():
                 }
             ).encode("utf-8"),
             "google_403",
+            True,
+        ),
+        (
+            "403",
+            json.dumps({"error": "forbidden_string_envelope"}).encode("utf-8"),
+            "google_403",
+            False,
+        ),
+        (
+            "400",
+            json.dumps(
+                {
+                    "error": {
+                        "code": 400,
+                        "errors": [{"reason": "invalidSharingRequest", "domain": "global"}],
+                    }
+                }
+            ).encode("utf-8"),
+            "google_400",
+            False,
         ),
     ],
 )
 def test_inconclusive_group_alias_lookup_preserves_existing_group_while_revoking_departed_member(
-    status, body, expected_code
+    status, body, expected_code, expected_uncertain
 ):
     import httplib2
     from googleapiclient.errors import HttpError
@@ -681,8 +701,8 @@ def test_inconclusive_group_alias_lookup_preserves_existing_group_while_revoking
         p["id"] for p in drive.perms["doc"] if p.get("emailAddress") == "sponsorship@utmist.ca"
     )
 
-    # Drive returns 503 or 403 sharingRateLimitExceeded when reapplying sponsorship-alias@utmist.ca
-    # while Alice departed!
+    # Drive returns 503, 403 (quota or malformed envelope), or 400 invalidSharingRequest
+    # when reapplying sponsorship-alias@utmist.ca while Alice departed!
     perms_api = drive.permissions()
     orig_create = perms_api.create
 
@@ -700,9 +720,86 @@ def test_inconclusive_group_alias_lookup_preserves_existing_group_while_revoking
 
     with pytest.raises(EmailDocWriteError, match=expected_code) as exc_info:
         w.share("doc", None, ["sponsorship-alias@utmist.ca"])
-    assert exc_info.value.uncertain is True
+    assert exc_info.value.uncertain is expected_uncertain
 
     # Departed Alice was revoked, and the selected group's existing primary permission was preserved!
+    assert alice_pid in drive.revoked
+    assert group_pid not in drive.revoked
+    remaining = {p.get("emailAddress") for p in drive.perms["doc"]}
+    assert "alice@utmist.ca" not in remaining
+    assert "sponsorship@utmist.ca" in remaining
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        ("403", json.dumps({"error": "forbidden_string_envelope"}).encode("utf-8")),
+        (
+            "400",
+            json.dumps(
+                {
+                    "error": {
+                        "code": 400,
+                        "errors": [{"reason": "invalidSharingRequest", "domain": "global"}],
+                    }
+                }
+            ).encode("utf-8"),
+        ),
+    ],
+)
+def test_sharing_endpoint_handles_non_dict_403_and_invalid_sharing_request(status, body):
+    import httplib2
+    from googleapiclient.errors import HttpError
+
+    drive = Drive()
+    drive.canonical_emails["sponsorship-alias@utmist.ca"] = "sponsorship@utmist.ca"
+    w = make_writer(drive)
+    w.share("doc", "alice@utmist.ca", ["sponsorship-alias@utmist.ca"])
+    alice_pid = next(
+        p["id"] for p in drive.perms["doc"] if p.get("emailAddress") == "alice@utmist.ca"
+    )
+    group_pid = next(
+        p["id"] for p in drive.perms["doc"] if p.get("emailAddress") == "sponsorship@utmist.ca"
+    )
+
+    perms_api = drive.permissions()
+    orig_create = perms_api.create
+
+    def failing_group_create(**kwargs):
+        if kwargs.get("body", {}).get("emailAddress") == "sponsorship-alias@utmist.ca":
+
+            def _raise_err():
+                raise HttpError(httplib2.Response({"status": status}), body)
+
+            return Request(_raise_err)
+        return orig_create(**kwargs)
+
+    perms_api.create = failing_group_create
+    drive.permissions = lambda: perms_api
+
+    raw_email_write, prefix_w, hash_w = generate_key()
+    app = create_app()
+    app.dependency_overrides[get_email_doc_writer] = lambda: w
+    app.dependency_overrides[get_key_store] = lambda: key_store_from_config(
+        json.dumps(
+            [
+                {
+                    "name": "email-writer",
+                    "prefix": prefix_w,
+                    "key_hash": hash_w,
+                    "scopes": ["email-doc-write"],
+                }
+            ]
+        )
+    )
+
+    with TestClient(app) as client:
+        resp = client.put(
+            "/google/email-docs/doc/sharing",
+            json={"submitter_email": None, "reader_groups": ["sponsorship-alias@utmist.ca"]},
+            headers={"X-API-Key": raw_email_write},
+        )
+    assert resp.status_code == 409
     assert alice_pid in drive.revoked
     assert group_pid not in drive.revoked
     remaining = {p.get("emailAddress") for p in drive.perms["doc"]}

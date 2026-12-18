@@ -55,10 +55,17 @@ class EmailDocFetchResponse(FetchResponse):
 class EmailDocWriteError(Exception):
     """Content-free code; uncertain=True forbids blind create retries."""
 
-    def __init__(self, code: str, *, uncertain: bool = False):
+    def __init__(
+        self,
+        code: str,
+        *,
+        uncertain: bool = False,
+        reasons: frozenset[str] = frozenset(),
+    ):
         super().__init__(code)
         self.code = code
         self.uncertain = uncertain
+        self.reasons = reasons
 
 
 class EmailDocWriter(Protocol):
