@@ -1325,6 +1325,7 @@ class EmailSubmissions:
             if updated is None:
                 raise EmailConflict("email submission changed during sharing")
 
+            all_requested_confirmed = set(updated.audience_team_ids).issubset(granted_team_ids)
             cataloged = self.storage.catalog_email_submission(
                 updated,
                 result,
@@ -1333,6 +1334,7 @@ class EmailSubmissions:
                     self.now(), self.settings.source_access_max_age_hours
                 ),
                 actor=actor,
+                sharing_sync_pending=not all_requested_confirmed,
             )
             if cataloged:
                 self._index(self.storage.get_email_submission(submission_id))

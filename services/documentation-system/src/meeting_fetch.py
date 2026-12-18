@@ -140,15 +140,20 @@ def fetch_catalog_content(
         ) from exc
 
     verified_perm_principals: dict[str, str] = {}
-    recorded_groups = {email.strip().lower() for email in effective_sub.audience_group_emails}
     if effective_sub.doc_id is not None:
         for grant in storage.list_grants(effective_sub.doc_id):
-            if grant.origin != "google_drive" or not grant.source_permission_id:
+            if (
+                grant.origin != "google_drive"
+                or not grant.source_permission_id
+                or not grant.source_principal
+            ):
                 continue
+            grant_principal = grant.source_principal.strip().lower()
             if (
                 effective_sub.submitter_share_active
                 and grant.grantee_type == "person"
                 and grant.grantee_id == effective_sub.submitter_person_id
+                and grant_principal == effective_sub.verified_sender_email.strip().lower()
             ):
                 verified_perm_principals[grant.source_permission_id] = (
                     effective_sub.verified_sender_email
@@ -156,7 +161,7 @@ def fetch_catalog_content(
             elif (
                 grant.grantee_type == "team"
                 and grant.grantee_id in current_group_by_team
-                and current_group_by_team[grant.grantee_id].strip().lower() in recorded_groups
+                and grant_principal == current_group_by_team[grant.grantee_id].strip().lower()
             ):
                 verified_perm_principals[grant.source_permission_id] = current_group_by_team[
                     grant.grantee_id
@@ -216,6 +221,11 @@ def fetch_catalog_content(
         patch["persistence_status"] = "saved"
         if email_sub.last_error == "owner_inaccessible":
             patch["last_error"] = None
+    if (
+        not email_sub.removed_at
+        and effective_sub.submitter_share_active != email_sub.submitter_share_active
+    ):
+        patch["submitter_share_active"] = effective_sub.submitter_share_active
     if not email_sub.removed_at and (missing_team or missing_submitter):
         patch["sharing_sync_pending"] = True
         patch["next_reconcile_at"] = now

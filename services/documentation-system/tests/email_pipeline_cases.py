@@ -1781,3 +1781,139 @@ class EmailPipelineCases:
         assert mid.google_deleted_at is not None
         assert mid.google_deletions.get(gdoc_id2) == "confirmed"
         assert mid.persistence_status == "removing"
+
+    def test_update_sharing_keeps_audience_pending_when_retained_team_lost_synced_group(
+        self, pipeline
+    ):
+        from dataclasses import replace
+
+        svc, gmail, directory, writer, _, clock = pipeline
+        gmail.add(make_synthetic_forward("msg_retained_lost_group"))
+        svc.poll(actor="email-poller")
+        sub = svc.storage.list_email_submissions(submitter_person_id=ALICE_ID)[0]
+        gdoc_id = sub.google_document_id
+        assert gdoc_id is not None
+
+        svc.update_sharing(
+            sub.submission_id,
+            caller_person_id=ALICE_ID,
+            team_ids=[SPONSOR_TEAM_ID],
+            actor="discord-bot",
+        )
+        # Sponsorship loses its synced group; Alice explicitly adds Machine Learning.
+        directory.teams[SPONSOR_TEAM_ID] = replace(
+            directory.teams[SPONSOR_TEAM_ID], synced_group_email=None
+        )
+        updated = svc.update_sharing(
+            sub.submission_id,
+            caller_person_id=ALICE_ID,
+            add_team_ids=[ML_TEAM_ID],
+            actor="discord-bot",
+        )
+        drive_groups = [
+            p.principal for p in writer.docs[gdoc_id]["permissions"] if p.principal_type == "group"
+        ]
+        assert drive_groups == ["ml@utmist.ca"]
+        assert updated.sharing_sync_pending is True
+        assert updated.public()["confirmed_audience"] is None
+
+        # Next scheduled reconcile pass must also keep confirmed_audience as None.
+        clock.advance(hours=2)
+        svc.retry_due(actor="email-poller")
+        after = svc.storage.get_email_submission(sub.submission_id)
+        assert after is not None
+        assert after.sharing_sync_pending is True
+        assert after.public()["confirmed_audience"] is None
+
+    def test_owner_refresh_binds_each_permission_to_correct_team_after_group_address_swap(
+        self, pipeline
+    ):
+        from dataclasses import replace
+
+        from src.api.routers.docs import _refetch_doc_source
+
+        svc, gmail, directory, writer, _, clock = pipeline
+        gmail.add(make_synthetic_forward("msg_swap_group_addresses"))
+        svc.poll(actor="email-poller")
+        sub = svc.storage.list_email_submissions(submitter_person_id=ALICE_ID)[0]
+        gdoc_id = sub.google_document_id
+        assert gdoc_id is not None
+
+        sub = svc.update_sharing(
+            sub.submission_id,
+            caller_person_id=ALICE_ID,
+            team_ids=[SPONSOR_TEAM_ID, ML_TEAM_ID],
+            actor="discord-bot",
+        )
+        perm_by_addr = {
+            p.principal: p.permission_id
+            for p in writer.docs[gdoc_id]["permissions"]
+            if p.principal_type == "group"
+        }
+        sponsor_addr_perm_id = perm_by_addr["sponsorship@utmist.ca"]
+        ml_addr_perm_id = perm_by_addr["ml@utmist.ca"]
+
+        # Swap synced group addresses between the two already-authorized teams.
+        directory.teams[SPONSOR_TEAM_ID] = replace(
+            directory.teams[SPONSOR_TEAM_ID], synced_group_email="ml@utmist.ca"
+        )
+        directory.teams[ML_TEAM_ID] = replace(
+            directory.teams[ML_TEAM_ID], synced_group_email="sponsorship@utmist.ca"
+        )
+
+        fetchers = FetcherRegistry({})
+        fetchers.email_doc_writer = writer
+        _refetch_doc_source(
+            svc.storage.get_doc(sub.doc_id),
+            storage=svc.storage,
+            fetchers=fetchers,
+            directory=directory,
+            actor="refresher",
+            source_access_max_age_hours=48,
+        )
+        team_by_perm = {
+            g.source_permission_id: g.grantee_id
+            for g in svc.storage.list_grants(sub.doc_id)
+            if g.grantee_type == "team"
+        }
+        assert team_by_perm[sponsor_addr_perm_id] == ML_TEAM_ID
+        assert team_by_perm[ml_addr_perm_id] == SPONSOR_TEAM_ID
+
+    def test_owner_refresh_persists_submitter_departure_when_drive_already_revoked_reader(
+        self, pipeline
+    ):
+        from src.api.routers.docs import _refetch_doc_source
+
+        svc, gmail, directory, writer, _, clock = pipeline
+        gmail.add(make_synthetic_forward("msg_departed_clean_readback"))
+        svc.poll(actor="email-poller")
+        sub = svc.storage.list_email_submissions(submitter_person_id=ALICE_ID)[0]
+        gdoc_id = sub.google_document_id
+        assert gdoc_id is not None
+        assert sub.submitter_share_active is True
+
+        # Alice departs and Drive has already removed her reader permission.
+        directory.active_people.discard(ALICE_ID)
+        writer.docs[gdoc_id]["permissions"] = [
+            p
+            for p in writer.docs[gdoc_id]["permissions"]
+            if not (p.principal_type == "user" and p.principal == sub.verified_sender_email)
+        ]
+
+        fetchers = FetcherRegistry({})
+        fetchers.email_doc_writer = writer
+        _refetch_doc_source(
+            svc.storage.get_doc(sub.doc_id),
+            storage=svc.storage,
+            fetchers=fetchers,
+            directory=directory,
+            actor="refresher",
+            source_access_max_age_hours=48,
+        )
+        assert not any(g.grantee_type == "person" for g in svc.storage.list_grants(sub.doc_id))
+        refreshed = svc.storage.get_email_submission(sub.submission_id)
+        assert refreshed is not None
+        assert refreshed.submitter_share_active is False
+        pub = refreshed.public()
+        assert pub["confirmed_audience"]["submitter_active"] is False
+        assert pub["confirmed_audience"]["private_to_submitter"] is False

@@ -48,7 +48,6 @@ def resolve_google_permissions(
 
     try:
         for permission in permissions:
-            principal = (permission.principal or "").strip().lower()
             expiration_time = permission.expiration_time
             if expiration_time is not None and expiration_time.tzinfo is None:
                 expiration_time = expiration_time.replace(tzinfo=timezone.utc)
@@ -103,7 +102,7 @@ def resolve_google_permissions(
                     grantee_type=grantee_type,
                     grantee_id=grantee_id,
                     source_permission_id=permission.permission_id,
-                    source_principal=principal,
+                    source_principal=lookup_principal,
                     source_role=permission.role,
                     source_inherited=permission.inherited,
                     source_inherited_from=list(permission.inherited_from),
