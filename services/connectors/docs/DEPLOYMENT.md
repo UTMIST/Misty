@@ -141,6 +141,16 @@ Google's [upload/conversion guide](https://developers.google.com/workspace/drive
 and [permission inheritance guide](https://developers.google.com/workspace/drive/api/guides/manage-sharing)
 explain the two boundaries enforced here.
 
+## Email Doc writer setup
+
+Reuse the Workspace user OAuth `drive.file` credentials (`GOOGLE_OAUTH_CLIENT_ID`,
+`GOOGLE_OAUTH_CLIENT_SECRET`, `GOOGLE_OAUTH_REFRESH_TOKEN`) with a dedicated,
+admin-only Drive root folder (`GOOGLE_EMAIL_ROOT_FOLDER_ID`) and explicit admin
+allowlist (`GOOGLE_EMAIL_ADMIN_EMAILS`). Either writer may be enabled
+independently without blocking startup of the other, while partial configuration
+of an enabled writer fails boot outside `local`. Grant `email-doc-write,email-doc-fetch`
+on the `documentation-system` consumer key alongside its existing scopes.
+
 ## Verified GitHub accounts (#406)
 
 See [the identity/OAuth contract and operations guide](GITHUB-LINKING.md).
