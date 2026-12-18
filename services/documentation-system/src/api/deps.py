@@ -14,8 +14,9 @@ from src.directory.http_client import HttpDirectoryClient
 from src.embed.http_client import HttpEmbedder
 from src.embedding import HttpEmbeddingClient
 from src.fetch.registry import FetcherRegistry, default_registry
-from contracts.email import GmailClient
+from contracts.email import EmailDocWriter, GmailClient
 from contracts.meeting import MeetingWriter
+from src.fetch.email_docs import HttpEmailDocWriter
 from src.fetch.gmail import HttpGmailClient
 from src.fetch.meeting import HttpMeetingWriter
 
@@ -23,6 +24,11 @@ from src.fetch.meeting import HttpMeetingWriter
 def get_gmail_client() -> GmailClient:
     s = get_settings()
     return HttpGmailClient(s.connectors_base_url, s.connectors_api_key.get_secret_value())
+
+
+def get_email_doc_writer() -> EmailDocWriter:
+    s = get_settings()
+    return HttpEmailDocWriter(s.connectors_base_url, s.connectors_api_key.get_secret_value())
 
 
 def get_meeting_writer() -> MeetingWriter:
@@ -66,6 +72,7 @@ def open_freshness_storage():
 def get_fetchers() -> FetcherRegistry:
     registry = default_registry()
     registry.meeting_writer = get_meeting_writer()
+    registry.email_doc_writer = get_email_doc_writer()
     return registry
 
 

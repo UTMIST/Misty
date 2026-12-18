@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from contracts.directory import DirectoryClient, DirectoryUnavailable
 from contracts.embedder import Embedder
 from contracts.fetcher import FetchError, SourceGone
-from contracts.storage import StorageAdapter
+from contracts.storage import ContentStorageError, StaleEmailSubmission, StorageAdapter
 from contracts.types import (
     Doc,
     DocGrantInput,
@@ -331,7 +331,7 @@ def refresh_due_source_access(
                 source_access_max_age_hours=settings.source_access_max_age_hours,
                 identity_cache=identity_cache,
             )
-        except (FetchError, SourceAccessUnavailable):
+        except (FetchError, SourceAccessUnavailable, ContentStorageError):
             _record_failed_refetch(doc, storage=storage, actor=actor)
             failed += 1
         else:
@@ -481,6 +481,20 @@ def refetch(
     except (FetchError, SourceAccessUnavailable) as e:
         _record_failed_refetch(doc, storage=storage, actor=actor)
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(e))
+    except ContentStorageError as e:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e)
+        ) from None
+    except ContentStorageError as e:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e)
+        ) from None
+    except ContentStorageError:
+        _record_failed_refetch(doc, storage=storage, actor=actor)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="document content storage unavailable",
+        ) from None
     # A failure is logged and left for POST /docs/index: the doc's chunks no
     # longer match its content hash, so it is listed as stale.
     index_doc(doc_id, storage=storage, embedder=embedder, target=target)
@@ -510,7 +524,14 @@ def _refetch_doc_source(
         raise FetchError("document was permanently purged")
     expected_content = storage.get_doc_content_meta(doc.id)
     try:
-        result = fetch_catalog_content(doc.source_id, doc.url, storage=storage, fetchers=fetchers)
+        result = fetch_catalog_content(
+            doc.source_id,
+            doc.url,
+            storage=storage,
+            fetchers=fetchers,
+            directory=directory,
+            identity_cache=identity_cache,
+        )
     except SourceGone:
         # Remove text and chunks together only if no newer fetch stored text
         # while this request was waiting for the connector.
@@ -518,23 +539,32 @@ def _refetch_doc_source(
         raise
     now = datetime.now(timezone.utc)
     if doc.source_id in GOOGLE_SOURCE_IDS:
-        if result.permissions is None:
-            raise SourceAccessUnavailable("connector omitted Google source ACL")
-        resolved = resolve_google_permissions(
-            result.permissions, directory, identity_cache=identity_cache
-        )
-        storage.replace_source_grants(
-            doc.id,
-            origin=GOOGLE_ACCESS_ORIGIN,
-            grants=resolved.grants,
-            synced_at=now,
-            expires_at=source_grant_expiry(now, source_access_max_age_hours),
-            actor=actor,
-        )
+        if result.authorized_grants is not None:
+            resolved_grants = result.authorized_grants
+        else:
+            if result.permissions is None:
+                raise SourceAccessUnavailable("connector omitted Google source ACL")
+            resolved = resolve_google_permissions(
+                result.permissions, directory, identity_cache=identity_cache
+            )
+            resolved_grants = resolved.grants
+        try:
+            storage.replace_source_grants(
+                doc.id,
+                origin=GOOGLE_ACCESS_ORIGIN,
+                grants=resolved_grants,
+                synced_at=now,
+                expires_at=source_grant_expiry(now, source_access_max_age_hours),
+                actor=actor,
+                email_submission_id=result.email_submission_id,
+                expected_email_version=result.email_submission_version,
+            )
+        except StaleEmailSubmission:
+            raise FetchError("email submission changed during refresh") from None
         # Successful zero-grant reconciliation is a revocation. Keep prior
         # bytes at rest but do not refresh them; visibility no longer derives
         # from the source, and manual grants remain independent.
-        if not resolved.grants:
+        if not resolved_grants:
             refreshed = storage.get_doc(doc.id)
             assert refreshed is not None
             return refreshed

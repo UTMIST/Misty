@@ -226,20 +226,26 @@ def test_scheduled_refresh_caches_identity_results_only_within_batch(ctx, monkey
     requests = []
 
     def directory_request(request):
+        import json
+
         path = request.url.path
-        requests.append(path)
-        for prefix, identities in [
-            ("/people/by-email/", people),
-            ("/people/by-identifier/email/", alternate_people),
-            ("/teams/by-synced-google-group/", groups),
-        ]:
-            if path.startswith(prefix):
-                identity = identities.get(path.removeprefix(prefix))
-                return (
-                    httpx.Response(200, json={"id": str(identity)})
-                    if identity
-                    else httpx.Response(404)
-                )
+        if request.method == "POST" and path == "/people/search":
+            assert "@" not in str(request.url)
+            body = json.loads(request.content)
+            email = body["email"]
+            requests.append((path, email))
+            identity = people.get(email) or alternate_people.get(email)
+            return httpx.Response(
+                200,
+                json={"matches": [{"id": str(identity)}] if identity else [], "has_more": False},
+            )
+        if path.startswith("/teams/by-synced-google-group/"):
+            group_email = path.removeprefix("/teams/by-synced-google-group/")
+            requests.append((path, group_email))
+            identity = groups.get(group_email)
+            return (
+                httpx.Response(200, json={"id": str(identity)}) if identity else httpx.Response(404)
+            )
         pytest.fail("unexpected directory request")
 
     def fetch(source_id, url):
@@ -273,8 +279,8 @@ def test_scheduled_refresh_caches_identity_results_only_within_batch(ctx, monkey
         assert response.status_code == 200
         assert response.json() == {"attempted": 10, "refreshed": 10, "failed": 0, "index_failed": 0}
         assert len(fetchers.calls) == 10
-        # Seven HTTP lookups instead of seven per document (63).
-        assert len(requests) == 7
+        # Five HTTP lookups (three POST /people/search + two group GETs) instead of 45.
+        assert len(requests) == 5
         assert set(Counter(requests).values()) == {1}
         for doc_id in doc_ids[:-1]:
             grants = store.list_grants(doc_id)
@@ -297,7 +303,7 @@ def test_scheduled_refresh_caches_identity_results_only_within_batch(ctx, monkey
         requests.clear()
         response = client.post("/docs/source-access/refresh-due?limit=10", headers=ADMIN)
         assert response.status_code == 200 and response.json()["refreshed"] == 10
-        assert len(requests) == 7
+        assert len(requests) == 5
         assert set(Counter(requests).values()) == {1}
         assert len(fetchers.calls) == 20
         for doc_id in doc_ids[:-1]:
@@ -334,14 +340,24 @@ def test_scheduled_refresh_does_not_cache_directory_outages(
     attempts = []
 
     def directory_request(request):
-        if request.url.path.endswith("alice@example.com"):
-            return httpx.Response(200, json={"id": str(P1)})
-        attempts.append(request.url.path)
+        import json
+
+        if request.method == "POST" and request.url.path == "/people/search":
+            email = json.loads(request.content)["email"]
+            if email == "alice@example.com":
+                return httpx.Response(200, json={"matches": [{"id": str(P1)}], "has_more": False})
+            attempts.append((request.url.path, email))
+            if len(attempts) == 1:
+                if failure == "timeout":
+                    raise httpx.ReadTimeout("offline timeout")
+                return httpx.Response(503)
+            return httpx.Response(200, json={"matches": [{"id": str(P2)}], "has_more": False})
+        attempts.append((request.url.path, request.url.path))
         if len(attempts) == 1:
             if failure == "timeout":
                 raise httpx.ReadTimeout("offline timeout")
             return httpx.Response(503)
-        return httpx.Response(200, json={"id": str(P2 if principal_type == "user" else T1)})
+        return httpx.Response(200, json={"id": str(T1)})
 
     with httpx.Client(transport=httpx.MockTransport(directory_request)) as http:
         directory = HttpDirectoryClient("http://directory.test", "offline-key", client=http)

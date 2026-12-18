@@ -135,22 +135,28 @@ def test_get_active_team_ids_non_uuid_team_id_raises_unavailable():
         dc.get_active_team_ids(pid)
 
 
-def test_verified_email_falls_back_from_primary_to_verified_identifier():
+def test_verified_email_uses_post_search_with_inactive_matching_and_no_email_in_url():
+    import json
+
     person_id = UUID("11111111-1111-1111-1111-111111111111")
-    seen = []
+    seen_paths = []
+    seen_bodies = []
 
     def handler(request):
-        seen.append(request.url.path)
-        if request.url.path.startswith("/people/by-email/"):
-            return httpx.Response(404)
-        return httpx.Response(200, json={"id": str(person_id)})
+        seen_paths.append(str(request.url))
+        assert request.method == "POST"
+        assert request.url.path == "/people/search"
+        body = json.loads(request.content)
+        seen_bodies.append(body)
+        return httpx.Response(
+            200,
+            json={"matches": [{"id": str(person_id), "active": False}], "has_more": False},
+        )
 
     dc = HttpDirectoryClient("http://dir", "k", client=_client(handler))
     assert dc.get_person_id_by_verified_email("Member+docs@Example.com") == person_id
-    assert seen == [
-        "/people/by-email/member+docs@example.com",
-        "/people/by-identifier/email/member+docs@example.com",
-    ]
+    assert seen_bodies == [{"email": "member+docs@example.com", "active_only": False, "limit": 2}]
+    assert all("member" not in url.lower() and "@" not in url for url in seen_paths)
 
 
 def test_synced_google_group_uses_fail_closed_mapping_endpoint():

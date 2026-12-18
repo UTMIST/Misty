@@ -72,6 +72,8 @@ class Settings(BaseSettings):
     email_receipt_max_attempts: int = Field(default=5, ge=1)
     email_receipt_member_hourly_limit: int = Field(default=5, ge=1)
     email_receipt_global_hourly_limit: int = Field(default=30, ge=1)
+    email_doc_create_lease_s: int = Field(default=600, ge=60)
+    email_persistence_max_attempts: int = Field(default=8, ge=1)
     email_failed_payload_days: int = Field(default=7, ge=1)
     email_submission_retention_days: int = Field(default=365, ge=1)
 

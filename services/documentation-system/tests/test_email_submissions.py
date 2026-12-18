@@ -1,5 +1,6 @@
 from datetime import timedelta
 import json
+import logging
 from uuid import uuid4
 
 import httpx
@@ -45,7 +46,7 @@ def _issue_key(storage, name: str, scopes: list[str]) -> str:
     return plain
 
 
-def test_api_visibility_submitter_isolation_and_pii_free_audit_logs(capsys):
+def test_api_visibility_submitter_isolation_and_pii_free_audit_logs(capsys, caplog):
     storage = InMemoryStorageAdapter(build_seed_sources())
     clock = Clock()
     gmail = FakeGmailClient()
@@ -83,6 +84,7 @@ def test_api_visibility_submitter_isolation_and_pii_free_audit_logs(capsys):
     app.dependency_overrides[get_directory] = lambda: directory
     app.dependency_overrides[get_email_service] = lambda: svc
 
+    caplog.set_level(logging.INFO, logger="documentation_system.audit")
     capsys.readouterr()
     with TestClient(app) as client:
         # Guard lifecycle
@@ -175,7 +177,7 @@ def test_api_visibility_submitter_isolation_and_pii_free_audit_logs(capsys):
         assert fail_resp.json()["last_error"] == "doc_writer_denied"
         assert fail_resp.json()["failure_notice_status"] == "sent"
 
-    audit_text = capsys.readouterr().out
+    audit_text = capsys.readouterr().out + "\n" + caplog.text
     assert "/email-submissions/poll" in audit_text
     assert "alice@utmist.ca" not in audit_text
     assert "Private Partnership Budget" not in audit_text

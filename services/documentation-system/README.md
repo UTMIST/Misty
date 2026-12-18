@@ -458,8 +458,10 @@ see the [API contract](docs/API.md#forwarded-email-submissions).
 | `EMAIL_RECEIPT_MAX_ATTEMPTS` | `5` | Maximum send attempts for a receipt or terminal failure notice |
 | `EMAIL_RECEIPT_MEMBER_HOURLY_LIMIT` | `5` | Max outbound receipt/notice emails per member per hour |
 | `EMAIL_RECEIPT_GLOBAL_HOURLY_LIMIT` | `30` | Max outbound receipt/notice emails across all members per hour |
+| `EMAIL_DOC_CREATE_LEASE_S` | `600` | Lease duration for Google Doc creation, sharing, and reconciliation (minimum 60s) |
+| `EMAIL_PERSISTENCE_MAX_ATTEMPTS` | `8` | Max Google Doc persistence attempts before terminal `failed` status |
 | `EMAIL_FAILED_PAYLOAD_DAYS` | `7` | Days before clearing `pending_payload` on failed submissions |
-| `EMAIL_SUBMISSION_RETENTION_DAYS` | `365` | Days before pruning submission records and processed-message markers |
+| `EMAIL_SUBMISSION_RETENTION_DAYS` | `365` | Days before removing archived Google Docs and pruning submission records |
 
 The external `python -m src.email_poll` runner reads `DOCS_BASE_URL`,
 `DOCS_API_KEY` (`emails:write`), and optional `EMAIL_POLL_MONITOR_URL` from the
