@@ -3,6 +3,7 @@ import { pathToFileURL } from 'node:url';
 import { loadConfig } from './config.js';
 import { commands, partitionCommands } from './commands/index.js';
 import { runtimeMode } from './runtimeMode.js';
+import { voiceSpikeAllowed, voiceSpikeCommand } from './spike/voiceSpike.js';
 
 function applyOption(target, o) {
   if (o.type === 'string') {
@@ -52,6 +53,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const { stable, beta } = partitionCommands([...commands.values()]);
   const stableBody = stable.map((c) => buildDiscordData(c));
   const betaBody = beta.map((c) => buildDiscordData(c));
+  // Measurement spike (#334): test-guild only, and only on the dev bot. It is
+  // deliberately absent from the shared command map, help and helper tools.
+  if (voiceSpikeAllowed()) betaBody.push(buildDiscordData(voiceSpikeCommand));
 
   const rest = new REST({ version: '10' }).setToken(config.discordToken);
 

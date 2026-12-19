@@ -87,6 +87,8 @@ export function createAppContext(config, { poster, notify, postMeetingLink } = {
   });
 
   let meetingSurface;
+  // Measurement spike (#334); stays undefined without a meeting service.
+  let speechSpike;
   if (config.meetingBaseUrl) {
     const meetingClient = createMeetingClient({
       baseUrl: config.meetingBaseUrl,
@@ -94,6 +96,7 @@ export function createAppContext(config, { poster, notify, postMeetingLink } = {
       beginTrace,
       apiKey: config.meetingApiKey,
     });
+    speechSpike = meetingClient.speechSpike;
     meetingSurface = createMeetingSurface({
       beginTrace,
       meetingClient,
@@ -127,6 +130,7 @@ export function createAppContext(config, { poster, notify, postMeetingLink } = {
     helperActions: createHelperActions(),
     helperToolsEnabled: Boolean(config.helperToolsEnabled),
     meetingSurface,
+    speechSpike,
     meetingDelivery,
     discordGuildId: config.discordGuildId ?? null,
     infrastructureDiscordUsername: config.infrastructureDiscordUsername,

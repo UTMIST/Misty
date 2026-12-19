@@ -18,6 +18,7 @@ import { handleRecordInteraction } from './recording.js';
 import { handleQnaInteraction } from './qna.js';
 import { handleHelperActionInteraction } from './helperActions.js';
 import { createAutoStop, createMeetingPrompt } from './voice.js';
+import { handleVoiceSpikeInteraction, voiceSpikeCommand } from '../../spike/voiceSpike.js';
 
 // Discord event wiring. Conversion, mentions, recording, and voice events live
 // in sibling modules; the application router and commands stay surface-neutral.
@@ -65,6 +66,16 @@ export function wireDiscordClient(client, { commands, appContext }) {
         await handleQnaInteraction(interaction, appContext);
       } catch {
         console.error('Could not deliver private /qna reply');
+      }
+      return;
+    }
+
+    // Measurement spike (#334): dev bot only; the handler refuses elsewhere.
+    if (interaction.commandName === voiceSpikeCommand.name) {
+      try {
+        await handleVoiceSpikeInteraction(interaction, appContext);
+      } catch {
+        console.error('Could not deliver private voice spike reply');
       }
       return;
     }

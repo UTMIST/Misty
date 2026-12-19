@@ -22,12 +22,51 @@ class TranscriptView(BaseModel):
 AudioDrain = Literal["confirmed", "timed_out", "disconnected", "unknown"]
 
 
+class TranscribeTimingEvent(BaseModel):
+    """One observation on a speaker's Transcribe stream (measurement, #334).
+
+    Integers, booleans and fixed labels only, and extras are forbidden, so no
+    transcript text, speaker identity or audio can travel in this shape.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["partial", "final", "audio_resumed", "session_ended"]
+    # Milliseconds since this speaker's stream was created (monotonic).
+    at_ms: int
+    # Milliseconds since audio was last sent on this stream.
+    since_audio_ms: int | None = None
+    # partial / final: pronunciation items in the result, where the result ends
+    # on the speaker's audio timeline, how much audio had been sent by then, and
+    # whether it arrived after stop began closing the stream.
+    words: int | None = None
+    audio_end_ms: int | None = None
+    audio_sent_ms: int | None = None
+    closing: bool = False
+    # audio_resumed: the pause that just ended.
+    gap_ms: int | None = None
+    # session_ended: "idle" is AWS's no-new-audio timeout.
+    reason: Literal["idle", "closed", "error"] | None = None
+
+
+class TranscribeStreamTiming(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    audio_ms: int
+    sessions: int
+    partials: int
+    finals: int
+    events_dropped: int
+    events: list[TranscribeTimingEvent] = []
+
+
 class StopResponse(BaseModel):
     transcript: str
     minutes: Minutes
     pdf_b64: str
     audio_drain: AudioDrain = "unknown"
     record: "RecordResult | None" = None
+    # Measurement only (#334). One entry per speaker stream, in first-heard
+    # order and without identities. Absent when no stream reported timing.
+    transcribe_timing: list[TranscribeStreamTiming] | None = None
 
 
 class RecordParticipant(BaseModel):

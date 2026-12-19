@@ -12,8 +12,11 @@ of any AWS SDK/network/credential dependency.
 import asyncio
 import contextlib
 import logging
+import time
 
 from amazon_transcribe.exceptions import BadRequestException
+
+from src.stt.timing import ResultTiming
 
 LANGUAGE_CODE = "en-US"
 MEDIA_ENCODING = "pcm"
@@ -73,10 +76,13 @@ class _StreamingTranscription:
     ``sessions.py``'s anchors expect.
     """
 
-    def __init__(self, region: str, client=None, sample_rate: int = 16000):
+    def __init__(self, region: str, client=None, sample_rate: int = 16000, clock=time.monotonic):
         self._region = region
         self._client = client
         self._sample_rate = sample_rate
+        # Measurement only (#334): when each result arrived relative to the
+        # audio sent on this stream. Counts and milliseconds, never content.
+        self._timing = ResultTiming(clock)
         # s16 mono: 2 bytes per sample. Derived from the configured rate so a
         # non-16kHz stream cannot silently produce wrong restart offsets.
         self._bytes_per_ms = sample_rate * 2 // 1000
@@ -148,6 +154,10 @@ class _StreamingTranscription:
         """Finalized words so far, on the speaker's buffer timeline. A read --
         no AWS call, no audio replayed."""
         return list(self._words)
+
+    def timing(self) -> dict:
+        """Content-free result timing for this stream. A read, like words()."""
+        return self._timing.snapshot(self._delivered_bytes // self._bytes_per_ms)
 
     def is_running(self) -> bool:
         return self._task is not None and not self._task.done()
@@ -335,6 +345,7 @@ class _StreamingTranscription:
         self._attempted_bytes += len(chunk)
         await stream.input_stream.send_audio_event(audio_chunk=chunk)
         self._delivered_bytes += len(chunk)
+        self._timing.audio_sent()
 
     async def _run_session(self, pending: list[bytes]) -> bool:
         """Run ONE AWS streaming session until it ends, feeding it queued audio.
@@ -355,6 +366,7 @@ class _StreamingTranscription:
             ),
             SESSION_CONNECT_TIMEOUT_S,
         )
+        self._timing.session_opened()
 
         async def consume() -> None:
             try:
@@ -363,15 +375,30 @@ class _StreamingTranscription:
                     if transcript is None:
                         continue
                     for result in transcript.results or []:
+                        words = _words_from_result(result, offset_ms)
+                        self._timing.result(
+                            partial=bool(result.is_partial),
+                            words=len(words),
+                            audio_end_ms=round((result.end_time or 0.0) * 1000) + offset_ms,
+                            audio_sent_ms=self._delivered_bytes // self._bytes_per_ms,
+                            closing=self._closing,
+                        )
                         # Partials get revised; only finals may reach the transcript.
                         if result.is_partial:
                             continue
-                        self._words.extend(_words_from_result(result, offset_ms))
+                        self._words.extend(words)
             except BadRequestException as exc:
                 # AWS ends an idle speech-only stream with this specific error.
                 # Treat it as EOF whether /stop or the next packet arrives first.
                 if "no new audio was received" not in str(exc.message).lower():
+                    self._timing.session_ended("error")
                     raise
+                self._timing.session_ended("idle")
+            except Exception:
+                self._timing.session_ended("error")
+                raise
+            else:
+                self._timing.session_ended("closed")
 
         consume_task = asyncio.ensure_future(consume())
         ended = False
@@ -442,7 +469,9 @@ class _StreamingTranscription:
                         self.flush_outcome = "failed"
 
 
-def create_transcription_stream(region: str, client=None, sample_rate: int = 16000):
+def create_transcription_stream(
+    region: str, client=None, sample_rate: int = 16000, clock=time.monotonic
+):
     """Build one speaker's persistent transcription stream. ``client`` is
     injectable (tests use a fake, no network)."""
-    return _StreamingTranscription(region, client=client, sample_rate=sample_rate)
+    return _StreamingTranscription(region, client=client, sample_rate=sample_rate, clock=clock)
