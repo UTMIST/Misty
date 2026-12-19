@@ -29,7 +29,6 @@ from contracts.types import (
 )
 
 
-from contracts.github import GitHubTeamMapping
 from contracts.recruitment import (
     RecruitmentAccess,
     RecruitmentChange,
@@ -37,6 +36,8 @@ from contracts.recruitment import (
     RecruitmentRole,
 )
 from contracts.cms import CmsAccess, CmsAccessChange, WebsiteCmsRoleId
+from contracts.github import GitHubTeamMapping
+from contracts.github_memberships import DirectoryMember, MembershipLock, MembershipSyncState
 
 
 class StorageAdapter(Protocol):
@@ -329,6 +330,32 @@ class StorageAdapter(Protocol):
     def lock_team_google_group(self, team_id: UUID) -> AbstractContextManager[None]:
         """Exclusive per-team lock, held across one whole sync. Must exclude
         every process sharing this storage (API workers and the CLI cron)."""
+        ...
+
+    def github_membership_roster(
+        self, team_id: UUID, *, as_of: date, limit: int, person_id: UUID | None = None
+    ) -> list[DirectoryMember]:
+        """Active people with current memberships and their current verified links.
+
+        Sorted by person ID, bounded by limit. Callers request one extra to detect overflow.
+        """
+        ...
+
+    def try_lock_github_membership(
+        self, team_id: UUID, *, actor: str
+    ) -> AbstractContextManager[MembershipLock | None]:
+        """Yield a session-bound writer and a session check, or None when busy.
+
+        Every save commits independently and must fail if the lock was lost.
+        """
+        ...
+
+    def get_github_membership_sync(self, team_id: UUID) -> MembershipSyncState:
+        """Return default disabled state for mappings with no explicit configuration."""
+        ...
+
+    def list_due_github_membership_sync(self, *, limit: int) -> list[UUID]:
+        """Return enabled active mappings, oldest / never attempted first."""
         ...
 
     def get_github_mapping(self, team_id: UUID) -> GitHubTeamMapping | None:

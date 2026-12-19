@@ -394,6 +394,16 @@ See [the identity/OAuth contract and operations guide](../../connectors/docs/GIT
 
 See [the HTTP contract, adoption policy and recovery guide](GITHUB-TEAMS.md).
 
+## GitHub team membership sync
+
+The directory owns the approval state and intended membership. Connectors
+verifies GitHub identities and supplies complete observations and guarded
+team writes. Reconciliation uses the same per-team lock in the API and cron,
+rechecking local changes between provider calls. Run status persists across
+process restarts. Current local grant eligibility is derived from the live
+directory, so it does not depend on successful provider reconciliation.
+See the [membership policy and contract](GITHUB-TEAMS.md#membership-preview-and-managed-writes).
+
 ## Recruitment permissions
 
 The website owns hiring department UUIDs. Each UUID is the primary key of a

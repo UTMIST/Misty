@@ -1010,6 +1010,27 @@ def test_verified_github_identity_contract(adapter):
     check_github_identity_contract(adapter)
 
 
+def test_github_membership_reconciliation_contract(adapter):
+    from test_github_memberships import check_membership_reconciliation
+
+    check_membership_reconciliation(adapter)
+
+
+@pytest.mark.parametrize(
+    ("dispatched", "drift"), [(False, "roster"), (True, None), (True, "rename")]
+)
+def test_github_membership_first_write_restart(adapter, dispatched, drift):
+    from test_github_memberships import check_first_write_restart
+
+    check_first_write_restart(adapter, dispatched=dispatched, drift=drift)
+
+
+def test_github_membership_retry_cursor(adapter):
+    from test_github_memberships import check_retry_cursor
+
+    check_retry_cursor(adapter)
+
+
 def test_recruitment_access(adapter, monkeypatch):
     from recruitment_cases import check_recruitment_access
 
@@ -1089,3 +1110,154 @@ def test_recruitment_grant_history_survives_transfer_and_regrant(adapter, clean_
                 "FROM recruitment_grants ORDER BY created_by"
             )
         ).all() == [("first", "revoker", root.id, root.id), ("second", "second", root.id, None)]
+
+
+@pytest.mark.parametrize("conflict", ["rename", "stale_roster", "directory_changed"])
+def test_github_membership_first_write_conflict_and_restore(adapter, conflict):
+    from test_github_memberships import check_first_write_conflict_and_restore
+
+    check_first_write_conflict_and_restore(adapter, conflict)
+
+
+@pytest.mark.parametrize("stage", ["observation", "after_save", "after_dispatch"])
+def test_github_membership_disconnect_preserves_pause(adapter, clean_db, stage):
+    from test_github_memberships import Provider, add_directory_member, setup_team
+    from src.github_memberships import GitHubMembershipSync, MembershipConflict
+
+    team = setup_team(adapter)
+    add_directory_member(adapter, team, 13)
+    provider = Provider()
+    sync = GitHubMembershipSync(adapter, provider)
+    enabled = sync.enable(team.id, sync.preview(team.id).plan, actor="admin")
+    target, method = (sync, "_roster") if stage == "after_save" else (provider, "snapshot")
+    read = getattr(target, method)
+
+    def interrupt(arg):
+        result = read(arg)
+        if stage == "after_save":
+            ready = adapter.get_github_membership_sync(team.id).first_write is not None
+        else:
+            ready = bool(provider.calls) == (stage == "after_dispatch")
+        if ready:
+            setattr(target, method, read)
+            # Target only the advisory lock for this test's randomly generated team.
+            with clean_db.connect() as conn:
+                assert conn.scalar(
+                    text("""
+                        SELECT pg_terminate_backend(pid, 5000)
+                        FROM pg_locks, (SELECT hashtextextended(:name, 0) AS k) AS target
+                        WHERE locktype = 'advisory' AND granted AND objsubid = 1
+                          AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                          AND classid = ((k >> 32) & 4294967295)::oid
+                          AND objid = (k & 4294967295)::oid
+                    """),
+                    {"name": f"github-memberships:{team.id}"},
+                )
+            assert not sync.pause(team.id, actor="operator").enabled
+        return result
+
+    setattr(target, method, interrupt)
+    with pytest.raises(MembershipConflict, match="sync_lock_lost"):
+        sync.reconcile(team.id, actor="runner")
+    state = adapter.get_github_membership_sync(team.id)
+    assert not state.enabled and state.version == enabled.version + 1
+    assert state.updated_by == "operator"
+    assert provider.calls == ([("remove", 11)] if stage == "after_dispatch" else [])
+
+
+@pytest.mark.parametrize("change", ["membership_ended", "pending_relink"])
+@pytest.mark.parametrize("first_write", [True, False])
+def test_github_membership_changes_during_intent_save(adapter, clean_db, change, first_write):
+    from time import monotonic, sleep
+
+    import httpx
+
+    from test_github_memberships import Provider, add_directory_member, setup_team
+    from src.github_memberships import GitHubMembershipSync
+    from src.providers.github_teams import HttpGitHubMembershipsClient
+
+    team = setup_team(adapter)
+    provider = Provider()
+    sync = GitHubMembershipSync(adapter, provider)
+    if not first_write:
+        sync.enable(team.id, sync.preview(team.id).plan, actor="admin")
+        assert sync.reconcile(team.id, actor="runner").run.status == "success"
+        provider.calls.clear()
+    person, membership = add_directory_member(adapter, team, 13)
+    if first_write:
+        provider.members.pop(11)
+        sync.enable(team.id, sync.preview(team.id).plan, actor="admin")
+
+    identity = adapter.get_verified_github(person.id)
+    status = {
+        "status": "linked",
+        "github_id": identity.github_id,
+        "login": identity.login,
+        "generation": str(identity.generation),
+    }
+
+    def handle(request):
+        assert request.url.path == "/github/oauth/status"
+        return httpx.Response(200, json=status)
+
+    provider.linked = HttpGitHubMembershipsClient(
+        url="https://connector.example",
+        key="fake",
+        client=httpx.Client(transport=httpx.MockTransport(handle)),
+    ).linked
+    preflight = threading.Event()
+    locked = threading.Event()
+
+    def eligible(org, member):
+        preflight.set()
+        assert locked.wait(10)
+        return True
+
+    provider.eligible = eligible
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        run = pool.submit(sync.reconcile, team.id, actor="runner")
+        assert preflight.wait(10)
+        with clean_db.begin() as blocker:
+            blocker.execute(
+                text("SELECT 1 FROM team_github_membership_sync WHERE team_id=:id FOR UPDATE"),
+                {"id": team.id},
+            )
+            locked.set()
+            deadline = monotonic() + 10
+            while not blocker.scalar(
+                text(
+                    "SELECT EXISTS (SELECT FROM pg_stat_activity "
+                    "WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+                )
+            ):
+                assert monotonic() < deadline, "intent save never blocked"
+                sleep(0.01)
+            if change == "membership_ended":
+                adapter.end_membership(membership.id, membership.started_at, actor="admin")
+            else:
+                status = {"status": "awaiting_confirmation"}
+        report = run.result(timeout=10)
+
+    assert provider.calls == []
+    assert report.run.status == "partial"
+    expected = "directory_changed" if change == "membership_ended" else "link_not_current"
+    assert [f.code for f in report.run.failures] == [expected]
+    if first_write:
+        assert report.run.error == "reviewed_plan_changed"
+    assert adapter.get_github_membership_sync(team.id).enabled == (not first_write)
+
+
+@pytest.mark.parametrize("failure", ["rate_limited", "time_budget_exhausted"])
+@pytest.mark.parametrize("phase", ["initial", "confirmation", "recovery"])
+@pytest.mark.parametrize("loss", [True, False])
+def test_partial_first_write_confirmation(adapter, monkeypatch, failure, phase, loss):
+    from test_github_memberships import check_partial_first_write_confirmation
+
+    check_partial_first_write_confirmation(adapter, monkeypatch, failure, phase, loss)
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+def test_roster_drift_before_rate_limit(adapter, recovery):
+    from test_github_memberships import check_roster_drift_before_rate_limit
+
+    check_roster_drift_before_rate_limit(adapter, recovery)

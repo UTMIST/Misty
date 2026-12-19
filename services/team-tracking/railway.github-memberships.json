@@ -1,0 +1,26 @@
+{
+  "$schema": "https://railway.com/railway.schema.json",
+  "build": { "builder": "DOCKERFILE", "dockerfilePath": "services/team-tracking/Dockerfile" },
+  "deploy": {
+    "startCommand": "python -c \"print('GitHub membership sync disabled outside staging')\"",
+    "cronSchedule": null,
+    "preDeployCommand": null,
+    "healthcheckPath": null,
+    "restartPolicyType": "NEVER",
+    "numReplicas": 1
+  },
+  "environments": {
+    "staging": {
+      "deploy": {
+        "startCommand": "python -m src.github_memberships_cli",
+        "cronSchedule": "*/10 * * * *"
+      }
+    },
+    "pr": {
+      "deploy": {
+        "startCommand": "python -c \"print('GitHub membership sync disabled in PR previews')\"",
+        "cronSchedule": null
+      }
+    }
+  }
+}

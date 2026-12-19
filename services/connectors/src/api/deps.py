@@ -116,3 +116,18 @@ def _github_linking():
         ),
         HttpGitHubDirectory(s.github_directory_url, s.github_directory_api_key.get_secret_value()),
     )
+
+
+@lru_cache(maxsize=1)
+def get_github_memberships():
+    from src.sources.github_memberships import GitHubMembershipsProvider
+
+    settings = get_settings()
+    return GitHubMembershipsProvider(
+        app_id=settings.github_membership_app_id,
+        installation_id=settings.github_membership_installation_id,
+        private_key=settings.github_membership_private_key.get_secret_value(),
+        organization_id=settings.github_organization_id,
+        organization=settings.github_organization,
+        timeout=min(settings.request_timeout_s, 5),
+    )

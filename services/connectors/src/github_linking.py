@@ -343,7 +343,12 @@ class GitHubLinking:
             row["directory_generations"] = [generation]
         with self.vault.transaction() as tx:
             tx.set("person:" + person_id, row)
-        return {"status": "linked", "github_id": row["github_id"], "login": row["login"]}
+        return {
+            "status": "linked",
+            "github_id": row["github_id"],
+            "login": row["login"],
+            "generation": generation,
+        }
 
     @serialized
     def unlink(self, person_id, discord_id):
