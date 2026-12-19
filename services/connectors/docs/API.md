@@ -394,8 +394,8 @@ Eligibility and add preflight return `409 organization_owner` for organization
 owners. Their team membership requires manual review. GitHub may return
 pending from an add, so count that separately from active.
 
-Collections follow at most five 50-row pages each. Invitation pages allow
-200 KiB to accommodate nested inviter profiles. Other responses retain the
+Collections follow at most five 50-row pages each. Roster pages allow
+200 KiB for full member, maintainer and inviter profiles. Other responses retain the
 64 KiB limit. At 250 members or 250
 pending invitations, additions fail with `pagination_limit` because either
 collection could grow. Removals remain available. Provider failures, pagination

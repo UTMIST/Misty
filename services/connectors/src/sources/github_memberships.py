@@ -111,7 +111,7 @@ class GitHubMembershipsProvider(GitHubTeamsProvider):
             raise GitHubTeamError("invalid_app_key") from None
         return (unsigned + b"." + encode(signature)).decode()
 
-    def _pages(self, path, deadline, *, max_bytes=65536, **params):
+    def _pages(self, path, deadline, **params):
         rows = []
         for page in range(1, MAX_PAGES + 1):
             if monotonic() >= deadline:
@@ -121,7 +121,8 @@ class GitHubMembershipsProvider(GitHubTeamsProvider):
                 path,
                 expected=200,
                 deadline=deadline,
-                max_bytes=max_bytes,
+                # Member, maintainer and invitation pages can each embed full profiles.
+                max_bytes=PAGE_SIZE * 4096,
                 params={**params, "page": page, "per_page": PAGE_SIZE},
             )
             if not isinstance(data, list) or len(data) > PAGE_SIZE:
@@ -151,10 +152,9 @@ class GitHubMembershipsProvider(GitHubTeamsProvider):
                 for row in self._pages(f"{path}/members", deadline, role="maintainer")
             ]
             maintainers = {m.github_id: m.login.lower() for m in maintainer_rows}
-            # Each invitation embeds a full inviter profile. Allow 4 KiB per row.
             pending = [
                 TeamInvitation(invitation_id=row["id"], login=row["login"], role=row["role"])
-                for row in self._pages(f"{path}/invitations", deadline, max_bytes=PAGE_SIZE * 4096)
+                for row in self._pages(f"{path}/invitations", deadline)
             ]
         except (KeyError, TypeError, ValidationError):
             raise GitHubTeamError("invalid_provider_response") from None

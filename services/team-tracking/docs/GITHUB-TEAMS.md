@@ -84,7 +84,7 @@ the reservation pending.
 
 Provider errors are static codes without vendor bodies.
 Provider requests have timeouts and a 64 KiB response cap, except for
-[invitation pages](../../connectors/docs/API.md#managed-github-team-membership).
+[membership roster pages](../../connectors/docs/API.md#managed-github-team-membership).
 Writes have no automatic retries. Keep the admin token outside logs and content-fetch tools.
 
 Apply the revised directory migration 012 before enabling the routes. Disposable

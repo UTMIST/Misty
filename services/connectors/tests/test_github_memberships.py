@@ -155,6 +155,30 @@ def test_pagination_roles_pending_stale_guard_and_numeric_identity(monkeypatch):
     assert github.mutations == [("DELETE", TEAM + "/memberships/user-2")]
 
 
+def full_profile(login, github_id):
+    url = f"https://api.github.com/users/{login}"
+    row = {
+        "id": github_id,
+        "login": login,
+        "node_id": "U_kgDOB12345",
+        "avatar_url": f"https://avatars.githubusercontent.com/u/{github_id}?v=4",
+        "gravatar_id": "",
+        "url": url,
+        "html_url": f"https://github.com/{login}",
+        "type": "User",
+        "site_admin": False,
+        "user_view_type": "public",
+    }
+    for field in ("followers", "subscriptions", "repos", "received_events"):
+        row[f"{field}_url"] = f"{url}/{field}"
+    row["organizations_url"] = url + "/orgs"
+    row["following_url"] = url + "/following{/other_user}"
+    row["gists_url"] = url + "/gists{/gist_id}"
+    row["starred_url"] = url + "/starred{/owner}{/repo}"
+    row["events_url"] = url + "/events{/privacy}"
+    return row
+
+
 @pytest.mark.parametrize("collection", ["members", "invitations"])
 @pytest.mark.parametrize("member_count", [250, 251])
 def test_membership_snapshot_at_pagination_limit(monkeypatch, member_count, collection):
@@ -180,36 +204,7 @@ def test_membership_snapshot_at_pagination_limit(monkeypatch, member_count, coll
             )
         ]
         if collection == "invitations":
-            login = "inviter-account-test"
-            url = f"https://api.github.com/users/{login}"
-            inviter = {
-                "id": 500,
-                "login": login,
-                "node_id": "fixture-node-id",
-                "avatar_url": "https://avatars.githubusercontent.com/u/500?v=4",
-                "gravatar_id": "",
-                "url": url,
-                "html_url": f"https://github.com/{login}",
-                "type": "User",
-                "site_admin": False,
-            }
-            for resource in (
-                "followers",
-                "following",
-                "gists",
-                "starred",
-                "subscriptions",
-                "organizations",
-                "repos",
-                "events",
-                "received_events",
-            ):
-                inviter[f"{resource}_url"] = f"{url}/{resource}"
-            inviter["following_url"] += "{/other_user}"
-            inviter["gists_url"] += "{/gist_id}"
-            inviter["starred_url"] += "{/owner}{/repo}"
-            inviter["events_url"] += "{/privacy}"
-            inviter["user_view_type"] = "public"
+            inviter = full_profile("inviter-account-test", 500)
             for row in rows:
                 row.update(
                     role="direct_member",
@@ -417,3 +412,32 @@ def test_forbidden_with_remaining_quota(monkeypatch, body, code, status, caplog)
     assert caught.value.status_code == status
     assert caught.value.detail["code"] == code
     assert "sensitive fixture" not in str(caught.value.detail) + caplog.text
+
+
+@pytest.mark.parametrize("oversized", [False, True])
+def test_full_member_and_maintainer_profiles(monkeypatch, oversized):
+    github = GitHub()
+    rows = []
+    for index in range(50):
+        login = "a" * 37 + f"{index:02d}"
+        row = full_profile(login, 123456789 + index)
+        row.update(role="maintainer", inherited=False)
+        rows.append(row)
+    assert 65536 < len(httpx.Response(200, json=rows).content) < 200 * 1024
+    if oversized:
+        rows[0]["extra"] = "x" * (200 * 1024)
+
+    def handle(request):
+        if request.url.path == TEAM + "/members":
+            return httpx.Response(200, json=rows)
+        return github.handle(request)
+
+    provider = make_provider(handle)
+    monkeypatch.setattr(provider, "_get_token", lambda **_: "test")
+    if oversized:
+        with pytest.raises(GitHubTeamError, match="invalid_provider_response"):
+            provider.snapshot(77, organization_id=123)
+    else:
+        roster = provider.snapshot(77, organization_id=123)
+        assert len(roster.members) == 50
+        assert all(member.role == "maintainer" for member in roster.members)
