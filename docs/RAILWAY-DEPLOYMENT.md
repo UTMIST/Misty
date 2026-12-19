@@ -284,6 +284,12 @@ directory key and the website gateway key need `recruitment:read`. Follow the
 [environment-specific rollout](../services/gateway/docs/DEPLOYMENT.md#website-recruitment-access)
 separately in staging and production.
 
+For compute bans, apply team-tracking migration 019 and provision `compute:read`
+and `compute:write:delegated` on the Discord directory key. Both the gateway
+directory key and the compute gateway key need `compute:read`. Follow the
+[rollout](../services/gateway/docs/DEPLOYMENT.md#compute-access) separately in
+staging and production.
+
 The dedicated staging `doc-source-refresh` cron uses
 `/services/documentation-system/railway.source-refresh.json` and the same deployed
 revision as documentation-system. Its staging command uses `--meeting-records`

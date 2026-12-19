@@ -17,6 +17,7 @@ def create_app() -> FastAPI:
         api_keys,
         channels,
         cms_access,
+        compute_access,
         recruitment_access,
         identifiers,
         memberships,
@@ -73,6 +74,7 @@ def create_app() -> FastAPI:
     app.include_router(channels.router)
     app.include_router(cms_access.router)
     app.include_router(recruitment_access.router)
+    app.include_router(compute_access.router)
     app.include_router(api_keys.router)
     return app
 

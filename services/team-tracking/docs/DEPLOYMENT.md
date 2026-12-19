@@ -130,6 +130,20 @@ and the Discord bot key `recruitment:write:delegated`. Register the bot commands
 
 Downgrading 018 removes role mappings and grant history. Export them first if needed.
 
+### Compute bans
+
+Apply migration **019** before registering `/compute-access`. It starts with
+no bans. Give the gateway directory key `compute:read` and the Discord bot key
+`compute:read` and `compute:write:delegated`, then follow the
+[gateway rollout](../../gateway/docs/DEPLOYMENT.md#compute-access) so the
+compute host can read bans. Until the host reads them, a recorded ban changes
+nothing on compute.
+
+Verify with a synthetic member: an admin runs `/compute-access ban`, then
+`/compute-access status` shows the reason, and `/compute-access unban` clears it.
+
+Downgrading 019 removes ban history. Export it first if needed.
+
 ### Provision website CMS roles
 
 Apply directory migration **017**. It starts with an empty role registry and

@@ -170,6 +170,28 @@ cms_grants = Table(
     ),
 )
 
+compute_bans = Table(
+    "compute_bans",
+    metadata,
+    Column("id", UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")),
+    Column("person_id", UUID(as_uuid=True), ForeignKey("people.id"), nullable=False),
+    Column("reason", Text, nullable=False),
+    Column("banned_by_person_id", UUID(as_uuid=True), ForeignKey("people.id"), nullable=False),
+    Column("expires_at", DateTime(timezone=True), nullable=True),
+    Column("lifted_at", DateTime(timezone=True), nullable=True),
+    Column("lifted_by_person_id", UUID(as_uuid=True), ForeignKey("people.id"), nullable=True),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
+    Column("updated_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
+    Column("created_by", Text, nullable=False),
+    Column("updated_by", Text, nullable=False),
+    Index(
+        "uq_compute_bans_current",
+        "person_id",
+        unique=True,
+        postgresql_where=text("lifted_at IS NULL"),
+    ),
+)
+
 api_keys = Table(
     "api_keys",
     metadata,

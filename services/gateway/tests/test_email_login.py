@@ -846,3 +846,62 @@ def test_website_recruitment_grants_are_scoped_and_validated(login):
             result = client.get(path, headers=headers)
             assert result.status_code == 503
             assert result.headers["Cache-Control"] == "no-store"
+
+
+def test_compute_access_is_scoped_and_validated(login):
+    client, store, _, _ = login
+
+    def headers_for(scope):
+        key, prefix, key_hash = generate_key()
+        store.create_api_key(
+            name=scope, prefix=prefix, key_hash=key_hash, scopes=[scope], actor="test"
+        )
+        return {"X-API-Key": key}
+
+    path = f"/v1/auth/people/{PERSON_ID}/compute-access"
+    headers = headers_for("compute:read")
+    allowed = {"active": True, "banned": False, "reason": None, "expires_at": None}
+    banned = {**allowed, "banned": True, "reason": "mining"}
+    body = allowed
+    status = 200
+    calls = []
+
+    def upstream(request):
+        calls.append(request)
+        assert request.url.path == f"/compute-access/people/{PERSON_ID}"
+        assert request.headers["X-API-Key"] == "test-directory-key"
+        return httpx.Response(status, json=body)
+
+    with httpx.Client(transport=httpx.MockTransport(upstream)) as http:
+        directory = HttpDirectoryClient("http://directory", "test-directory-key", client=http)
+        client.app.dependency_overrides[deps.get_directory] = lambda: directory
+        assert client.get(path).status_code == 403
+        assert client.get(path, headers=headers_for("auth:status")).status_code == 403
+        assert not calls
+        for body in [
+            allowed,
+            banned,
+            {**allowed, "active": False},
+            {**banned, "active": False},
+            {**banned, "expires_at": "2027-01-01T00:00:00Z"},
+        ]:
+            response = client.get(path, headers=headers)
+            assert response.status_code == 200
+            assert response.headers["Cache-Control"] == "no-store"
+            assert response.json() == {**body, "issuer": "misty:local"}
+        for body in [
+            {**banned, "reason": None},
+            {**allowed, "reason": "mining"},
+            {**allowed, "expires_at": "2027-01-01T00:00:00Z"},
+            {**banned, "expires_at": "2027-01-01T00:00:00"},
+            {**banned, "banned": "yes"},
+            {**banned, "reason": "x" * 201},
+            {**allowed, "roles": []},
+            {"active": True},
+        ]:
+            assert client.get(path, headers=headers).status_code == 503
+        for status in (403, 404, 500):
+            body = allowed
+            result = client.get(path, headers=headers)
+            assert result.status_code == 503
+            assert result.headers["Cache-Control"] == "no-store"

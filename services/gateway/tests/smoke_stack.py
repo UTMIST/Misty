@@ -54,7 +54,7 @@ def wait_for(check):
 
 
 def check_website_access(
-    directory, directory_url, gateway_url, bootstrap, website_key, editor_id, issuer
+    directory, directory_url, gateway_url, bootstrap, website_key, compute_key, editor_id, issuer
 ):
     status, admin = http(
         directory_url,
@@ -102,7 +102,30 @@ def check_website_access(
         "--scopes",
         "cms:configure:delegated",
         "recruitment:write:delegated",
+        "compute:write:delegated",
     )
+    compute_path = f"/v1/auth/people/{editor_id}/compute-access"
+    for banned in (True, False):
+        assert http(
+            directory_url,
+            "/compute-access/bans",
+            key=provisioner,
+            method="PATCH",
+            on_behalf_of=admin["id"],
+            payload={"person_id": editor_id, "banned": banned}
+            | ({"reason": "smoke"} if banned else {}),
+        ) == (200, {"changed": True})
+        assert http(gateway_url, compute_path, key=compute_key) == (
+            200,
+            {
+                "issuer": issuer,
+                "active": True,
+                "banned": banned,
+                "reason": "smoke" if banned else None,
+                "expires_at": None,
+            },
+        )
+    assert http(gateway_url, compute_path, key=website_key)[0] == 403
     assert http(
         directory_url,
         "/cms-access/roles/engineering-page/owner",
@@ -283,6 +306,7 @@ def main():
             "people:read",
             "cms:read",
             "recruitment:read",
+            "compute:read",
         )
         assert internal_key.startswith("tt_")
         gateway_url = start(
@@ -375,6 +399,7 @@ def main():
             "--scopes",
             "auth:email",
             "auth:status",
+            "compute:read",
         )
         # A separate private consumer has just sent a Discord-link code. Age the
         # fixture's timestamp to avoid spending a minute in CI, retaining the real
@@ -528,11 +553,12 @@ def main():
             gateway_url,
             bootstrap,
             website_key,
+            compute_key,
             person["id"],
             "misty:staging",
         )
         print(
-            "PASS: CMS and recruitment grants and revocations reach the scoped website lookups",
+            "PASS: CMS and recruitment grants and compute bans reach their scoped lookups",
             flush=True,
         )
         assert (

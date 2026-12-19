@@ -82,7 +82,8 @@ It reads `services/team-tracking/.env`, with exported variables taking precedenc
 uv --directory services/team-tracking --project . run python -m src.cli issue --name discord-bot \
   --scopes people:read people:write people:elevate identifiers:read identifiers:write \
            teams:read teams:write memberships:read memberships:write role_kinds:read \
-           channels:read channels:write cms:read cms:write cms:configure:delegated recruitment:write:delegated
+           channels:read channels:write cms:read cms:write cms:configure:delegated recruitment:write:delegated \
+           compute:read compute:write:delegated
 # Copy the tt_... key into discord-bot/.env as DIRECTORY_API_KEY.
 # Verify the token starts with tt_ — a doc_-prefixed key means the shared venv
 # resolved documentation-system's CLI instead, and team-tracking will reject it.
@@ -274,6 +275,16 @@ and skips them.
   every role. All recipients need an explicit grant, including admins.
   Replies are private. The bot needs the literal `recruitment:write:delegated`
   scope in the [matching environment](../services/team-tracking/docs/DEPLOYMENT.md#recruitment-permissions).
+- `/compute-access ban reason:<why> [user:<@mention> | person:<Misty person ID>] [length:<1, 7 or 30 days>]`
+  (admin) — remove a member's access to UTMIST compute without retiring their
+  Misty account. Leave out `length` to ban until lifted. `/compute-access unban`
+  lifts the ban and `/compute-access status` shows the one in force. Use
+  `person` for a member with no Discord link. Compute admins get that ID from
+  `rain members` on the compute host. Admins can act on members. Acting on an
+  admin or superuser takes a superuser. Replies are private. The compute host
+  applies a change at its next sync, usually within five minutes. The bot needs
+  `compute:read` and the literal `compute:write:delegated` scope in the
+  [matching environment](../services/team-tracking/docs/DEPLOYMENT.md#compute-bans).
 - `/cms-assign-team collection:<collection> team:<team>` (superuser) — register
   a website CMS role or transfer it to another active team. Existing editor
   grants carry over. The bot's directory key requires the literal

@@ -2,7 +2,7 @@ from typing import Annotated, Protocol
 
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, StringConstraints, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 
 class CmsAccess(BaseModel):
@@ -34,6 +34,20 @@ class RecruitmentAccess(BaseModel):
         return self
 
 
+class ComputeAccess(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    active: bool
+    banned: bool
+    reason: Annotated[str, StringConstraints(min_length=1, max_length=200)] | None = None
+    expires_at: Annotated[AwareDatetime, Field(strict=False)] | None = None
+
+    @model_validator(mode="after")
+    def check_ban_details(self) -> "ComputeAccess":
+        if self.banned != (self.reason is not None) or (self.expires_at and not self.banned):
+            raise ValueError("ban details must match the ban")
+        return self
+
+
 class DirectoryUnavailable(Exception):
     """Raised when team-tracking is unreachable or its response is unusable."""
 
@@ -49,4 +63,5 @@ class DirectoryClient(Protocol):
     def list_identifiers(self, person_id: str) -> list[dict]: ...
     def get_recruitment_access(self, person_id: str) -> RecruitmentAccess: ...
     def get_cms_access(self, person_id: str) -> CmsAccess: ...
+    def get_compute_access(self, person_id: str) -> ComputeAccess: ...
     def close(self) -> None: ...
