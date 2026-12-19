@@ -21,6 +21,13 @@ function applyOption(target, o) {
     target.addUserOption((uo) =>
       uo.setName(o.name).setDescription(o.description).setRequired(!!o.required),
     );
+  } else if (o.type === 'integer') {
+    target.addIntegerOption((io) => {
+      io.setName(o.name).setDescription(o.description).setRequired(!!o.required);
+      if (o.minValue !== undefined) io.setMinValue(o.minValue);
+      if (o.maxValue !== undefined) io.setMaxValue(o.maxValue);
+      return io;
+    });
   }
   // extend as needed
 }
