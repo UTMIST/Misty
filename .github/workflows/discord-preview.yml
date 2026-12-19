@@ -55,7 +55,7 @@ jobs:
     # project token scoped only to Railway's dev environment.
     environment: dev
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: staging
           persist-credentials: false
