@@ -10,6 +10,8 @@ import team from './team.js';
 import myTeams from './my-teams.js';
 import doc from './doc.js';
 import channelAccess from './channel-access.js';
+import recruitmentAssignTeam from './recruitment-assign-team.js';
+import recruitmentAccess from './recruitment-access.js';
 import cmsAccess from './cms-access.js';
 import cmsAssignTeam from './cms-assign-team.js';
 import help from './help.js';
@@ -34,6 +36,8 @@ export const commands = new Map([
   [myTeams.name, myTeams],
   [doc.name, doc],
   [channelAccess.name, channelAccess],
+  [recruitmentAssignTeam.name, recruitmentAssignTeam],
+  [recruitmentAccess.name, recruitmentAccess],
   [cmsAccess.name, cmsAccess],
   [cmsAssignTeam.name, cmsAssignTeam],
   [help.name, help],

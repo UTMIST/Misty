@@ -342,7 +342,8 @@ team UUID. An active superuser can assign an owner via the Discord bot, which
 holds the literal `cms:configure:delegated` scope. Owner transfers preserve
 editor grants and serialize with grant writes so managers are checked against
 the current owner. `cms_grants` records editor assignments separately from team
-membership. Active directory admins with current membership on the owning team
+membership. Active superusers can manage grants across all owning teams.
+Active directory admins with current membership on the owning team
 can grant or revoke the matching CMS role. This check trusts the directory's
 membership records, which directory admins can manage across teams, including
 their own memberships. Changes to an admin's directory membership can therefore
@@ -402,3 +403,20 @@ rechecking local changes between provider calls. Run status persists across
 process restarts. Current local grant eligibility is derived from the live
 directory, so it does not depend on successful provider reconciliation.
 See the [membership policy and contract](GITHUB-TEAMS.md#membership-preview-and-managed-writes).
+
+## Recruitment permissions
+
+The website owns hiring department UUIDs. Each UUID is the primary key of a
+`recruitment_roles` row with one owning team. A team can own multiple roles.
+A superuser can transfer ownership without changing recipients. The directory
+serializes transfers with assignments and checks the same current admin,
+membership and superuser rules as CMS. This trusts admins who can change
+directory memberships, including their own. The policy does not check VP titles.
+
+`recruitment_grants` records each grant and soft revocation with the human
+requester and the service actor. One open grant per person and department
+permits posting and review. Membership determines who manages grants. Only
+explicit grants for active people and active owning teams reach the
+[gateway](../../gateway/docs/API.md#website-recruitment-access). Changes to a
+recipient's team membership do not revoke an explicit grant. Review grants
+when moving a department or offboarding someone.

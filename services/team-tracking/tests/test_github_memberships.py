@@ -456,13 +456,16 @@ def test_definitive_member_failure_leaves_other_changes_retryable(store):
 @pytest.mark.parametrize("confirmed_first_write", [False, True])
 def test_addition_loses_eligibility_during_reconciliation(store, reason, confirmed_first_write):
     team = setup_team(store)
+    provider = Provider()
+    sync = GitHubMembershipSync(store, provider)
+    if confirmed_first_write:
+        sync.enable(team.id, sync.preview(team.id).plan, actor="admin")
+        assert sync.reconcile(team.id, actor="runner").run.status == "success"
     add_directory_member(store, team, 13)
     add_directory_member(store, team, 16)
-    provider = Provider()
     if not confirmed_first_write:
         provider.members.pop(11)
-    sync = GitHubMembershipSync(store, provider)
-    sync.enable(team.id, sync.preview(team.id).plan, actor="admin")
+        sync.enable(team.id, sync.preview(team.id).plan, actor="admin")
 
     def revoke_eligibility():
         if reason == "link_not_current":
@@ -470,23 +473,19 @@ def test_addition_loses_eligibility_during_reconciliation(store, reason, confirm
         else:
             provider.unknown_accounts.add(13)
 
-    if not confirmed_first_write:
-        snapshot = provider.snapshot
-        snapshots = 0
+    # Revoke after the initial comparison but before the addition preflight.
+    eligible = provider.eligible
 
-        def revoke_after_observation(mapping):
-            nonlocal snapshots
-            snapshots += 1
-            if snapshots == 2:
-                revoke_eligibility()
-            return snapshot(mapping)
+    def revoke_after_observation(org, member):
+        result = eligible(org, member)
+        if member.github_id == 13:
+            revoke_eligibility()
+        return result
 
-        provider.snapshot = revoke_after_observation
+    provider.eligible = revoke_after_observation
 
     def check_change(action, member):
-        if action == "remove":
-            revoke_eligibility()
-        elif not provider.eligible(123, member):
+        if not provider.eligible(123, member):
             raise GitHubProviderError("organization_membership_required")
 
     provider.fail = check_change
@@ -545,3 +544,28 @@ def check_retry_cursor(store):
 
 def test_retry_cursor_survives_restart(store):
     check_retry_cursor(store)
+
+
+@pytest.mark.parametrize("drift", ["link", "organization"])
+def test_eligibility_changes_during_first_removal_pause_sync(store, drift):
+    team = setup_team(store)
+    add_directory_member(store, team, 13)
+    provider = Provider()
+    sync = GitHubMembershipSync(store, provider)
+    sync.enable(team.id, sync.preview(team.id).plan, actor="admin")
+
+    def revoke_during_removal(action, member):
+        assert action == "remove"
+        if drift == "link":
+            provider.stale_links.add(13)
+        else:
+            provider.unknown_accounts.add(13)
+
+    provider.fail = revoke_during_removal
+    report = sync.reconcile(team.id, actor="runner")
+    assert not report.enabled and report.run.error == "reviewed_plan_changed"
+    assert report.run.status == "partial"
+    provider.members[19] = github_member(19)
+    with pytest.raises(MembershipConflict, match="sync_paused"):
+        GitHubMembershipSync(store, provider).reconcile(team.id, actor="runner")
+    assert provider.calls == [("remove", 11)]

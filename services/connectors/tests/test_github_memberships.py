@@ -285,3 +285,20 @@ def test_installation_mints_org_only_credentials_and_renews(monkeypatch):
     assert provider.eligible(123, 4, "user-4") and len(mints) == 1
     provider.token_expires = now.timestamp() + 59
     assert provider.eligible(123, 4, "user-4") and len(mints) == 2
+
+
+@pytest.mark.parametrize("full", ["members", "pending"])
+def test_full_collection_blocks_add_but_allows_removal(monkeypatch, full):
+    github = GitHub()
+    if full == "pending":
+        github.members.pop(1)
+        github.pending.append({"id": 43, "login": None, "role": "direct_member"})
+    monkeypatch.setattr("src.sources.github_memberships.PAGE_SIZE", 1 if full == "members" else 2)
+    monkeypatch.setattr("src.sources.github_memberships.MAX_PAGES", 2 if full == "members" else 1)
+    provider = make_provider(github.handle)
+    monkeypatch.setattr(provider, "_get_token", lambda **_: "test")
+    snapshot = provider.snapshot(77, organization_id=123)
+    with pytest.raises(GitHubTeamError, match="pagination_limit"):
+        provider.change(77, change(snapshot.revision, 4, "add"))
+    assert github.mutations == []
+    assert provider.change(77, change(snapshot.revision)) == "removed"

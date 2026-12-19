@@ -101,23 +101,46 @@ TT_DATABASE_URL="<team-tracking Neon branch>" \
 | `identifiers:write` | POST / PATCH / DELETE /people/{id}/identifiers[/{provider}] |
 | `channels:read` | GET /channels/{guild_id}/{channel_id}/teams |
 | `channels:write` | PUT / DELETE /channels/{guild_id}/{channel_id}/teams, POST .../teams/append |
+| `recruitment:read` | Read current department grants through the gateway |
+| `recruitment:write:delegated` | Trusted Discord bot attests the manager for role operations |
 | `cms:read` | GET /cms-access/roles, GET /cms-access/people/{person_id} |
 | `cms:write` | PATCH /cms-access/assignments (trusted Discord bot) |
 | `cms:configure:delegated` | Trusted Discord bot attests a linked superuser for CMS owner assignment |
 | `dev:spoof` | Legacy marker with no directory permissions. Refused when `TT_ENV=production`. |
 | `admin` | Wildcard — grants every scope. Use only for trusted operators / migrations. |
 
+### Recruitment permissions
+
+Apply migration **018** before enabling MISTMatch staff access. It starts
+with no owners or grants. Give the gateway directory key `recruitment:read`
+and the Discord bot key `recruitment:write:delegated`. Register the bot commands.
+
+1. Copy the website's `recruitment_departments.id` in the same environment.
+   A superuser runs `/recruitment-assign-team` with that UUID and the owning team.
+   Verify the UUID carefully. Misty has no copy of the website's department catalog.
+2. An active Misty admin on the owning team or a superuser runs
+   `/recruitment-access grant`. Pick the department by team or UUID and select
+   the linked Discord member. The role covers posting and review.
+3. Use `/recruitment-access list` to verify the recipient's Misty person UUID.
+   In `/recruitment-access revoke`, select the department, then the original
+   person by that UUID, even if their Discord link changed.
+   Verify the [gateway response](../../gateway/docs/API.md#website-recruitment-access)
+   before and after revocation. Check an unrelated department
+   stays inaccessible. Audit grants on ownership changes since they carry over.
+
+Downgrading 018 removes role mappings and grant history. Export them first if needed.
+
 ### Provision website CMS roles
 
 Apply directory migration **017**. It starts with an empty role registry and
-grant table. Every CMS role ID maps to one editable website collection or
-global. A Misty superuser can run `/cms-assign-team` in the target environment's
+grant table. The website uses the `analytics` role for its analytics dashboard.
+Other roles map to an editable website collection or global. A Misty superuser can run `/cms-assign-team` in the target environment's
 Discord server, choose a collection, and select its active owning team. The
 same command transfers an existing role to a new team. The new team's eligible
 admins take over grant management and existing editor grants carry over.
 
-Active directory admins with current membership on the owning team grant access
-to editors through Discord after role registration.
+After registration, active superusers can grant or revoke editor access across
+all teams through Discord. Active directory admins can do so for their current teams.
 The bot directory key needs `cms:read`
 for the grant picker, `cms:write` for grants and revocations, and the literal
 `cms:configure:delegated` scope for `/cms-assign-team`. The gateway
@@ -422,7 +445,7 @@ See [the HTTP contract, adoption policy and recovery guide](GITHUB-TEAMS.md).
 
 ## GitHub team membership sync
 
-Apply directory migration **018** before enabling the runner. It adds approval
+Apply directory migration **019** before enabling the runner. It adds approval
 and run status for existing mappings, which remain disabled until approved.
 Use the same direct Postgres connection for the directory API and cron.
 Their shared session advisory lock serializes approval, pause and reconciliation
@@ -471,8 +494,8 @@ wait for it to finish and retry. For a connector credential outage or broad
 incident, also disable the cron or revoke its connector write scope. An
 in-flight GitHub request can still take effect. Inspect the current preview
 after service recovery and renew approval before resuming a paused team. To
-roll back the service, disable the runner first. The `018 → 017` rollback
-(`uv run alembic downgrade 017`) discards membership sync approval and run
+roll back the service, disable the runner first. The `019 → 018` rollback
+(`uv run alembic downgrade 018`) discards membership sync approval and run
 history, so a future upgrade requires fresh review. Local
 eligibility stays tied to active membership and current verified links while
 the runner is paused or the provider is unavailable.

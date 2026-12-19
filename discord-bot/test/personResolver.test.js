@@ -341,3 +341,131 @@ test('team services reuse the resolver for name/email and recheck pinned person 
     /No active/,
   );
 });
+
+function spellingFixture() {
+  const f = fixture();
+  const teama = { id: 'team-id', slug: 'research', label: 'Research', active: true };
+  const teams = [teama];
+  f.setTeam(teama);
+  f.ctx.directory.listTeams = async ({ activeOnly }) => {
+    assert.equal(activeOnly, true);
+    return teams;
+  };
+  f.ctx.directory.listMemberships = async () => [];
+  const add = (team, user = '222') =>
+    f.ctx.toolRegistry.handlers.get('team_add')({ user, team }, f);
+  return { ...f, teams, add };
+}
+
+test('a one-letter team typo prepares a private correction and pins the actual team ID', async () => {
+  for (const typo of ['reserach', 'researh', 'researchh', 'reseorch']) {
+    const f = spellingFixture();
+    const result = await f.add(typo);
+    assert.deepEqual(result.content, { status: 'confirmation_required' });
+    assert.equal(result.action.confirm, true);
+    assert.equal(result.action.publicRead, false);
+    assert.ok(result.action.summary.includes(typo));
+    assert.match(result.action.summary, /Research.*research/);
+    assert.deepEqual(f.effects, []);
+    await result.action.execute();
+    assert.equal(f.effects.length, 1);
+    assert.equal(f.effects[0].teamId, 'team-id');
+    assert.equal(f.effects[0].personId, 'alex-id');
+  }
+});
+
+test('exact slugs take priority, and an unavailable or inactive team never triggers a correction', async () => {
+  for (const mode of ['exact', 'retired', 'offline']) {
+    const f = spellingFixture();
+    f.ctx.directory.listTeams = async () => assert.fail('unexpected spelling lookup');
+    if (mode === 'retired') f.teams[0].active = false;
+    if (mode === 'offline')
+      f.ctx.directory.getTeamBySlug = async () => {
+        throw new DirectoryUnavailable('offline');
+      };
+    const result = await f.add('research');
+    if (mode === 'exact') assert.ok(result.action.confirm);
+    else assert.equal(result.is_error, true);
+    assert.deepEqual(f.effects, []);
+  }
+});
+
+test('a correction expires if a new team could match before confirmation', async () => {
+  const f = spellingFixture();
+  const { action } = await f.add('researh');
+  assert.ok(action?.confirm);
+  f.teams.push({ id: 'other', label: 'Resear', slug: 'resear', active: true });
+  await assert.rejects(action.execute());
+  assert.deepEqual(f.effects, []);
+});
+
+test('ambiguous spelling shows private team choices and withholds all writes in a mixed request', async () => {
+  const f = spellingFixture();
+  f.teams.push({ id: 'other', label: 'Resear', slug: 'resear', active: true });
+  f.ctx.llmClient.chat = async () => ({
+    stop_reason: 'tool_use',
+    usage: { output_tokens: 90 },
+    content_blocks: [
+      { type: 'tool_use', id: 'a', name: 'team_add', input: { team: 'research', user: '222' } },
+      {
+        type: 'tool_use',
+        id: 'b',
+        name: 'team_add',
+        input: { team: 'researh', user: ['222', '333'] },
+      },
+    ],
+  });
+  const { action } = await f.ctx.toolExecutor.run({
+    request: f.request,
+    principal: f.principal,
+    messages: [{ role: 'user', content: 'Add Alex to research and add Alex and Sam to researh.' }],
+  });
+  assert.ok(action && !action.confirm && !action.publicRead);
+  const reply = await action.execute();
+  assert.ok(reply.ephemeral && !reply.publicReply);
+  assert.match(reply.content, /Research/);
+  assert.match(reply.content, /\bResear\b/);
+  assert.match(reply.content, /nothing.*changed/i);
+  assert.doesNotMatch(reply.content, /Alex|Sam|example.org/);
+  assert.deepEqual(f.effects, []);
+});
+
+test('short strings, arbitrary fragments and misspelled people never become corrected member writes', async () => {
+  const f = spellingFixture();
+  f.teams.push({ id: 'short', slug: 'ops', label: 'Ops', active: true });
+  for (const [team, user] of [
+    ['opz', '222'],
+    ['res', '222'],
+    ['research', { name: 'Aelx' }],
+    ['reserach', { email: 'alxe@example.org' }],
+  ]) {
+    const result = await f.add(team, user);
+    assert.ok(!result.action?.confirm);
+    if (result.action) await result.action.execute();
+  }
+  assert.deepEqual(f.effects, []);
+});
+
+test('a spelling suggestion cannot mask a competing literal team or silently retarget a removal', async () => {
+  const f = spellingFixture();
+  f.teams.push({
+    id: 'mentor',
+    label: 'Research Mentorship',
+    slug: 'research_mentorship',
+    active: true,
+  });
+  const ambiguous = await f.add('researc');
+  assert.equal(ambiguous.action.confirm, false);
+  const choices = await ambiguous.action.execute();
+  assert.match(choices.content, /Research Mentorship/);
+  f.teams.pop();
+  f.ctx.directory.listMemberships = async () => [{ id: 'membership' }];
+  const result = await f.ctx.toolRegistry.handlers.get('team_remove')(
+    { team: 'reserach', user: '222' },
+    f,
+  );
+  assert.ok(result.action.confirm);
+  assert.deepEqual(f.effects, []);
+  await result.action.execute();
+  assert.deepEqual(f.effects, ['membership']);
+});

@@ -369,6 +369,18 @@ class GitHubMembershipSync:
                 run.drift -= 1
                 self._confirm_directory(mapping, members)
                 if state.reviewed_fingerprint is not None:
+                    # Apply the same evidence check as recovery after a restart.
+                    current = self._compare(
+                        mapping, members, roster, state.protected_github_ids, deadline
+                    )
+                    _check_time(deadline)
+                    if (
+                        not _confirmed_first_write(mapping, state, members, roster, current)
+                        or self.provider.snapshot(mapping).revision != roster.revision
+                    ):
+                        _pause_sync(state)
+                        raise MembershipConflict("reviewed_plan_changed")
+                    self._confirm_directory(mapping, members)
                     state.reviewed_fingerprint = None
                     state.first_write = None
                     self.storage.save_github_membership_sync(state, actor=actor)

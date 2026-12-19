@@ -13,6 +13,7 @@ from platform_auth.telemetry import active_span, span, trace_headers
 from contracts.directory import DirectoryClient, DirectoryTimeout, DirectoryUnavailable
 from contracts.login import (
     CmsAccessOut,
+    RecruitmentAccessOut,
     EmailConfirmIn,
     EmailConfirmOut,
     EmailStartIn,
@@ -328,3 +329,19 @@ def cms_access(
     _quota(storage, key.name, "status")
     access = directory.get_cms_access(str(person_id))
     return CmsAccessOut(active=access.active, roles=access.roles, issuer=_issuer())
+
+
+@router.get("/people/{person_id}/recruitment-access", response_model=RecruitmentAccessOut)
+def recruitment_access(
+    person_id: UUID,
+    key: AuthedKey = Depends(_login_key("recruitment:read")),
+    storage: StorageAdapter = Depends(get_storage),
+    directory: DirectoryClient = Depends(get_directory),
+) -> RecruitmentAccessOut:
+    _quota(storage, key.name, "status")
+    access = directory.get_recruitment_access(str(person_id))
+    return RecruitmentAccessOut(
+        active=access.active,
+        department_ids=access.department_ids,
+        issuer=_issuer(),
+    )

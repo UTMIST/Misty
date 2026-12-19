@@ -392,7 +392,9 @@ target. A pending invitation's numeric ID identifies the invitation, and its
 optional login and organization invitation role do not establish membership.
 GitHub may return pending from an add, so count that separately from active.
 
-Collections follow at most five 50-row pages each. Provider failures, pagination
+Collections follow at most five 50-row pages each. At 250 members or 250
+pending invitations, additions fail with `pagination_limit` because either
+collection could grow. Removals remain available. Provider failures, pagination
 limits and inconsistent data return errors with no partial roster or successful
 write. A stale revision or target returns 409. A rate limit returns 429.
 Responses and logs omit GitHub bodies, tokens and invitation email addresses.

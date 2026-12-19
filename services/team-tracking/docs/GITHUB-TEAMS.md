@@ -121,7 +121,10 @@ changes before the first confirmed write, reconciliation pauses the team with
 organization membership during an addition's preflight checks. Read a fresh
 preview and enable it again. After the first confirmed write, these member
 failures are recorded and reconciliation continues with the remaining changes.
-Runs with no changes leave the approval in place.
+Before confirming the first write, the runner checks the remaining additions,
+links, organization eligibility and provider roster again. Only the expected
+change may differ from the approved preview. Runs with no changes leave the
+approval in place.
 If the runner stops during its first write, it keeps the approval and the
 expected result of that write. On restart it can retry an unchanged plan or
 continue after confirming that only the expected change occurred. Other changes,

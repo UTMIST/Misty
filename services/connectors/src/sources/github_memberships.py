@@ -266,6 +266,9 @@ class GitHubMembershipsProvider(GitHubTeamsProvider):
             p.login and p.login.lower() == change.login.lower() for p in roster.pending
         ):
             raise GitHubTeamError("stale_roster")
+        # An add may grow either collection. Keep the next snapshot readable.
+        if max(len(roster.members), len(roster.pending)) >= PAGE_SIZE * MAX_PAGES:
+            raise GitHubTeamError("pagination_limit")
         if not self.eligible(
             change.organization_id, change.github_id, change.login, deadline=deadline
         ):

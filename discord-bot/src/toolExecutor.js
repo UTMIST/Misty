@@ -21,7 +21,12 @@
 // call and before publication; the surface checks again at each send boundary.
 // Callback errors fail closed. These callbacks are never sent to the model.
 
-import { ActionBudgetExceeded, combineHelperActions, MAX_HELPER_ACTIONS } from './helperActions.js';
+import {
+  ActionBudgetExceeded,
+  combineHelperActions,
+  MAX_HELPER_ACTIONS,
+  RecruitmentOwnershipConflict,
+} from './helperActions.js';
 import { withSpan, observeModel } from './telemetry.js';
 import { checkOnce } from './helperChecks.js';
 
@@ -347,7 +352,12 @@ export function createToolExecutor({
           let action;
           try {
             action = combineHelperActions(actions);
-          } catch {
+          } catch (error) {
+            if (error instanceof RecruitmentOwnershipConflict)
+              return {
+                outcome: OUTCOME.INCOMPLETE_ACTION,
+                reason: 'recruitment_ownership_conflict',
+              };
             return { outcome: OUTCOME.INCOMPLETE_ACTION, reason: 'duplicate_targets' };
           }
           const execute = action.execute;

@@ -109,7 +109,12 @@ async function execute(intent, { commands, appContext, checks = new Map() }, spa
       options: intent.options ?? {},
       subcommand: intent.subcommand ?? null,
       principal,
-      ctx: { ...appContext, commands: availableCommands, sharedHelp: intent.sharedHelp === true },
+      ctx: {
+        ...appContext,
+        commands: availableCommands,
+        sharedHelp: intent.sharedHelp === true,
+        propagateWriteErrors: intent.requireLinked === true,
+      },
       discordUserId: intent.discordUserId,
       discordHandle: intent.discordHandle,
       discordGuildId: intent.discordGuildId ?? null,
@@ -197,6 +202,7 @@ export async function dispatchAutocomplete(intent, { commands, appContext }) {
   try {
     const suggestions = await option.autocomplete({
       typed: intent.typed ?? '',
+      options: intent.options ?? {},
       principal,
       ctx: appContext,
     });

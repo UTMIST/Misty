@@ -43,6 +43,9 @@ if ('${name}' === 'uv') console.log('tt_fixture_synthetic');
     .map((line) => JSON.parse(line));
   const uv = calls.filter((call) => call.tool === "uv");
   assert.equal(uv.length, 2);
+  const delegate = "recruitment:write:delegated";
+  assert.ok(uv[0].args.includes(delegate));
+  assert.ok(!uv[1].args.includes(delegate));
   for (const call of uv) {
     assert.deepEqual(call.args.slice(0, 8), [
       "--directory",

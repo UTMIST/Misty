@@ -11,6 +11,15 @@ import { ChannelType, PermissionFlagsBits } from 'discord.js';
 /** Bind Discord metadata outside model input. Meetings keep the exact source channel. */
 export function createHelperRequest(message, appContext, botId) {
   const userId = message.author.id;
+  // Bind access changes to the triggering message, never another speaker's history.
+  const content = message.content ?? '';
+  const mentionedUsers = new Set(
+    Array.from(content.matchAll(/<@!?(\d{1,20})>/g), (match) => match[1]),
+  );
+  mentionedUsers.delete(botId);
+  const messageUuids = new Set(
+    content.toLowerCase().match(/\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b/g) ?? [],
+  );
   const guildId = message.guild?.id ?? message.guildId ?? null;
   const sourceChannel = message.channel;
   const parent = sourceChannel.isThread?.() ? sourceChannel.parentId : null;
@@ -36,6 +45,8 @@ export function createHelperRequest(message, appContext, botId) {
   }
   return Object.freeze({
     discordUserId: userId,
+    mentionsUser: (id) => mentionedUsers.has(id),
+    includesUuid: (id) => messageUuids.has(id),
     discordHandle: message.author.username,
     discordGuildId: guildId,
     discordChannelId: parent ?? sourceChannel.id,

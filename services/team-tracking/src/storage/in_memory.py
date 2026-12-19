@@ -6,6 +6,16 @@ import threading
 from datetime import date, datetime, timezone
 from uuid import UUID, uuid4
 
+from contracts.recruitment import (
+    RecruitmentAccess,
+    RecruitmentChange,
+    RecruitmentForbidden,
+    RecruitmentGrant,
+    RecruitmentOwnership,
+    RecruitmentRecipient,
+    RecruitmentRole,
+    RecruitmentTargetMissing,
+)
 from contracts.cms import (
     WEBSITE_CMS_ROLE_IDS,
     CmsAccess,
@@ -96,7 +106,10 @@ class InMemoryStorageAdapter:
         self._memberships: dict[UUID, TeamMembership] = {}
         self._cms_roles: dict[str, CmsRole] = {}
         self._cms_grants: dict[UUID, CmsGrant] = {}
-        self._cms_lock = threading.Lock()
+        self._recruitment_owners: dict[UUID, RecruitmentOwnership] = {}
+        self._recruitment_grants: dict[UUID, RecruitmentGrant] = {}
+        # Publish account, team and membership changes atomically with grant checks.
+        self._website_role_lock = threading.Lock()
         self._api_keys: dict[UUID, ApiKey] = {}
         self._api_key_hashes: dict[UUID, str] = {}
         self._providers: dict[str, Provider] = {pr.id: pr for pr in (seed_providers or [])}
@@ -107,6 +120,138 @@ class InMemoryStorageAdapter:
         self._channel_teams_lock = threading.RLock()
         self._google_groups: dict[UUID, TeamGoogleGroup] = {}
         self._google_group_lock = threading.Lock()
+
+    # --- Recruitment access ---
+
+    def assign_recruitment_owner(
+        self, department_id: UUID, team_slug: str, *, requester_id: UUID, actor: str
+    ) -> bool:
+        with self._website_role_lock:
+            requester = self._people.get(requester_id)
+            if not requester or not requester.active or requester.access_level != "superuser":
+                raise RecruitmentForbidden()
+            team = self.get_team_by_slug(team_slug)
+            if not team or not team.active:
+                raise RecruitmentTargetMissing()
+            current = self._recruitment_owners.get(department_id)
+            if current and current.team_id == team.id:
+                return False
+            now = _now()
+            self._recruitment_owners[department_id] = RecruitmentOwnership(
+                team_id=team.id,
+                created_at=current.created_at if current else now,
+                created_by=current.created_by if current else actor,
+                updated_at=now,
+                updated_by=actor,
+            )
+            return True
+
+    def _can_manage_role(self, requester_id: UUID, team_id: UUID) -> bool:
+        requester = self._people.get(requester_id)
+        if not requester or not requester.active:
+            return False
+        return requester.access_level == "superuser" or (
+            requester.access_level == "admin"
+            and bool(
+                self.list_memberships(team_id=team_id, person_id=requester_id, as_of=_now().date())
+            )
+        )
+
+    def list_manageable_recruitment_roles(
+        self, requester_id: UUID, query: str, *, grant: bool
+    ) -> list[RecruitmentRole]:
+        with self._website_role_lock:
+            options = []
+            for department_id, owner in sorted(self._recruitment_owners.items()):
+                team = self._teams[owner.team_id]
+                if (grant and not team.active) or not self._can_manage_role(requester_id, team.id):
+                    continue
+                if query in team.slug or query in str(department_id):
+                    options.append(
+                        RecruitmentRole(department_id=department_id, team_slug=team.slug)
+                    )
+            return options[:25]
+
+    def list_recruitment_recipients(
+        self, requester_id: UUID, department_id: UUID, query: str
+    ) -> list[RecruitmentRecipient]:
+        with self._website_role_lock:
+            owner = self._recruitment_owners.get(department_id)
+            if not owner or not self._can_manage_role(requester_id, owner.team_id):
+                return []
+            matches = []
+            for grant in self._recruitment_grants.values():
+                if grant.role_id != department_id or grant.revoked_at is not None:
+                    continue
+                person = self._people[grant.person_id]
+                if query in person.display_name.lower() or query in str(person.id):
+                    matches.append(
+                        RecruitmentRecipient(person_id=person.id, display_name=person.display_name)
+                    )
+            return sorted(matches, key=lambda item: item.person_id)[:25]
+
+    def get_recruitment_access(self, person_id: UUID) -> RecruitmentAccess:
+        with self._website_role_lock:
+            person = self._people.get(person_id)
+            if not person or not person.active:
+                return RecruitmentAccess(active=False, department_ids=[])
+            return RecruitmentAccess(
+                active=True,
+                department_ids=sorted(
+                    row.role_id
+                    for row in self._recruitment_grants.values()
+                    if row.person_id == person_id
+                    and row.revoked_at is None
+                    and self._teams[self._recruitment_owners[row.role_id].team_id].active
+                ),
+            )
+
+    def change_recruitment_access(
+        self, change: RecruitmentChange, *, requester_id: UUID, actor: str
+    ) -> bool:
+        with self._website_role_lock:
+            owner = self._recruitment_owners.get(change.department_id)
+            if owner is None:
+                raise RecruitmentTargetMissing()
+            team_id = owner.team_id
+            if not self._can_manage_role(requester_id, team_id):
+                raise RecruitmentForbidden()
+            target = self._people.get(change.person_id)
+            if not target or (
+                change.grant and (not target.active or not self._teams[team_id].active)
+            ):
+                raise RecruitmentTargetMissing()
+            assignment = next(
+                (
+                    row
+                    for row in self._recruitment_grants.values()
+                    if row.person_id == target.id
+                    and row.role_id == change.department_id
+                    and row.revoked_at is None
+                ),
+                None,
+            )
+            if change.grant == (assignment is not None):
+                return False
+            now = _now()
+            if assignment is None:
+                row = RecruitmentGrant(
+                    id=uuid4(),
+                    person_id=target.id,
+                    role_id=change.department_id,
+                    granted_by_person_id=requester_id,
+                    created_at=now,
+                    updated_at=now,
+                    created_by=actor,
+                    updated_by=actor,
+                )
+                self._recruitment_grants[row.id] = row
+            else:
+                assignment.revoked_at = now
+                assignment.revoked_by_person_id = requester_id
+                assignment.updated_at = now
+                assignment.updated_by = actor
+            return True
 
     # --- CMS access ---
 
@@ -131,7 +276,7 @@ class InMemoryStorageAdapter:
     def assign_cms_role_owner(
         self, role_id: WebsiteCmsRoleId, team_slug: str, *, requester_id: UUID, actor: str
     ) -> bool:
-        with self._cms_lock:
+        with self._website_role_lock:
             self._require_cms_superuser(requester_id)
             team = self.get_team_by_slug(team_slug)
             if team is None or not team.active:
@@ -150,9 +295,13 @@ class InMemoryStorageAdapter:
     def list_manageable_cms_roles(
         self, requester_id: UUID, query: str, *, grant: bool
     ) -> list[str]:
-        with self._cms_lock:
+        with self._website_role_lock:
             requester = self._people.get(requester_id)
-            if requester is None or not requester.active or requester.access_level != "admin":
+            if (
+                requester is None
+                or not requester.active
+                or requester.access_level not in ("admin", "superuser")
+            ):
                 return []
             team_ids = {
                 member.team_id
@@ -162,13 +311,13 @@ class InMemoryStorageAdapter:
                 role.id
                 for role in self._cms_roles.values()
                 if role.id in WEBSITE_CMS_ROLE_IDS
-                and role.team_id in team_ids
+                and (requester.access_level == "superuser" or role.team_id in team_ids)
                 and query in role.id
                 and (not grant or self._teams[role.team_id].active)
             )[:25]
 
     def get_cms_access(self, person_id: UUID) -> CmsAccess:
-        with self._cms_lock:
+        with self._website_role_lock:
             person = self._people.get(person_id)
             if person is None or not person.active:
                 return CmsAccess(active=False, roles=[])
@@ -183,20 +332,12 @@ class InMemoryStorageAdapter:
             return CmsAccess(active=True, roles=roles)
 
     def change_cms_access(self, payload: CmsAccessChange, *, grant: bool, actor: str) -> bool:
-        with self._cms_lock:
+        with self._website_role_lock:
             role = self._cms_roles.get(payload.role_id)
             if role is None:
                 raise CmsAccessNotFound("CMS role not found")
-            requester = self._people.get(payload.requester_id)
             active_team = self._teams[role.team_id].active
-            if (
-                requester is None
-                or not requester.active
-                or requester.access_level != "admin"
-                or not self.list_memberships(
-                    team_id=role.team_id, person_id=requester.id, as_of=_now().date()
-                )
-            ):
+            if not self._can_manage_role(payload.requester_id, role.team_id):
                 raise CmsAccessForbidden("requester cannot manage this CMS role")
             person = self._people.get(payload.person_id)
             if person is None or (grant and (not person.active or not active_team)):
@@ -219,7 +360,7 @@ class InMemoryStorageAdapter:
                     id=uuid4(),
                     person_id=person.id,
                     role_id=role.id,
-                    granted_by_person_id=requester.id,
+                    granted_by_person_id=payload.requester_id,
                     created_at=now,
                     updated_at=now,
                     created_by=actor,
@@ -228,7 +369,7 @@ class InMemoryStorageAdapter:
                 self._cms_grants[row.id] = row
             else:
                 assignment.revoked_at = now
-                assignment.revoked_by_person_id = requester.id
+                assignment.revoked_by_person_id = payload.requester_id
                 assignment.updated_at = now
                 assignment.updated_by = actor
             return True
@@ -314,7 +455,8 @@ class InMemoryStorageAdapter:
         data["updated_at"] = _now()
         data["updated_by"] = actor
         updated = Person(**data)
-        self._people[person_id] = updated
+        with self._website_role_lock:
+            self._people[person_id] = updated
         return updated
 
     # --- Teams ---
@@ -337,7 +479,8 @@ class InMemoryStorageAdapter:
             created_by=actor,
             updated_by=actor,
         )
-        self._teams[t.id] = t
+        with self._website_role_lock:
+            self._teams[t.id] = t
         return t
 
     def get_team(self, team_id: UUID) -> Team | None:
@@ -369,7 +512,8 @@ class InMemoryStorageAdapter:
             data["updated_at"] = _now()
             data["updated_by"] = actor
             updated = Team(**data)
-            self._teams[team_id] = updated
+            with self._website_role_lock:
+                self._teams[team_id] = updated
             if not updated.active:
                 self.deactivate_github_mapping(team_id, actor=actor)
             return updated
@@ -417,7 +561,8 @@ class InMemoryStorageAdapter:
             created_by=actor,
             updated_by=actor,
         )
-        self._memberships[m.id] = m
+        with self._website_role_lock:
+            self._memberships[m.id] = m
         return m
 
     def get_membership(self, membership_id: UUID) -> TeamMembership | None:
@@ -481,7 +626,8 @@ class InMemoryStorageAdapter:
                 raise ValueError(
                     "membership overlaps an existing active membership for this person and team"
                 )
-        self._memberships[membership_id] = updated
+        with self._website_role_lock:
+            self._memberships[membership_id] = updated
         return updated
 
     def end_membership(
