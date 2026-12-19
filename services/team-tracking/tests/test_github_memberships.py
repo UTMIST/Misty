@@ -739,3 +739,42 @@ def test_rate_limit_stops_pass_before_second_team(store, monkeypatch):
     assert len(requests) == 1
     assert store.get_github_membership_sync(queued[0]).run.error == "rate_limited"
     assert store.get_github_membership_sync(queued[1]).last_attempt_at is None
+
+
+@pytest.mark.parametrize("after_dispatch", [False, True])
+@pytest.mark.parametrize("drift", [False, True])
+def test_completed_evidence_at_deadline(store, monkeypatch, after_dispatch, drift):
+    team = setup_team(store)
+    add_directory_member(store, team, 13)
+    provider = Provider()
+    sync = GitHubMembershipSync(store, provider)
+    sync.enable(team.id, sync.preview(team.id).plan, actor="admin")
+    now = 0
+    monkeypatch.setattr(github_memberships, "monotonic", lambda: now)
+    eligible = provider.eligible
+    snapshot = provider.snapshot
+
+    def slow_eligibility(org, member):
+        nonlocal now
+        if bool(provider.calls) == after_dispatch:
+            now = github_memberships.TEAM_BUDGET_SECONDS
+            return not drift
+        return eligible(org, member)
+
+    def bounded_snapshot(mapping):
+        assert now < github_memberships.TEAM_BUDGET_SECONDS
+        return snapshot(mapping)
+
+    provider.eligible = slow_eligibility
+    provider.snapshot = bounded_snapshot
+    report = sync.reconcile(team.id, actor="runner")
+    assert provider.calls == ([("remove", 11)] if after_dispatch else [])
+    assert report.enabled == (not drift)
+    if drift:
+        assert report.run.error == "reviewed_plan_changed"
+        provider.eligible = eligible
+        with pytest.raises(MembershipConflict, match="sync_paused"):
+            sync.reconcile(team.id, actor="runner")
+    else:
+        assert report.run.error == "time_budget_exhausted"
+        assert report.reviewed_fingerprint

@@ -269,6 +269,15 @@ class GitHubMembershipSync:
                 state.last_success_at = _utcnow()
             return save(state)
 
+    def _confirm_review(self, mapping, state, roster, matches, deadline):
+        # Completed evidence invalidates approval even if the last read ran overtime.
+        if matches:
+            _check_time(deadline)
+            matches = self.provider.snapshot(mapping).revision == roster.revision
+        if not matches:
+            _pause_sync(state)
+            raise MembershipConflict("reviewed_plan_changed")
+
     def _reconcile(self, mapping, state, deadline, save):
         run = state.run
         confirmed = 0
@@ -280,19 +289,13 @@ class GitHubMembershipSync:
             run.pending = len(preview.pending)
             run.unresolved = len(preview.unresolved)
             if state.reviewed_fingerprint is not None:
-                _check_time(deadline)
                 matches_review = (
                     _plan(mapping, state, roster, members, preview, 0) == state.reviewed_fingerprint
                 )
                 recovered = not matches_review and _confirmed_first_write(
                     mapping, state, members, roster, preview
                 )
-                if (
-                    not (matches_review or recovered)
-                    or self.provider.snapshot(mapping).revision != roster.revision
-                ):
-                    _pause_sync(state)
-                    raise MembershipConflict("reviewed_plan_changed")
+                self._confirm_review(mapping, state, roster, matches_review or recovered, deadline)
                 self._confirm_directory(mapping, members)
                 if recovered:
                     state.reviewed_fingerprint = None
@@ -382,13 +385,8 @@ class GitHubMembershipSync:
                     current = self._compare(
                         mapping, members, roster, state.protected_github_ids, deadline
                     )
-                    _check_time(deadline)
-                    if (
-                        not _confirmed_first_write(mapping, state, members, roster, current)
-                        or self.provider.snapshot(mapping).revision != roster.revision
-                    ):
-                        _pause_sync(state)
-                        raise MembershipConflict("reviewed_plan_changed")
+                    matches = _confirmed_first_write(mapping, state, members, roster, current)
+                    self._confirm_review(mapping, state, roster, matches, deadline)
                     self._confirm_directory(mapping, members)
                     state.reviewed_fingerprint = None
                     state.first_write = None
