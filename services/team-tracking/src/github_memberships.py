@@ -318,27 +318,19 @@ class GitHubMembershipSync:
                 state.retry_cursor = MembershipRetryCursor(
                     action=action, github_id=member.github_id
                 )
-                if action == "add" and not self.provider.linked(members_by_id[member.github_id]):
-                    run.failures.append(
-                        MembershipFailure(
-                            github_id=member.github_id, action=action, code="link_not_current"
-                        )
-                    )
-                    if state.reviewed_fingerprint is not None:
-                        _pause_sync(state)
-                        raise MembershipConflict("reviewed_plan_changed")
-                    lock.save(state)
-                    continue
                 if state.reviewed_fingerprint is not None:
                     state.first_write = _first_write(
                         mapping, state, members, roster, preview, action, member
                     )
                 try:
-                    self._confirm_directory(mapping, members)
                     _check_time(deadline)
-                    # The intent upsert can block while membership or mapping state changes.
                     lock.save(state)
                     _check_time(deadline)
+                    # A relink can start during the upsert without changing the directory row.
+                    if action == "add" and not self.provider.linked(
+                        members_by_id[member.github_id]
+                    ):
+                        raise GitHubProviderError("link_not_current")
                     self._confirm_directory(mapping, members)
                     lock.check_session()
                     _check_time(deadline)
@@ -353,7 +345,11 @@ class GitHubMembershipSync:
                     )
                     if not definitive:
                         raise
-                    if code in ("organization_membership_required", "organization_owner"):
+                    if code in (
+                        "link_not_current",
+                        "organization_membership_required",
+                        "organization_owner",
+                    ):
                         if state.reviewed_fingerprint is not None:
                             _pause_sync(state)
                             raise MembershipConflict("reviewed_plan_changed") from error

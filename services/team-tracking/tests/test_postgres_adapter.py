@@ -1165,31 +1165,55 @@ def test_github_membership_disconnect_preserves_pause(adapter, clean_db, stage):
     assert provider.calls == ([("remove", 11)] if stage == "after_dispatch" else [])
 
 
-def test_github_membership_ends_during_intent_save(adapter, clean_db):
+@pytest.mark.parametrize("change", ["membership_ended", "pending_relink"])
+@pytest.mark.parametrize("first_write", [True, False])
+def test_github_membership_changes_during_intent_save(adapter, clean_db, change, first_write):
     from time import monotonic, sleep
+
+    import httpx
 
     from test_github_memberships import Provider, add_directory_member, setup_team
     from src.github_memberships import GitHubMembershipSync
+    from src.providers.github_teams import HttpGitHubMembershipsClient
 
     team = setup_team(adapter)
-    _, membership = add_directory_member(adapter, team, 13)
     provider = Provider()
-    provider.members.pop(11)
     sync = GitHubMembershipSync(adapter, provider)
-    sync.enable(team.id, sync.preview(team.id).plan, actor="admin")
+    if not first_write:
+        sync.enable(team.id, sync.preview(team.id).plan, actor="admin")
+        assert sync.reconcile(team.id, actor="runner").run.status == "success"
+        provider.calls.clear()
+    person, membership = add_directory_member(adapter, team, 13)
+    if first_write:
+        provider.members.pop(11)
+        sync.enable(team.id, sync.preview(team.id).plan, actor="admin")
+
+    identity = adapter.get_verified_github(person.id)
+    status = {
+        "status": "linked",
+        "github_id": identity.github_id,
+        "login": identity.login,
+        "generation": str(identity.generation),
+    }
+
+    def handle(request):
+        assert request.url.path == "/github/oauth/status"
+        return httpx.Response(200, json=status)
+
+    provider.linked = HttpGitHubMembershipsClient(
+        url="https://connector.example",
+        key="fake",
+        client=httpx.Client(transport=httpx.MockTransport(handle)),
+    ).linked
     preflight = threading.Event()
     locked = threading.Event()
-    checks = 0
 
-    def linked(member):
-        nonlocal checks
-        checks += 1
-        if checks == 2:  # The final link check before saving the first addition.
-            preflight.set()
-            assert locked.wait(10)
+    def eligible(org, member):
+        preflight.set()
+        assert locked.wait(10)
         return True
 
-    provider.linked = linked
+    provider.eligible = eligible
     with ThreadPoolExecutor(max_workers=1) as pool:
         run = pool.submit(sync.reconcile, team.id, actor="runner")
         assert preflight.wait(10)
@@ -1208,12 +1232,19 @@ def test_github_membership_ends_during_intent_save(adapter, clean_db):
             ):
                 assert monotonic() < deadline, "intent save never blocked"
                 sleep(0.01)
-            adapter.end_membership(membership.id, membership.started_at, actor="admin")
+            if change == "membership_ended":
+                adapter.end_membership(membership.id, membership.started_at, actor="admin")
+            else:
+                status = {"status": "awaiting_confirmation"}
         report = run.result(timeout=10)
 
     assert provider.calls == []
-    assert report.run.error == "reviewed_plan_changed"
-    assert not adapter.get_github_membership_sync(team.id).enabled
+    assert report.run.status == "partial"
+    expected = "directory_changed" if change == "membership_ended" else "link_not_current"
+    assert [f.code for f in report.run.failures] == [expected]
+    if first_write:
+        assert report.run.error == "reviewed_plan_changed"
+    assert adapter.get_github_membership_sync(team.id).enabled == (not first_write)
 
 
 @pytest.mark.parametrize("failure", ["rate_limited", "time_budget_exhausted"])

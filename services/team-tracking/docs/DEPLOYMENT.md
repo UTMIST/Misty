@@ -450,8 +450,9 @@ and run status for existing mappings, which remain disabled until approved.
 Use the same direct Postgres connection for the directory API and cron.
 Their shared session advisory lock serializes approval, pause and reconciliation
 per team across processes. Each checkpoint commits on the lock-owning session,
-including the intent for each GitHub write. After that commit the runner rechecks
-the mapping, directory roster, lock session and deadline before dispatch. If the session
+including the intent for each GitHub write. After that commit the runner verifies
+the live OAuth link for additions, then rechecks the mapping, directory roster,
+lock session and deadline before dispatch. If the session
 disconnects, the runner reports `sync_lock_lost` and stops processing the team.
 Check the current approval and GitHub roster before retrying because an in-flight
 request can still finish. The lock releases when the database connection
