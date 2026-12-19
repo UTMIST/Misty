@@ -1,0 +1,26 @@
+version: 2
+updates:
+  # Use the repository's default branch (staging) for review and CI.
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    allow:
+      - dependency-name: actions/checkout
+      - dependency-name: actions/setup-node
+      - dependency-name: actions/create-github-app-token
+      - dependency-name: astral-sh/setup-uv
+
+  - package-ecosystem: docker
+    directories:
+      - "/services/*"
+    schedule:
+      interval: weekly
+    allow:
+      # Docker dependency names omit the registry host.
+      - dependency-name: astral-sh/uv
+    groups:
+      uv:
+        group-by: dependency-name
+        patterns:
+          - astral-sh/uv

@@ -559,6 +559,16 @@ for queue settings and failure handling.
 
 ## Continuous integration
 
+The release workflows pin actions to commit SHAs. Python jobs pin
+[`setup-uv`](https://github.com/astral-sh/setup-uv/blob/main/docs/advanced-version-configuration.md)
+and use `latest-known` to select the newest uv release with checksums bundled
+in that commit. Each service Dockerfile pins the uv image by digest in a named
+`FROM` stage so Dependabot can track it.
+
+[Dependabot](../.github/dependabot.yml) checks the selected actions and uv
+images weekly. Review the upstream release and the new commit or image digest
+before merging an update into `staging`. The CI and Docker pins update separately.
+
 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) defines the current jobs:
 
 - **`python-test`** — team-tracking, Postgres 16 service container, applies migrations, runs the full pytest suite

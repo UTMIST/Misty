@@ -3,9 +3,11 @@ FROM debian:bookworm-slim AS vocabulary-words
 RUN apt-get update && apt-get install -y --no-install-recommends \
     wamerican-large=2020.12.07-2 wbritish-large=2020.12.07-2 wcanadian-large=2020.12.07-2
 
+FROM ghcr.io/astral-sh/uv:0.13.16@sha256:492bbd8e3e2c99944a4c1d7b27710e89394d969552b744997797029223094c09 AS uv
+
 FROM python:3.11-slim
 
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+COPY --from=uv /uv /usr/local/bin/uv
 
 COPY --from=vocabulary-words /usr/share/dict/*-english-large /usr/share/dict/
 COPY --from=vocabulary-words /usr/share/doc/wamerican-large/copyright /usr/share/doc/scowl/copyright
