@@ -1248,8 +1248,9 @@ def test_github_membership_changes_during_intent_save(adapter, clean_db, change,
 
 
 @pytest.mark.parametrize("failure", ["rate_limited", "time_budget_exhausted"])
-@pytest.mark.parametrize("loss", ["confirmation", "recovery", None])
-def test_partial_first_write_confirmation(adapter, monkeypatch, failure, loss):
+@pytest.mark.parametrize("phase", ["initial", "confirmation", "recovery"])
+@pytest.mark.parametrize("loss", [True, False])
+def test_partial_first_write_confirmation(adapter, monkeypatch, failure, phase, loss):
     from test_github_memberships import check_partial_first_write_confirmation
 
-    check_partial_first_write_confirmation(adapter, monkeypatch, failure, loss)
+    check_partial_first_write_confirmation(adapter, monkeypatch, failure, phase, loss)

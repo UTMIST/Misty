@@ -780,38 +780,42 @@ def test_completed_evidence_at_deadline(store, monkeypatch, after_dispatch, drif
         assert report.reviewed_fingerprint
 
 
-def check_partial_first_write_confirmation(store, monkeypatch, failure, loss):
+def check_partial_first_write_confirmation(store, monkeypatch, failure, phase, loss):
     team = setup_team(store)
     for github_id in (13, 16):
         add_directory_member(store, team, github_id)
     provider = Provider()
     sync = GitHubMembershipSync(store, provider)
     sync.enable(team.id, sync.preview(team.id).plan, actor="admin")
+    enabled = store.get_github_membership_sync(team.id)
+    assert sorted(enabled.approved_add_ids) == [13, 16]
+    assert "approved_add_ids" not in enabled.model_dump()
     now = 0
     monkeypatch.setattr(github_memberships, "monotonic", lambda: now)
     eligible = provider.eligible
     checks = []
-    phase = "confirmation"
+    initial = phase == "initial"
+    recovering = False
 
     def interrupted(org, member):
         nonlocal now
-        if not provider.calls:
+        if not initial and not provider.calls:
             return eligible(org, member)
         checks.append(member.github_id)
         if len(checks) == 2:
             raise GitHubProviderError("rate_limited")
         if failure == "time_budget_exhausted":
             now += github_memberships.TEAM_BUDGET_SECONDS
-        return loss != phase
+        return not loss or (phase == "recovery" and not recovering)
 
     provider.eligible = interrupted
     report = sync.reconcile(team.id, actor="runner")
-    assert provider.calls == [("remove", 11)]
-    assert report.run.status == "partial"
+    assert provider.calls == ([] if initial else [("remove", 11)])
+    assert report.run.status == ("failed" if initial else "partial")
     restarted = GitHubMembershipSync(store, provider)
-    if loss == "recovery":
+    if phase == "recovery":
         assert report.enabled and report.run.error == failure
-        phase = "recovery"
+        recovering = True
         checks.clear()
         report = restarted.reconcile(team.id, actor="runner")
     provider.eligible = eligible
@@ -821,15 +825,19 @@ def check_partial_first_write_confirmation(store, monkeypatch, failure, loss):
         assert not report.enabled and report.first_write is None
         with pytest.raises(MembershipConflict, match="sync_paused"):
             restarted.reconcile(team.id, actor="runner")
-        assert provider.calls == [("remove", 11)]
+        assert provider.calls == ([] if initial else [("remove", 11)])
     else:
         assert report.run.error == failure
-        assert report.enabled and report.first_write and report.reviewed_fingerprint
+        assert report.enabled and report.reviewed_fingerprint
+        assert report.approved_add_ids == enabled.approved_add_ids
+        assert (report.first_write is None) == initial
         assert restarted.reconcile(team.id, actor="runner").run.status == "success"
         assert provider.calls == [("remove", 11), ("add", 13), ("add", 16)]
+    assert store.get_github_membership_sync(team.id).approved_add_ids == []
 
 
 @pytest.mark.parametrize("failure", ["rate_limited", "time_budget_exhausted"])
-@pytest.mark.parametrize("loss", ["confirmation", "recovery", None])
-def test_partial_first_write_confirmation(store, monkeypatch, failure, loss):
-    check_partial_first_write_confirmation(store, monkeypatch, failure, loss)
+@pytest.mark.parametrize("phase", ["initial", "confirmation", "recovery"])
+@pytest.mark.parametrize("loss", [True, False])
+def test_partial_first_write_confirmation(store, monkeypatch, failure, phase, loss):
+    check_partial_first_write_confirmation(store, monkeypatch, failure, phase, loss)

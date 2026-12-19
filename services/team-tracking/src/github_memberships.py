@@ -61,11 +61,16 @@ def _check_plan_age(issued_at):
         raise MembershipConflict("stale_plan")
 
 
+def _clear_review(state):
+    state.reviewed_fingerprint = None
+    state.approved_add_ids = []
+    state.first_write = None
+
+
 def _pause_sync(state):
     state.enabled = False
     state.version += 1
-    state.reviewed_fingerprint = None
-    state.first_write = None
+    _clear_review(state)
     state.retry_cursor = None
 
 
@@ -93,9 +98,11 @@ class GitHubMembershipSync:
         if current.version != mapping.version or self._roster(mapping.team_id) != members:
             raise MembershipConflict("directory_changed")
 
-    def _compare(self, mapping, members, roster, protected_github_ids, deadline, attempt=None):
+    def _compare(
+        self, mapping, members, roster, protected_github_ids, deadline, approved_add_ids=()
+    ):
         # A later unavailable check must not erase a definitive loss of eligibility.
-        approved_adds = set(attempt.approved_add_ids) if attempt else set()
+        approved_adds = set(approved_add_ids)
         desired = {}
         unresolved_ids = set()
         protected_ids = set(protected_github_ids)
@@ -168,11 +175,13 @@ class GitHubMembershipSync:
             )
         return preview
 
-    def _observe(self, mapping, protected_github_ids, deadline, attempt=None):
+    def _observe(self, mapping, protected_github_ids, deadline, approved_add_ids=()):
         _check_time(deadline)
         members = self._roster(mapping.team_id)
         roster = self.provider.snapshot(mapping)
-        preview = self._compare(mapping, members, roster, protected_github_ids, deadline, attempt)
+        preview = self._compare(
+            mapping, members, roster, protected_github_ids, deadline, approved_add_ids
+        )
         self._confirm_directory(mapping, members)
         return members, roster, preview
 
@@ -221,6 +230,7 @@ class GitHubMembershipSync:
             state.enabled = True
             state.version += 1
             state.protected_github_ids = preview.protected_github_ids
+            state.approved_add_ids = [row.github_id for row in preview.adds]
             state.reviewed_fingerprint = _plan(mapping, state, roster, members, preview, 0)
             return lock.save(state)
 
@@ -289,7 +299,7 @@ class GitHubMembershipSync:
         confirmed = 0
         try:
             members, roster, preview = self._observe(
-                mapping, state.protected_github_ids, deadline, state.first_write
+                mapping, state.protected_github_ids, deadline, state.approved_add_ids
             )
             changes = [("remove", member) for member in preview.removals]
             changes.extend(("add", member) for member in preview.adds)
@@ -306,8 +316,7 @@ class GitHubMembershipSync:
                 self._confirm_review(mapping, state, roster, matches_review or recovered, deadline)
                 self._confirm_directory(mapping, members)
                 if recovered:
-                    state.reviewed_fingerprint = None
-                    state.first_write = None
+                    _clear_review(state)
                     lock.save(state)
             attempt = state.first_write
             changes = _ordered_changes(changes, state.retry_cursor, attempt)
@@ -395,13 +404,12 @@ class GitHubMembershipSync:
                         roster,
                         state.protected_github_ids,
                         deadline,
-                        state.first_write,
+                        state.approved_add_ids,
                     )
                     matches = _confirmed_first_write(mapping, state, members, roster, current)
                     self._confirm_review(mapping, state, roster, matches, deadline)
                     self._confirm_directory(mapping, members)
-                    state.reviewed_fingerprint = None
-                    state.first_write = None
+                    _clear_review(state)
                     lock.save(state)
             run.status = "partial" if run.drift or run.failures else "success"
         except (GitHubProviderError, MembershipConflict) as error:
@@ -485,7 +493,6 @@ def _first_write(mapping, state, members, roster, preview, action, member):
     return FirstMembershipWrite(
         action=action,
         member=member,
-        approved_add_ids=[row.github_id for row in preview.adds],
         expected_fingerprint=_recovery_fingerprint(
             mapping,
             state,

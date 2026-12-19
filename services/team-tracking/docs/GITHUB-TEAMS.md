@@ -126,13 +126,16 @@ Before confirming the first write, the runner checks the remaining additions,
 links, organization eligibility and provider roster again. Only the expected
 change may differ from the approved preview. Runs with no changes leave the
 approval in place.
-If the runner stops during its first write, it keeps the approval, the approved
-addition IDs and the expected result of that write. During confirmation and
-recovery, a definitive loss of link or organization eligibility for an approved
-addition pauses the team immediately. A timeout or rate limit alone keeps the
-approval for the next pass. On restart it can retry an unchanged plan or
-continue after confirming that only the expected change occurred. Other changes,
-including a GitHub team rename, pause the team for a new review. A definitive
+
+Enablement stores the approved addition IDs until the first confirmed write
+or a pause. From the initial observation through confirmation and recovery,
+a definitive loss of link or organization eligibility for an approved addition
+pauses the team immediately. If the runner stops during its first write,
+it retains the expected result alongside the approval. A timeout or rate limit
+alone keeps the approval for the next pass. On restart the runner can retry
+an unchanged plan or continue after confirming that only the expected change
+occurred. Other changes, including a GitHub team rename, pause the team for
+a new review. A definitive
 `stale_roster` or `directory_changed` conflict during preflight or confirmation
 also triggers this pause. Reversing an observed change does not lift it.
 

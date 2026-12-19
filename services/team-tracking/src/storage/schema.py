@@ -296,6 +296,7 @@ team_github_membership_sync = Table(
     Column("enabled", Boolean, nullable=False),
     Column("version", Integer, nullable=False),
     Column("reviewed_fingerprint", Text),
+    Column("approved_add_ids", JSONB, nullable=False, server_default=text("'[]'::jsonb")),
     Column("first_write", JSONB),
     Column("retry_cursor", JSONB),
     Column("protected_github_ids", JSONB, nullable=False, server_default=text("'[]'::jsonb")),

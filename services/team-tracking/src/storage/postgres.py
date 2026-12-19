@@ -1358,6 +1358,7 @@ class PostgresStorageAdapter:
         values = state.model_dump(exclude={"team_id", "updated_by"})
         values["updated_by"] = actor
         values["reviewed_fingerprint"] = state.reviewed_fingerprint
+        values["approved_add_ids"] = state.approved_add_ids
         values["first_write"] = state.first_write.model_dump() if state.first_write else None
         values["retry_cursor"] = state.retry_cursor.model_dump() if state.retry_cursor else None
         stmt = pg_insert(table).values(team_id=state.team_id, **values)

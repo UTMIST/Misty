@@ -447,6 +447,9 @@ See [the HTTP contract, adoption policy and recovery guide](GITHUB-TEAMS.md).
 
 Apply directory migration **019** before enabling the runner. It adds approval
 and run status for existing mappings, which remain disabled until approved.
+Disposable preview databases that ran an earlier draft of 019 without
+`approved_add_ids` need a fresh 019 migration. Disable the runner and follow
+the rollback procedure below before reapplying 019 and reviewing teams again.
 Use the same direct Postgres connection for the directory API and cron.
 Their shared session advisory lock serializes approval, pause and reconciliation
 per team across processes. Each checkpoint commits on the lock-owning session,

@@ -97,8 +97,6 @@ class FirstMembershipWrite(BaseModel):
     action: Literal["add", "remove"]
     member: GitHubMember
     expected_fingerprint: str
-    # Older in-flight attempts have only the complete recovery fingerprint.
-    approved_add_ids: list[GitHubAccountId] = Field(default_factory=list)
 
 
 class MembershipRetryCursor(BaseModel):
@@ -112,6 +110,7 @@ class MembershipSyncState(BaseModel):
     version: int = 0
     protected_github_ids: list[GitHubAccountId] = Field(default_factory=list)
     reviewed_fingerprint: str | None = Field(default=None, exclude=True)
+    approved_add_ids: list[GitHubAccountId] = Field(default_factory=list, exclude=True)
     first_write: FirstMembershipWrite | None = Field(default=None, exclude=True)
     retry_cursor: MembershipRetryCursor | None = Field(default=None, exclude=True)
     last_attempt_at: datetime | None = None

@@ -27,6 +27,9 @@ def upgrade():
         sa.Column("enabled", sa.Boolean(), nullable=False),
         sa.Column("version", sa.Integer(), nullable=False),
         sa.Column("reviewed_fingerprint", sa.Text()),
+        sa.Column(
+            "approved_add_ids", JSONB(), nullable=False, server_default=sa.text("'[]'::jsonb")
+        ),
         sa.Column("first_write", JSONB()),
         sa.Column("retry_cursor", JSONB()),
         sa.Column(
