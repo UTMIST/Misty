@@ -239,7 +239,7 @@ read-only permissions and never creates tags, releases or deployments.
 - Ordinary staging work can retain a released version until release prep, so
   publishing a tag does not block every subsequent feature PR.
 
-Run from the repository root, with Node 22 and a full checkout:
+Use Node 24 or newer and run these commands from the root of a full checkout.
 
 ```bash
 git fetch origin --tags
