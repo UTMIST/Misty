@@ -1,6 +1,6 @@
 from contracts.github_identity import VerifiedGitHubIdentity
 from contracts.github import GitHubTeamMapping
-from contracts.github_memberships import DirectoryMember, MembershipSyncState
+from contracts.github_memberships import DirectoryMember, MembershipLock, MembershipSyncState
 from contextlib import contextmanager
 import threading
 from datetime import date, datetime, timezone
@@ -987,7 +987,8 @@ class InMemoryStorageAdapter:
             return saved.model_copy(deep=True)
 
         try:
-            yield save
+            # The process-local lock cannot disconnect.
+            yield MembershipLock(save, lambda: None)
         finally:
             lock.release()
 

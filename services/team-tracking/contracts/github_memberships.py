@@ -1,5 +1,6 @@
+from collections.abc import Callable
 from datetime import datetime
-from typing import Annotated, Literal, Protocol
+from typing import Annotated, Literal, NamedTuple, Protocol
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -115,6 +116,11 @@ class MembershipSyncState(BaseModel):
     last_success_at: datetime | None = None
     run: MembershipRun | None = None
     updated_by: str | None = None
+
+
+class MembershipLock(NamedTuple):
+    save: Callable[[MembershipSyncState], MembershipSyncState]
+    check_session: Callable[[], None]
 
 
 class MembershipAuthorization(BaseModel):

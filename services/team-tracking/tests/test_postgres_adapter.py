@@ -1119,8 +1119,8 @@ def test_github_membership_first_write_conflict_and_restore(adapter, conflict):
     check_first_write_conflict_and_restore(adapter, conflict)
 
 
-@pytest.mark.parametrize("after_dispatch", [False, True])
-def test_github_membership_disconnect_preserves_pause(adapter, clean_db, after_dispatch):
+@pytest.mark.parametrize("stage", ["observation", "after_save", "after_dispatch"])
+def test_github_membership_disconnect_preserves_pause(adapter, clean_db, stage):
     from test_github_memberships import Provider, add_directory_member, setup_team
     from src.github_memberships import GitHubMembershipSync, MembershipConflict
 
@@ -1129,11 +1129,17 @@ def test_github_membership_disconnect_preserves_pause(adapter, clean_db, after_d
     provider = Provider()
     sync = GitHubMembershipSync(adapter, provider)
     enabled = sync.enable(team.id, sync.preview(team.id).plan, actor="admin")
-    snapshot = provider.snapshot
+    target, method = (sync, "_roster") if stage == "after_save" else (provider, "snapshot")
+    read = getattr(target, method)
 
-    def interrupt(mapping):
-        if bool(provider.calls) == after_dispatch:
-            provider.snapshot = snapshot
+    def interrupt(arg):
+        result = read(arg)
+        if stage == "after_save":
+            ready = adapter.get_github_membership_sync(team.id).first_write is not None
+        else:
+            ready = bool(provider.calls) == (stage == "after_dispatch")
+        if ready:
+            setattr(target, method, read)
             # Target only the advisory lock for this test's randomly generated team.
             with clean_db.connect() as conn:
                 assert conn.scalar(
@@ -1148,12 +1154,63 @@ def test_github_membership_disconnect_preserves_pause(adapter, clean_db, after_d
                     {"name": f"github-memberships:{team.id}"},
                 )
             assert not sync.pause(team.id, actor="operator").enabled
-        return snapshot(mapping)
+        return result
 
-    provider.snapshot = interrupt
+    setattr(target, method, interrupt)
     with pytest.raises(MembershipConflict, match="sync_lock_lost"):
         sync.reconcile(team.id, actor="runner")
     state = adapter.get_github_membership_sync(team.id)
     assert not state.enabled and state.version == enabled.version + 1
     assert state.updated_by == "operator"
-    assert provider.calls == ([("remove", 11)] if after_dispatch else [])
+    assert provider.calls == ([("remove", 11)] if stage == "after_dispatch" else [])
+
+
+def test_github_membership_ends_during_intent_save(adapter, clean_db):
+    from time import monotonic, sleep
+
+    from test_github_memberships import Provider, add_directory_member, setup_team
+    from src.github_memberships import GitHubMembershipSync
+
+    team = setup_team(adapter)
+    _, membership = add_directory_member(adapter, team, 13)
+    provider = Provider()
+    provider.members.pop(11)
+    sync = GitHubMembershipSync(adapter, provider)
+    sync.enable(team.id, sync.preview(team.id).plan, actor="admin")
+    preflight = threading.Event()
+    locked = threading.Event()
+    checks = 0
+
+    def linked(member):
+        nonlocal checks
+        checks += 1
+        if checks == 2:  # The final link check before saving the first addition.
+            preflight.set()
+            assert locked.wait(10)
+        return True
+
+    provider.linked = linked
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        run = pool.submit(sync.reconcile, team.id, actor="runner")
+        assert preflight.wait(10)
+        with clean_db.begin() as blocker:
+            blocker.execute(
+                text("SELECT 1 FROM team_github_membership_sync WHERE team_id=:id FOR UPDATE"),
+                {"id": team.id},
+            )
+            locked.set()
+            deadline = monotonic() + 10
+            while not blocker.scalar(
+                text(
+                    "SELECT EXISTS (SELECT FROM pg_stat_activity "
+                    "WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+                )
+            ):
+                assert monotonic() < deadline, "intent save never blocked"
+                sleep(0.01)
+            adapter.end_membership(membership.id, membership.started_at, actor="admin")
+        report = run.result(timeout=10)
+
+    assert provider.calls == []
+    assert report.run.error == "reviewed_plan_changed"
+    assert not adapter.get_github_membership_sync(team.id).enabled

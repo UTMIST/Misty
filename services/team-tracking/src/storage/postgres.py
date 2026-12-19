@@ -1,7 +1,12 @@
 from contracts.github_identity import VerifiedGitHubIdentity
 from src.storage.schema import retired_github_generations, verified_github_identities
 from contracts.github import GitHubTeamMapping
-from contracts.github_memberships import DirectoryMember, MembershipConflict, MembershipSyncState
+from contracts.github_memberships import (
+    DirectoryMember,
+    MembershipLock,
+    MembershipConflict,
+    MembershipSyncState,
+)
 from src.storage.schema import team_github_mappings
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -1325,9 +1330,14 @@ class PostgresStorageAdapter:
                 with conn.begin():
                     return self._save_github_membership_sync(conn, state, actor=actor)
 
+            def check_session():
+                # Directory reads use other connections and can outlive this session.
+                with conn.begin():
+                    conn.execute(select(1))
+
             try:
                 try:
-                    yield save
+                    yield MembershipLock(save, check_session)
                 finally:
                     if not conn.invalidated:
                         conn.execute(select(func.pg_advisory_unlock(key)))

@@ -1,4 +1,3 @@
-from collections.abc import Callable
 from contracts.github_identity import VerifiedGitHubIdentity
 from contextlib import AbstractContextManager
 from datetime import date, datetime
@@ -38,7 +37,7 @@ from contracts.recruitment import (
 )
 from contracts.cms import CmsAccess, CmsAccessChange, WebsiteCmsRoleId
 from contracts.github import GitHubTeamMapping
-from contracts.github_memberships import DirectoryMember, MembershipSyncState
+from contracts.github_memberships import DirectoryMember, MembershipLock, MembershipSyncState
 
 
 class StorageAdapter(Protocol):
@@ -344,8 +343,8 @@ class StorageAdapter(Protocol):
 
     def try_lock_github_membership(
         self, team_id: UUID, *, actor: str
-    ) -> AbstractContextManager[Callable[[MembershipSyncState], MembershipSyncState] | None]:
-        """Yield a session-bound save function, or None when busy.
+    ) -> AbstractContextManager[MembershipLock | None]:
+        """Yield a session-bound writer and a session check, or None when busy.
 
         Every save commits independently and must fail if the lock was lost.
         """

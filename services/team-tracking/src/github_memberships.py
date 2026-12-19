@@ -194,8 +194,8 @@ class GitHubMembershipSync:
         except ValueError:
             raise MembershipConflict("stale_plan") from None
         _check_plan_age(issued_at)
-        with self.storage.try_lock_github_membership(team_id, actor=actor) as save:
-            if save is None:
+        with self.storage.try_lock_github_membership(team_id, actor=actor) as lock:
+            if lock is None:
                 raise MembershipConflict("sync_busy")
             mapping = self._active_mapping(team_id)
             state = self.storage.get_github_membership_sync(team_id)
@@ -216,17 +216,17 @@ class GitHubMembershipSync:
             state.version += 1
             state.protected_github_ids = preview.protected_github_ids
             state.reviewed_fingerprint = _plan(mapping, state, roster, members, preview, 0)
-            return save(state)
+            return lock.save(state)
 
     def pause(self, team_id, *, actor):
-        with self.storage.try_lock_github_membership(team_id, actor=actor) as save:
-            if save is None:
+        with self.storage.try_lock_github_membership(team_id, actor=actor) as lock:
+            if lock is None:
                 raise MembershipConflict("sync_busy")
             if self.storage.get_github_mapping(team_id) is None:
                 raise MembershipConflict("mapping_not_found")
             state = self.storage.get_github_membership_sync(team_id)
             _pause_sync(state)
-            return save(state)
+            return lock.save(state)
 
     def authorize(self, team_id, person_id):
         mapping = self._active_mapping(team_id)
@@ -252,8 +252,8 @@ class GitHubMembershipSync:
         )
 
     def reconcile(self, team_id, *, actor, deadline=None):
-        with self.storage.try_lock_github_membership(team_id, actor=actor) as save:
-            if save is None:
+        with self.storage.try_lock_github_membership(team_id, actor=actor) as lock:
+            if lock is None:
                 raise MembershipConflict("sync_busy")
             mapping = self._active_mapping(team_id)
             state = self.storage.get_github_membership_sync(team_id)
@@ -263,11 +263,11 @@ class GitHubMembershipSync:
             deadline = min(deadline, team_deadline) if deadline is not None else team_deadline
             state.last_attempt_at = _utcnow()
             state.run = MembershipRun(status="running")
-            save(state)
-            self._reconcile(mapping, state, deadline, save)
+            lock.save(state)
+            self._reconcile(mapping, state, deadline, lock)
             if state.run.status == "success":
                 state.last_success_at = _utcnow()
-            return save(state)
+            return lock.save(state)
 
     def _confirm_review(self, mapping, state, roster, matches, deadline):
         # Completed evidence invalidates approval even if the last read ran overtime.
@@ -278,7 +278,7 @@ class GitHubMembershipSync:
             _pause_sync(state)
             raise MembershipConflict("reviewed_plan_changed")
 
-    def _reconcile(self, mapping, state, deadline, save):
+    def _reconcile(self, mapping, state, deadline, lock):
         run = state.run
         confirmed = 0
         try:
@@ -300,7 +300,7 @@ class GitHubMembershipSync:
                 if recovered:
                     state.reviewed_fingerprint = None
                     state.first_write = None
-                    save(state)
+                    lock.save(state)
             attempt = state.first_write
             changes = _ordered_changes(changes, state.retry_cursor, attempt)
             members_by_id = {member.github_id: member for member in members}
@@ -319,7 +319,7 @@ class GitHubMembershipSync:
                     if state.reviewed_fingerprint is not None:
                         _pause_sync(state)
                         raise MembershipConflict("reviewed_plan_changed")
-                    save(state)
+                    lock.save(state)
                     continue
                 if state.reviewed_fingerprint is not None:
                     state.first_write = _first_write(
@@ -328,8 +328,11 @@ class GitHubMembershipSync:
                 try:
                     self._confirm_directory(mapping, members)
                     _check_time(deadline)
-                    # Commit intent on the lock-owning session immediately before dispatch.
-                    save(state)
+                    # The intent upsert can block while membership or mapping state changes.
+                    lock.save(state)
+                    _check_time(deadline)
+                    self._confirm_directory(mapping, members)
+                    lock.check_session()
                     _check_time(deadline)
                     result = self.provider.change(mapping, roster.revision, member, action)
                 except (GitHubProviderError, MembershipConflict) as error:
@@ -390,7 +393,7 @@ class GitHubMembershipSync:
                     self._confirm_directory(mapping, members)
                     state.reviewed_fingerprint = None
                     state.first_write = None
-                    save(state)
+                    lock.save(state)
             run.status = "partial" if run.drift or run.failures else "success"
         except (GitHubProviderError, MembershipConflict) as error:
             run.status = "partial" if confirmed or run.failures else "failed"
