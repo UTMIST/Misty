@@ -25,7 +25,7 @@ pytestmark = pytest.mark.skipif(
 
 
 def test_migration_018_round_trip_preserves_identity_and_unrelated_data():
-    engine = create_engine(get_settings().database_url)
+    engine = create_engine(get_settings().database_url.get_secret_value())
     cfg = Config("alembic.ini")
     cfg.set_main_option("script_location", "migrations")
     rows, expected = [], {}

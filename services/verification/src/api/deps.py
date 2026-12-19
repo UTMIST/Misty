@@ -13,7 +13,9 @@ from src.email.fake import FakeSender
 
 @lru_cache(maxsize=1)
 def _default_engine() -> Engine:
-    return create_engine(get_settings().database_url, future=True, pool_pre_ping=True)
+    return create_engine(
+        get_settings().database_url.get_secret_value(), future=True, pool_pre_ping=True
+    )
 
 
 def get_storage() -> VerificationStore:

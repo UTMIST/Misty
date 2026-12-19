@@ -95,6 +95,45 @@ def test_defaults_are_local_and_dev():
     assert s.gmail_credentials_json.get_secret_value() == ""
 
 
+def test_database_url_is_masked_but_sqlalchemy_receives_the_password(monkeypatch):
+    from src.api import deps
+
+    url = "postgresql+psycopg://user:synthetic%40password@db.invalid/test"
+    monkeypatch.setenv("DATABASE_URL", url)
+    settings = Settings(_env_file=None)
+    assert "synthetic" not in repr(settings)
+    assert "synthetic" not in str(settings)
+    assert "synthetic" not in settings.model_dump_json()
+    assert settings.database_url.get_secret_value() == url
+
+    monkeypatch.setattr(deps, "get_settings", lambda: settings)
+    # Bypass the shared cache. SQLAlchemy parses the URL without opening a connection.
+    engine = deps._default_engine.__wrapped__()
+    try:
+        assert engine.url.password == "synthetic@password"
+    finally:
+        engine.dispose()
+
+
+def test_alembic_preserves_encoded_database_credentials(monkeypatch):
+    from io import StringIO
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+
+    url = "postgresql+psycopg://user:synthetic%40%25%2Fpassword@db.invalid/test"
+    monkeypatch.setenv("DATABASE_URL", url)
+    output = StringIO()
+    config = Config(output_buffer=output)
+    config.set_main_option(
+        "script_location", str(Path(__file__).resolve().parents[1] / "migrations")
+    )
+    command.upgrade(config, "001", sql=True)
+    assert config.get_main_option("sqlalchemy.url") == url
+    assert "synthetic" not in output.getvalue()
+
+
 def test_credentials_never_leak_via_string_conversion():
     # Regression guard — do NOT "simplify" these annotations back to str.
     # gmail_credentials_json holds a base64 Google service-account private key;

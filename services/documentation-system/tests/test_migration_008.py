@@ -27,7 +27,7 @@ destructive_migration = pytest.mark.skipif(
 
 @pytest.fixture
 def engine():
-    engine = create_engine(get_settings().database_url)
+    engine = create_engine(get_settings().database_url.get_secret_value())
     yield engine
     engine.dispose()
 

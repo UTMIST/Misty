@@ -19,7 +19,7 @@ def _omit_sql_debug_rows(record: logging.LogRecord) -> bool:
 @lru_cache(maxsize=1)
 def _default_engine() -> Engine:
     engine = create_engine(
-        get_settings().database_url,
+        get_settings().database_url.get_secret_value(),
         future=True,
         pool_pre_ping=True,
         logging_name="team_tracking_api",

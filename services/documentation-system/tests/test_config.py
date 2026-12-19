@@ -7,9 +7,10 @@ from src.config import DEFAULT_DEV_API_KEY, Settings, get_settings
 # is only ever rebuilt with the developer's real `.env` neutralized.
 
 
-def test_settings_defaults():
+def test_settings_defaults(monkeypatch):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
     s = Settings()
-    assert s.database_url.startswith("postgresql+psycopg://")
+    assert s.database_url.get_secret_value().startswith("postgresql+psycopg://")
     assert s.directory_base_url.startswith("http")
     # .get_secret_value(), not a bare truthiness check: these fields are
     # SecretStr, and a bare `assert s.api_key` asserts almost nothing about
@@ -20,6 +21,26 @@ def test_settings_defaults():
     assert s.api_key.get_secret_value()
     assert s.directory_api_key.get_secret_value()
     assert s.connectors_api_key.get_secret_value()
+
+
+def test_database_url_is_masked_but_sqlalchemy_receives_the_password(monkeypatch):
+    from src.api import deps
+
+    url = "postgresql+psycopg://user:synthetic%40password@db.invalid/test"
+    monkeypatch.setenv("DATABASE_URL", url)
+    settings = Settings(_env_file=None)
+    assert "synthetic" not in repr(settings)
+    assert "synthetic" not in str(settings)
+    assert "synthetic" not in settings.model_dump_json()
+    assert settings.database_url.get_secret_value() == url
+
+    monkeypatch.setattr(deps, "get_settings", lambda: settings)
+    # Bypass the shared cache. SQLAlchemy parses the URL without opening a connection.
+    engine = deps._default_engine.__wrapped__()
+    try:
+        assert engine.url.password == "synthetic@password"
+    finally:
+        engine.dispose()
 
 
 def test_embedding_settings(monkeypatch):

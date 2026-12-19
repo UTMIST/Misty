@@ -29,7 +29,9 @@ LOOPBACK_REDIRECT_HOSTS = ("localhost", "127.0.0.1")
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
 
-    database_url: str = "postgresql+psycopg://gateway:dev_password@localhost:5435/gateway"
+    database_url: SecretStr = SecretStr(
+        "postgresql+psycopg://gateway:dev_password@localhost:5435/gateway"
+    )
 
     # NOTE: there is deliberately no inbound `api_key` here. Every other service
     # carries one to feed platform_auth's env-bootstrap path; the gateway does

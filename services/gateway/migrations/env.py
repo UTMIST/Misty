@@ -12,7 +12,9 @@ if config.config_file_name is not None:
 
 # ConfigParser interprets percent signs; URL-encoded credentials must survive
 # its interpolation unchanged. Otherwise its error includes the credential URL.
-config.set_main_option("sqlalchemy.url", get_settings().database_url.replace("%", "%%"))
+config.set_main_option(
+    "sqlalchemy.url", get_settings().database_url.get_secret_value().replace("%", "%%")
+)
 
 
 def run_migrations_offline() -> None:

@@ -25,7 +25,9 @@ from src.storage.postgres import PostgresStorageAdapter
 
 
 def _adapter() -> PostgresStorageAdapter:
-    return PostgresStorageAdapter(create_engine(get_settings().database_url, future=True))
+    return PostgresStorageAdapter(
+        create_engine(get_settings().database_url.get_secret_value(), future=True)
+    )
 
 
 def cmd_issue(args: argparse.Namespace) -> int:

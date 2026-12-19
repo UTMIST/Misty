@@ -11,7 +11,7 @@ Task walkthroughs for working on `verification`. Assumes you've read the [README
 - **The plaintext code never persists.** Only `hash_code(...)` output goes to storage; comparison is `verify_code(...)`, which is constant-time. Never add a log line, error detail, or audit field carrying the code.
 - **Atomicity is a security control, not a performance concern.** `increment_attempts` must stay a single atomic read-and-increment. A read-then-write loses updates under concurrency and defeats the attempt cap entirely.
 - **DTOs forbid extra fields.** Both request models set `extra="forbid"`.
-- **Credentials are `SecretStr`.** `API_KEY`, `CODE_HMAC_SECRET`, `RESEND_API_KEY`, `GMAIL_CREDENTIALS_JSON` — unwrap with `.get_secret_value()` only at the boundary. See [`packages/auth/README.md`](../../../packages/auth/README.md#credential-config-convention) for how forgetting fails silently.
+- **Credentials are `SecretStr`.** This includes `DATABASE_URL`, `API_KEY`, `CODE_HMAC_SECRET`, `RESEND_API_KEY` and `GMAIL_CREDENTIALS_JSON`. Unwrap with `.get_secret_value()` only at the boundary. See [`packages/auth/README.md`](../../../packages/auth/README.md#credential-config-convention) for how forgetting fails silently.
 
 ## Local setup
 

@@ -23,7 +23,7 @@ pytestmark = pytest.mark.skipif(
 
 
 def test_removed_identities_round_trip_preserves_pending_meetings_and_catalog():
-    engine = create_engine(get_settings().database_url)
+    engine = create_engine(get_settings().database_url.get_secret_value())
     cfg = Config("alembic.ini")
     adapter = PostgresStorageAdapter(engine)
     unrelated = make_doc(adapter)

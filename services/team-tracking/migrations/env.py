@@ -10,7 +10,10 @@ config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-config.set_main_option("sqlalchemy.url", get_settings().database_url)
+# Escape percents for ConfigParser so encoded credentials survive interpolation.
+config.set_main_option(
+    "sqlalchemy.url", get_settings().database_url.get_secret_value().replace("%", "%%")
+)
 
 
 def run_migrations_offline() -> None:
