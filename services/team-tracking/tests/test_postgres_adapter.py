@@ -1117,3 +1117,43 @@ def test_github_membership_first_write_conflict_and_restore(adapter, conflict):
     from test_github_memberships import check_first_write_conflict_and_restore
 
     check_first_write_conflict_and_restore(adapter, conflict)
+
+
+@pytest.mark.parametrize("after_dispatch", [False, True])
+def test_github_membership_disconnect_preserves_pause(adapter, clean_db, after_dispatch):
+    from test_github_memberships import Provider, add_directory_member, setup_team
+    from src.github_memberships import GitHubMembershipSync, MembershipConflict
+
+    team = setup_team(adapter)
+    add_directory_member(adapter, team, 13)
+    provider = Provider()
+    sync = GitHubMembershipSync(adapter, provider)
+    enabled = sync.enable(team.id, sync.preview(team.id).plan, actor="admin")
+    snapshot = provider.snapshot
+
+    def interrupt(mapping):
+        if bool(provider.calls) == after_dispatch:
+            provider.snapshot = snapshot
+            # Target only the advisory lock for this test's randomly generated team.
+            with clean_db.connect() as conn:
+                assert conn.scalar(
+                    text("""
+                        SELECT pg_terminate_backend(pid, 5000)
+                        FROM pg_locks, (SELECT hashtextextended(:name, 0) AS k) AS target
+                        WHERE locktype = 'advisory' AND granted AND objsubid = 1
+                          AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                          AND classid = ((k >> 32) & 4294967295)::oid
+                          AND objid = (k & 4294967295)::oid
+                    """),
+                    {"name": f"github-memberships:{team.id}"},
+                )
+            assert not sync.pause(team.id, actor="operator").enabled
+        return snapshot(mapping)
+
+    provider.snapshot = interrupt
+    with pytest.raises(MembershipConflict, match="sync_lock_lost"):
+        sync.reconcile(team.id, actor="runner")
+    state = adapter.get_github_membership_sync(team.id)
+    assert not state.enabled and state.version == enabled.version + 1
+    assert state.updated_by == "operator"
+    assert provider.calls == ([("remove", 11)] if after_dispatch else [])

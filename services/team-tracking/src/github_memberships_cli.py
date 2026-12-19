@@ -38,7 +38,7 @@ def main(argv: list[str] | None = None) -> int:
                     {"event": "github_membership_skip", "team_id": str(team_id), "code": str(error)}
                 )
             )
-            incomplete |= args.team is not None
+            incomplete |= args.team is not None or str(error) == "sync_lock_lost"
             continue
         run = state.run
         print(

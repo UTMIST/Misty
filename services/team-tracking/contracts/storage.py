@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from contracts.github_identity import VerifiedGitHubIdentity
 from contextlib import AbstractContextManager
 from datetime import date, datetime
@@ -341,18 +342,17 @@ class StorageAdapter(Protocol):
         """
         ...
 
-    def try_lock_github_membership(self, team_id: UUID) -> AbstractContextManager[bool]:
-        """Serialize enable, pause and reconcile across processes without waiting."""
+    def try_lock_github_membership(
+        self, team_id: UUID, *, actor: str
+    ) -> AbstractContextManager[Callable[[MembershipSyncState], MembershipSyncState] | None]:
+        """Yield a session-bound save function, or None when busy.
+
+        Every save commits independently and must fail if the lock was lost.
+        """
         ...
 
     def get_github_membership_sync(self, team_id: UUID) -> MembershipSyncState:
         """Return default disabled state for mappings with no explicit configuration."""
-        ...
-
-    def save_github_membership_sync(
-        self, state: MembershipSyncState, *, actor: str
-    ) -> MembershipSyncState:
-        """Persist state under the team's membership lock."""
         ...
 
     def list_due_github_membership_sync(self, *, limit: int) -> list[UUID]:

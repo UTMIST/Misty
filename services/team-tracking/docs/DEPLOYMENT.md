@@ -449,7 +449,11 @@ Apply directory migration **019** before enabling the runner. It adds approval
 and run status for existing mappings, which remain disabled until approved.
 Use the same direct Postgres connection for the directory API and cron.
 Their shared session advisory lock serializes approval, pause and reconciliation
-per team across processes. The lock releases when the database connection
+per team across processes. Each checkpoint commits on the lock-owning session,
+including the intent saved immediately before each GitHub write. If that session
+disconnects, the runner reports `sync_lock_lost` and stops processing the team.
+Check the current approval and GitHub roster before retrying because an in-flight
+request can still finish. The lock releases when the database connection
 closes after a crash.
 
 1. Set up the [dedicated GitHub App and connector scopes](../../connectors/docs/DEPLOYMENT.md#github-team-membership-sync).

@@ -972,26 +972,28 @@ class InMemoryStorageAdapter:
         return result
 
     @contextmanager
-    def try_lock_github_membership(self, team_id):
+    def try_lock_github_membership(self, team_id, *, actor):
         with self._github_lock:
             lock = self._github_membership_locks.setdefault(team_id, threading.Lock())
-        acquired = lock.acquire(blocking=False)
+        if not lock.acquire(blocking=False):
+            yield None
+            return
+
+        def save(state):
+            if state.team_id != team_id or self.get_github_mapping(team_id) is None:
+                raise ValueError("mapping not found")
+            saved = state.model_copy(deep=True, update={"updated_by": actor})
+            self._github_membership_sync[team_id] = saved
+            return saved.model_copy(deep=True)
+
         try:
-            yield acquired
+            yield save
         finally:
-            if acquired:
-                lock.release()
+            lock.release()
 
     def get_github_membership_sync(self, team_id):
         state = self._github_membership_sync.get(team_id)
         return state.model_copy(deep=True) if state else MembershipSyncState(team_id=team_id)
-
-    def save_github_membership_sync(self, state, *, actor):
-        if self.get_github_mapping(state.team_id) is None:
-            raise ValueError("mapping not found")
-        saved = state.model_copy(deep=True, update={"updated_by": actor})
-        self._github_membership_sync[state.team_id] = saved
-        return saved.model_copy(deep=True)
 
     def list_due_github_membership_sync(self, *, limit):
         states = [

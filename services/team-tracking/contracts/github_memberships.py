@@ -11,6 +11,10 @@ MAX_PROTECTED_MEMBERS = 250
 GitHubAccountId = Annotated[int, Field(gt=0, strict=True)]
 
 
+class MembershipConflict(Exception):
+    pass
+
+
 class DirectoryMember(BaseModel):
     person_id: UUID
     github_id: int | None

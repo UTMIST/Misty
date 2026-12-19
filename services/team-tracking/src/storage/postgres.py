@@ -1,7 +1,7 @@
 from contracts.github_identity import VerifiedGitHubIdentity
 from src.storage.schema import retired_github_generations, verified_github_identities
 from contracts.github import GitHubTeamMapping
-from contracts.github_memberships import DirectoryMember, MembershipSyncState
+from contracts.github_memberships import DirectoryMember, MembershipConflict, MembershipSyncState
 from src.storage.schema import team_github_mappings
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -1309,17 +1309,33 @@ class PostgresStorageAdapter:
             return [DirectoryMember(**row) for row in conn.execute(stmt).mappings()]
 
     @contextmanager
-    def try_lock_github_membership(self, team_id):
+    def try_lock_github_membership(self, team_id, *, actor):
         key = func.hashtextextended(f"github-memberships:{team_id}", 0)
         with self._engine.connect() as conn:
             acquired = conn.execute(select(func.pg_try_advisory_lock(key))).scalar_one()
             conn.commit()
+            if not acquired:
+                yield None
+                return
+
+            def save(state):
+                if state.team_id != team_id:
+                    raise ValueError("mapping not found")
+                # Never check out a replacement connection after losing this session.
+                with conn.begin():
+                    return self._save_github_membership_sync(conn, state, actor=actor)
+
             try:
-                yield acquired
-            finally:
-                if acquired:
-                    conn.execute(select(func.pg_advisory_unlock(key)))
-                    conn.commit()
+                try:
+                    yield save
+                finally:
+                    if not conn.invalidated:
+                        conn.execute(select(func.pg_advisory_unlock(key)))
+                        conn.commit()
+            except SQLAlchemyError:
+                if conn.invalidated:
+                    raise MembershipConflict("sync_lock_lost") from None
+                raise
 
     def get_github_membership_sync(self, team_id):
         table = team_github_membership_sync
@@ -1327,7 +1343,7 @@ class PostgresStorageAdapter:
             row = conn.execute(select(table).where(table.c.team_id == team_id)).mappings().first()
         return MembershipSyncState(**row) if row else MembershipSyncState(team_id=team_id)
 
-    def save_github_membership_sync(self, state, *, actor):
+    def _save_github_membership_sync(self, conn, state, *, actor):
         table = team_github_membership_sync
         values = state.model_dump(exclude={"team_id", "updated_by"})
         values["updated_by"] = actor
@@ -1336,16 +1352,15 @@ class PostgresStorageAdapter:
         values["retry_cursor"] = state.retry_cursor.model_dump() if state.retry_cursor else None
         stmt = pg_insert(table).values(team_id=state.team_id, **values)
         try:
-            with self._engine.begin() as conn:
-                row = (
-                    conn.execute(
-                        stmt.on_conflict_do_update(
-                            index_elements=[table.c.team_id], set_=values
-                        ).returning(table)
-                    )
-                    .mappings()
-                    .one()
+            row = (
+                conn.execute(
+                    stmt.on_conflict_do_update(
+                        index_elements=[table.c.team_id], set_=values
+                    ).returning(table)
                 )
+                .mappings()
+                .one()
+            )
         except IntegrityError:
             raise ValueError("mapping not found") from None
         return MembershipSyncState(**row)
