@@ -461,8 +461,9 @@ closes after a crash.
    The runner starts every ten minutes in staging. It prioritizes teams with
    the oldest or no attempts, checks up to 20 teams, and stops starting work
    after its four-minute budget. Each team has a 90-second budget and at most
-   five writes per pass. Requests already in flight can finish past a
-   deadline. Use `python -m src.github_memberships_cli --team <misty-team-uuid>`
+   five writes per pass. A `rate_limited` result stops the pass before
+   the next team. Requests already in flight can finish past a deadline.
+   Use `python -m src.github_memberships_cli --team <misty-team-uuid>`
    from the team-tracking service directory for a manual pass using the same
    approval, locks and bounds.
 3. With an administrator key, inspect the mapping and obtain a

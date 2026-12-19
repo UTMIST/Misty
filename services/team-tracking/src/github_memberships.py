@@ -398,6 +398,13 @@ class GitHubMembershipSync:
         except (GitHubProviderError, MembershipConflict) as error:
             run.status = "partial" if confirmed or run.failures else "failed"
             run.error = str(error)
+            if (
+                state.reviewed_fingerprint is not None
+                and run.error in ("directory_changed", "stale_roster")
+                and (isinstance(error, MembershipConflict) or not error.uncertain)
+            ):
+                _pause_sync(state)
+                run.error = "reviewed_plan_changed"
 
 
 def _ordered_changes(changes, cursor, first_write):

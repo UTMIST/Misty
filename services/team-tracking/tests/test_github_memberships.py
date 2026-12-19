@@ -11,6 +11,7 @@ from contracts.github_memberships import GitHubInvitation, GitHubMember, GitHubR
 from contracts.types import (
     PersonCreate,
     PersonIdentifierCreate,
+    PersonUpdate,
     TeamCreate,
     TeamMembershipCreate,
     TeamUpdate,
@@ -257,10 +258,12 @@ def test_rejected_first_write_does_not_authorize_new_drift(store):
         raise GitHubProviderError("stale_roster")
 
     provider.fail = change_before_write
-    assert sync.reconcile(team.id, actor="runner").run.error == "stale_roster"
-    provider.fail = None
     report = sync.reconcile(team.id, actor="runner")
     assert not report.enabled and report.run.error == "reviewed_plan_changed"
+    assert report.run.failures[0].code == "stale_roster"
+    provider.fail = None
+    with pytest.raises(MembershipConflict, match="sync_paused"):
+        sync.reconcile(team.id, actor="runner")
     assert provider.calls == [("remove", 11)]
     assert set(provider.members) == {11, 12, 19}
 
@@ -571,34 +574,44 @@ def test_eligibility_changes_during_first_removal_pause_sync(store, drift):
     assert provider.calls == [("remove", 11)]
 
 
-def check_first_write_rename_and_restore(store):
+def check_first_write_conflict_and_restore(store, conflict):
     team = setup_team(store)
-    add_directory_member(store, team, 13)
+    person, _ = add_directory_member(store, team, 13)
     provider = Provider()
     sync = GitHubMembershipSync(store, provider)
     sync.enable(team.id, sync.preview(team.id).plan, actor="admin")
 
-    def rename(action, member):
+    def change_during_removal(action, member):
         assert action == "remove"
-        provider.slug = "renamed"
+        if conflict == "directory_changed":
+            store.update_person(person.id, PersonUpdate(active=False), actor="test")
+        else:
+            provider.slug = "renamed"
+            if conflict == "stale_roster":
+                raise GitHubProviderError("stale_roster", uncertain=False)
 
-    provider.fail = rename
+    provider.fail = change_during_removal
     report = sync.reconcile(team.id, actor="runner")
     assert not report.enabled and report.run.error == "reviewed_plan_changed"
     assert report.first_write is None and report.reviewed_fingerprint is None
+    if conflict == "directory_changed":
+        store.update_person(person.id, PersonUpdate(active=True), actor="test")
     provider.slug = "github-ops"
     provider.fail = None
+    assert (11 in provider.members) == (conflict == "stale_roster")
     restarted = GitHubMembershipSync(store, provider)
     with pytest.raises(MembershipConflict, match="sync_paused"):
         restarted.reconcile(team.id, actor="runner")
     assert provider.calls == [("remove", 11)]
     restarted.enable(team.id, restarted.preview(team.id).plan, actor="admin")
     assert restarted.reconcile(team.id, actor="runner").run.status == "success"
-    assert provider.calls == [("remove", 11), ("add", 13)]
+    attempts = 2 if conflict == "stale_roster" else 1
+    assert provider.calls == [("remove", 11)] * attempts + [("add", 13)]
 
 
-def test_first_write_rename_and_restore(store):
-    check_first_write_rename_and_restore(store)
+@pytest.mark.parametrize("conflict", ["rename", "stale_roster", "directory_changed"])
+def test_first_write_conflict_and_restore(store, conflict):
+    check_first_write_conflict_and_restore(store, conflict)
 
 
 def test_rejected_binding_protects_member_without_blocking_removal(store):
@@ -672,3 +685,57 @@ def test_unchanged_confirmation_can_recover_delayed_removal(store):
     recovered = GitHubMembershipSync(store, provider).reconcile(team.id, actor="runner")
     assert recovered.run.status == "success"
     assert provider.calls == [("add", 13)]
+
+
+def test_uncertain_stale_roster_retains_restart_recovery(store):
+    team = setup_team(store)
+    provider = Provider()
+    sync = GitHubMembershipSync(store, provider)
+    sync.enable(team.id, sync.preview(team.id).plan, actor="admin")
+
+    def uncertain(*_):
+        raise GitHubProviderError("stale_roster", uncertain=True)
+
+    provider.fail = uncertain
+    report = sync.reconcile(team.id, actor="runner")
+    assert report.enabled and report.first_write and report.reviewed_fingerprint
+    assert report.run.error == "stale_roster"
+    provider.fail = None
+    restarted = GitHubMembershipSync(store, provider)
+    assert restarted.reconcile(team.id, actor="runner").run.status == "success"
+
+
+def test_rate_limit_stops_pass_before_second_team(store, monkeypatch):
+    import httpx
+
+    from src import github_memberships_cli as cli
+    from src.providers.github_teams import HttpGitHubMembershipsClient
+
+    first = setup_team(store)
+    second = store.create_team(TeamCreate(slug="other", label="Other"), actor="test")
+    store.reserve_github_mapping(second.id, 123, github_team_id=78, actor="test")
+    store.finish_github_mapping(second.id, 123, 78, "other", "Other", actor="test")
+    sync = GitHubMembershipSync(store, Provider())
+    for team in (first, second):
+        sync.enable(team.id, sync.preview(team.id).plan, actor="admin")
+    queued = store.list_due_github_membership_sync(limit=2)
+    assert len(queued) == 2
+    requests = []
+
+    def limited(request):
+        requests.append(request.url.path)
+        return httpx.Response(429, json={"detail": {"code": "rate_limited"}})
+
+    client = HttpGitHubMembershipsClient(
+        url="https://connector.example",
+        key="fake",
+        client=httpx.Client(transport=httpx.MockTransport(limited)),
+    )
+    monkeypatch.setenv("GITHUB_MEMBERSHIP_CONNECTORS_KEY", "fake")
+    monkeypatch.setattr(cli, "get_settings", get_settings.__wrapped__)
+    monkeypatch.setattr(cli, "get_storage", lambda: store)
+    monkeypatch.setattr(cli, "get_github_memberships", lambda: client)
+    assert cli.main([]) == 1
+    assert len(requests) == 1
+    assert store.get_github_membership_sync(queued[0]).run.error == "rate_limited"
+    assert store.get_github_membership_sync(queued[1]).last_attempt_at is None

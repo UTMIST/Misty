@@ -400,6 +400,9 @@ Collections follow at most five 50-row pages each. Invitation pages allow
 pending invitations, additions fail with `pagination_limit` because either
 collection could grow. Removals remain available. Provider failures, pagination
 limits and inconsistent data return errors with no partial roster or successful
-write. A stale revision or target returns 409. A rate limit returns 429.
+write. A stale revision or target returns 409. A rate limit returns 429,
+including a GitHub 403 with a secondary rate limit message and no
+`Retry-After` header. Only the first 64 KiB are considered for a 403, and
+oversized or malformed messages leave the permission error unchanged.
 Responses and logs omit GitHub bodies, tokens and invitation email addresses.
 See [GitHub's team membership endpoints](https://docs.github.com/en/rest/teams/members).

@@ -385,3 +385,35 @@ def test_invitation_response_still_has_a_byte_limit(monkeypatch):
     monkeypatch.setattr(provider, "_get_token", lambda **_: "test")
     with pytest.raises(GitHubTeamError, match="invalid_provider_response"):
         provider.snapshot(77, organization_id=123)
+
+
+@pytest.mark.parametrize(
+    "body,code,status",
+    [
+        (
+            {"message": "You have exceeded a secondary rate limit. Please wait."},
+            "rate_limited",
+            429,
+        ),
+        ({"message": "Resource not accessible by integration"}, "provider_forbidden", 502),
+        ({"other": "secondary rate limit"}, "provider_forbidden", 502),
+        ({"message": "secondary rate limit" + "x" * 65536}, "provider_forbidden", 502),
+        (None, "provider_forbidden", 502),
+    ],
+)
+def test_forbidden_with_remaining_quota(monkeypatch, body, code, status, caplog):
+    from fastapi import HTTPException
+
+    from src.api.routers.github_teams import membership_snapshot
+
+    def handle(request):
+        content = json.dumps({**body, "private": "sensitive fixture"}) if body else "invalid JSON"
+        return httpx.Response(403, headers={"X-RateLimit-Remaining": "999"}, content=content)
+
+    provider = make_provider(handle)
+    monkeypatch.setattr(provider, "_get_token", lambda **_: "test")
+    with pytest.raises(HTTPException) as caught:
+        membership_snapshot(team_id=77, organization_id=123, provider=provider)
+    assert caught.value.status_code == status
+    assert caught.value.detail["code"] == code
+    assert "sensitive fixture" not in str(caught.value.detail) + caplog.text

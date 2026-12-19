@@ -1112,7 +1112,8 @@ def test_recruitment_grant_history_survives_transfer_and_regrant(adapter, clean_
         ).all() == [("first", "revoker", root.id, root.id), ("second", "second", root.id, None)]
 
 
-def test_github_membership_first_write_rename_and_restore(adapter):
-    from test_github_memberships import check_first_write_rename_and_restore
+@pytest.mark.parametrize("conflict", ["rename", "stale_roster", "directory_changed"])
+def test_github_membership_first_write_conflict_and_restore(adapter, conflict):
+    from test_github_memberships import check_first_write_conflict_and_restore
 
-    check_first_write_rename_and_restore(adapter)
+    check_first_write_conflict_and_restore(adapter, conflict)

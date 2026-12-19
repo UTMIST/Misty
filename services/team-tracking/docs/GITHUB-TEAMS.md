@@ -129,8 +129,9 @@ approval in place.
 If the runner stops during its first write, it keeps the approval and the
 expected result of that write. On restart it can retry an unchanged plan or
 continue after confirming that only the expected change occurred. Other changes,
-including a GitHub team rename, pause the team for a new review. Reversing
-an observed change does not lift that pause.
+including a GitHub team rename, pause the team for a new review. A definitive
+`stale_roster` or `directory_changed` conflict during preflight or confirmation
+also triggers this pause. Reversing an observed change does not lift it.
 
 Add one `protected_github_ids` query parameter per numeric account ID to preview
 preserving manually managed ordinary members. Send the same IDs with the plan

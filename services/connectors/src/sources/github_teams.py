@@ -9,6 +9,23 @@ import httpx
 from contracts.github_teams import GitHubTeam, GitHubTeamError
 
 
+def _secondary_rate_limit(response: httpx.Response, deadline: float | None) -> bool:
+    # A 403 can carry a secondary limit only in its JSON message. Never expose the body.
+    content = bytearray()
+    for chunk in response.iter_bytes(chunk_size=4096):
+        if deadline is not None and monotonic() >= deadline:
+            raise GitHubTeamError("provider_timeout")
+        if len(content) + len(chunk) > 65536:
+            return False
+        content.extend(chunk)
+    try:
+        body = json.loads(content)
+    except (ValueError, RecursionError):
+        return False
+    message = body.get("message") if isinstance(body, dict) else None
+    return isinstance(message, str) and "secondary rate limit" in message.lower()
+
+
 class GitHubTeamsProvider:
     def __init__(
         self,
@@ -61,7 +78,9 @@ class GitHubTeamsProvider:
                 if r.status_code == 429 or (
                     r.status_code == 403
                     and (
-                        r.headers.get("x-ratelimit-remaining") == "0" or "retry-after" in r.headers
+                        r.headers.get("x-ratelimit-remaining") == "0"
+                        or "retry-after" in r.headers
+                        or _secondary_rate_limit(r, deadline)
                     )
                 ):
                     raise GitHubTeamError("rate_limited")
