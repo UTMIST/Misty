@@ -93,7 +93,9 @@ class GitHubMembershipSync:
         if current.version != mapping.version or self._roster(mapping.team_id) != members:
             raise MembershipConflict("directory_changed")
 
-    def _compare(self, mapping, members, roster, protected_github_ids, deadline):
+    def _compare(self, mapping, members, roster, protected_github_ids, deadline, attempt=None):
+        # A later unavailable check must not erase a definitive loss of eligibility.
+        approved_adds = set(attempt.approved_add_ids) if attempt else set()
         desired = {}
         unresolved_ids = set()
         protected_ids = set(protected_github_ids)
@@ -107,6 +109,8 @@ class GitHubMembershipSync:
                     UnresolvedMember(person_id=member.person_id, reason="unlinked")
                 )
             elif not self.provider.linked(member):
+                if member.github_id in approved_adds:
+                    raise MembershipConflict("reviewed_plan_changed")
                 # An in-progress relink can still have a directory generation.
                 # Leave its provider membership alone until the link is resolved.
                 unresolved_ids.add(member.github_id)
@@ -157,16 +161,18 @@ class GitHubMembershipSync:
                 if error.code != "organization_owner":
                     raise
                 reason = error.code
+            if github_id in approved_adds:
+                raise MembershipConflict("reviewed_plan_changed")
             preview.unresolved.append(
                 UnresolvedMember(person_id=member.person_id, github_id=github_id, reason=reason)
             )
         return preview
 
-    def _observe(self, mapping, protected_github_ids, deadline):
+    def _observe(self, mapping, protected_github_ids, deadline, attempt=None):
         _check_time(deadline)
         members = self._roster(mapping.team_id)
         roster = self.provider.snapshot(mapping)
-        preview = self._compare(mapping, members, roster, protected_github_ids, deadline)
+        preview = self._compare(mapping, members, roster, protected_github_ids, deadline, attempt)
         self._confirm_directory(mapping, members)
         return members, roster, preview
 
@@ -282,7 +288,9 @@ class GitHubMembershipSync:
         run = state.run
         confirmed = 0
         try:
-            members, roster, preview = self._observe(mapping, state.protected_github_ids, deadline)
+            members, roster, preview = self._observe(
+                mapping, state.protected_github_ids, deadline, state.first_write
+            )
             changes = [("remove", member) for member in preview.removals]
             changes.extend(("add", member) for member in preview.adds)
             run.drift = len(changes)
@@ -386,7 +394,12 @@ class GitHubMembershipSync:
                 if state.reviewed_fingerprint is not None:
                     # Apply the same evidence check as recovery after a restart.
                     current = self._compare(
-                        mapping, members, roster, state.protected_github_ids, deadline
+                        mapping,
+                        members,
+                        roster,
+                        state.protected_github_ids,
+                        deadline,
+                        state.first_write,
                     )
                     matches = _confirmed_first_write(mapping, state, members, roster, current)
                     self._confirm_review(mapping, state, roster, matches, deadline)
@@ -400,7 +413,7 @@ class GitHubMembershipSync:
             run.error = str(error)
             if (
                 state.reviewed_fingerprint is not None
-                and run.error in ("directory_changed", "stale_roster")
+                and run.error in ("directory_changed", "stale_roster", "reviewed_plan_changed")
                 and (isinstance(error, MembershipConflict) or not error.uncertain)
             ):
                 _pause_sync(state)
@@ -476,6 +489,7 @@ def _first_write(mapping, state, members, roster, preview, action, member):
     return FirstMembershipWrite(
         action=action,
         member=member,
+        approved_add_ids=[row.github_id for row in preview.adds],
         expected_fingerprint=_recovery_fingerprint(
             mapping,
             state,

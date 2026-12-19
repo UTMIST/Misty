@@ -97,6 +97,8 @@ class FirstMembershipWrite(BaseModel):
     action: Literal["add", "remove"]
     member: GitHubMember
     expected_fingerprint: str
+    # Older in-flight attempts have only the complete recovery fingerprint.
+    approved_add_ids: list[GitHubAccountId] = Field(default_factory=list)
 
 
 class MembershipRetryCursor(BaseModel):

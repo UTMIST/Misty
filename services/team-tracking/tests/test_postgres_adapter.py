@@ -1214,3 +1214,11 @@ def test_github_membership_ends_during_intent_save(adapter, clean_db):
     assert provider.calls == []
     assert report.run.error == "reviewed_plan_changed"
     assert not adapter.get_github_membership_sync(team.id).enabled
+
+
+@pytest.mark.parametrize("failure", ["rate_limited", "time_budget_exhausted"])
+@pytest.mark.parametrize("loss", ["confirmation", "recovery", None])
+def test_partial_first_write_confirmation(adapter, monkeypatch, failure, loss):
+    from test_github_memberships import check_partial_first_write_confirmation
+
+    check_partial_first_write_confirmation(adapter, monkeypatch, failure, loss)

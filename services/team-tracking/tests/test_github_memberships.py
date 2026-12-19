@@ -778,3 +778,58 @@ def test_completed_evidence_at_deadline(store, monkeypatch, after_dispatch, drif
     else:
         assert report.run.error == "time_budget_exhausted"
         assert report.reviewed_fingerprint
+
+
+def check_partial_first_write_confirmation(store, monkeypatch, failure, loss):
+    team = setup_team(store)
+    for github_id in (13, 16):
+        add_directory_member(store, team, github_id)
+    provider = Provider()
+    sync = GitHubMembershipSync(store, provider)
+    sync.enable(team.id, sync.preview(team.id).plan, actor="admin")
+    now = 0
+    monkeypatch.setattr(github_memberships, "monotonic", lambda: now)
+    eligible = provider.eligible
+    checks = []
+    phase = "confirmation"
+
+    def interrupted(org, member):
+        nonlocal now
+        if not provider.calls:
+            return eligible(org, member)
+        checks.append(member.github_id)
+        if len(checks) == 2:
+            raise GitHubProviderError("rate_limited")
+        if failure == "time_budget_exhausted":
+            now += github_memberships.TEAM_BUDGET_SECONDS
+        return loss != phase
+
+    provider.eligible = interrupted
+    report = sync.reconcile(team.id, actor="runner")
+    assert provider.calls == [("remove", 11)]
+    assert report.run.status == "partial"
+    restarted = GitHubMembershipSync(store, provider)
+    if loss == "recovery":
+        assert report.enabled and report.run.error == failure
+        phase = "recovery"
+        checks.clear()
+        report = restarted.reconcile(team.id, actor="runner")
+    provider.eligible = eligible
+    if loss:
+        assert len(checks) == 1
+        assert report.run.error == "reviewed_plan_changed"
+        assert not report.enabled and report.first_write is None
+        with pytest.raises(MembershipConflict, match="sync_paused"):
+            restarted.reconcile(team.id, actor="runner")
+        assert provider.calls == [("remove", 11)]
+    else:
+        assert report.run.error == failure
+        assert report.enabled and report.first_write and report.reviewed_fingerprint
+        assert restarted.reconcile(team.id, actor="runner").run.status == "success"
+        assert provider.calls == [("remove", 11), ("add", 13), ("add", 16)]
+
+
+@pytest.mark.parametrize("failure", ["rate_limited", "time_budget_exhausted"])
+@pytest.mark.parametrize("loss", ["confirmation", "recovery", None])
+def test_partial_first_write_confirmation(store, monkeypatch, failure, loss):
+    check_partial_first_write_confirmation(store, monkeypatch, failure, loss)
