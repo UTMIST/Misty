@@ -841,3 +841,57 @@ def check_partial_first_write_confirmation(store, monkeypatch, failure, phase, l
 @pytest.mark.parametrize("loss", [True, False])
 def test_partial_first_write_confirmation(store, monkeypatch, failure, phase, loss):
     check_partial_first_write_confirmation(store, monkeypatch, failure, phase, loss)
+
+
+def check_roster_drift_before_rate_limit(store, recovery):
+    team = setup_team(store)
+    add_directory_member(store, team, 13)
+    provider = Provider()
+    sync = GitHubMembershipSync(store, provider)
+    sync.enable(team.id, sync.preview(team.id).plan, actor="admin")
+
+    def limited(*_):
+        raise GitHubProviderError("rate_limited")
+
+    eligible = provider.eligible
+    if recovery:
+        # The removal succeeded, but confirmation was interrupted.
+        def interrupt_confirmation(*_):
+            provider.eligible = limited
+
+        provider.fail = interrupt_confirmation
+        report = sync.reconcile(team.id, actor="runner")
+        assert report.enabled and report.first_write and report.run.error == "rate_limited"
+        provider.fail = None
+
+    provider.members[99] = github_member(99)
+    provider.eligible = limited
+    report = GitHubMembershipSync(store, provider).reconcile(team.id, actor="runner")
+    assert not report.enabled and report.run.error == "reviewed_plan_changed"
+
+    del provider.members[99]
+    provider.eligible = eligible
+    with pytest.raises(MembershipConflict, match="sync_paused"):
+        GitHubMembershipSync(store, provider).reconcile(team.id, actor="runner")
+    assert provider.calls == ([("remove", 11)] if recovery else [])
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+def test_roster_drift_before_rate_limit(store, recovery):
+    check_roster_drift_before_rate_limit(store, recovery)
+
+
+def test_legacy_review_requires_fresh_approval(store):
+    team = setup_team(store)
+    provider = Provider()
+    sync = GitHubMembershipSync(store, provider)
+    state = sync.enable(team.id, sync.preview(team.id).plan, actor="admin")
+    with store.try_lock_github_membership(team.id, actor="admin") as lock:
+        state.reviewed_fingerprint = state.reviewed_fingerprint.split(".")[-1]
+        lock.save(state)
+
+    report = sync.reconcile(team.id, actor="runner")
+    assert not report.enabled and report.run.error == "reviewed_plan_changed"
+    assert provider.calls == []
+    sync.enable(team.id, sync.preview(team.id).plan, actor="admin")
+    assert sync.reconcile(team.id, actor="runner").run.status == "success"

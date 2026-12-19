@@ -1254,3 +1254,10 @@ def test_partial_first_write_confirmation(adapter, monkeypatch, failure, phase, 
     from test_github_memberships import check_partial_first_write_confirmation
 
     check_partial_first_write_confirmation(adapter, monkeypatch, failure, phase, loss)
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+def test_roster_drift_before_rate_limit(adapter, recovery):
+    from test_github_memberships import check_roster_drift_before_rate_limit
+
+    check_roster_drift_before_rate_limit(adapter, recovery)

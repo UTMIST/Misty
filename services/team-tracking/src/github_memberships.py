@@ -175,10 +175,15 @@ class GitHubMembershipSync:
             )
         return preview
 
-    def _observe(self, mapping, protected_github_ids, deadline, approved_add_ids=()):
+    def _observe(self, mapping, protected_github_ids, deadline, state=None):
         _check_time(deadline)
         members = self._roster(mapping.team_id)
         roster = self.provider.snapshot(mapping)
+        if state is not None and state.reviewed_fingerprint is not None:
+            # A subsequent link or eligibility outage must not hide observed drift.
+            if not _matches_reviewed_roster(mapping, state, members, roster):
+                raise MembershipConflict("reviewed_plan_changed")
+        approved_add_ids = state.approved_add_ids if state is not None else ()
         preview = self._compare(
             mapping, members, roster, protected_github_ids, deadline, approved_add_ids
         )
@@ -231,7 +236,9 @@ class GitHubMembershipSync:
             state.version += 1
             state.protected_github_ids = preview.protected_github_ids
             state.approved_add_ids = [row.github_id for row in preview.adds]
-            state.reviewed_fingerprint = _plan(mapping, state, roster, members, preview, 0)
+            state.reviewed_fingerprint = _review_fingerprint(
+                mapping, state, members, roster, preview
+            )
             return lock.save(state)
 
     def pause(self, team_id, *, actor):
@@ -299,7 +306,7 @@ class GitHubMembershipSync:
         confirmed = 0
         try:
             members, roster, preview = self._observe(
-                mapping, state.protected_github_ids, deadline, state.approved_add_ids
+                mapping, state.protected_github_ids, deadline, state
             )
             changes = [("remove", member) for member in preview.removals]
             changes.extend(("add", member) for member in preview.adds)
@@ -308,7 +315,8 @@ class GitHubMembershipSync:
             run.unresolved = len(preview.unresolved)
             if state.reviewed_fingerprint is not None:
                 matches_review = (
-                    _plan(mapping, state, roster, members, preview, 0) == state.reviewed_fingerprint
+                    _review_fingerprint(mapping, state, members, roster, preview)
+                    == state.reviewed_fingerprint
                 )
                 recovered = not matches_review and _confirmed_first_write(
                     mapping, state, members, roster, preview
@@ -465,7 +473,14 @@ def _roster_identity(roster: GitHubRoster):
     return roster.organization_id, roster.team_id, roster.slug
 
 
-def _recovery_fingerprint(mapping, state, members, roster, preview, member_roles):
+def _roster_fingerprint(mapping, state, members, roster, member_roles=None, pending=None):
+    # Keep the evidence available before OAuth checks as a separate digest
+    # in both the approved and expected first-write fingerprints.
+    # For recovery the provider revision is unknown until after dispatch.
+    # Compare the expected roles and invitations directly in that case.
+    evidence = roster.revision
+    if member_roles is not None:
+        evidence = [member_roles, [invite.model_dump(mode="json") for invite in pending]]
     return _fingerprint(
         [
             str(mapping.team_id),
@@ -476,13 +491,34 @@ def _recovery_fingerprint(mapping, state, members, roster, preview, member_roles
             _roster_identity(roster),
             state.version,
             [member.model_dump(mode="json") for member in members],
-            member_roles,
-            preview.model_dump(
-                mode="json",
-                include={"adds", "removals", "pending", "unresolved", "protected_github_ids"},
-            ),
+            evidence,
         ]
     )
+
+
+def _review_fingerprint(mapping, state, members, roster, preview):
+    initial = _roster_fingerprint(mapping, state, members, roster)
+    return f"{initial}.{_plan(mapping, state, roster, members, preview, 0)}"
+
+
+def _recovery_fingerprint(mapping, state, members, roster, preview, member_roles):
+    expected = _roster_fingerprint(mapping, state, members, roster, member_roles, preview.pending)
+    remaining = preview.model_dump(
+        mode="json", include={"adds", "removals", "unresolved", "protected_github_ids"}
+    )
+    return f"{expected}.{_fingerprint(remaining)}"
+
+
+def _matches_reviewed_roster(mapping, state, members, roster):
+    current = _roster_fingerprint(mapping, state, members, roster)
+    if state.reviewed_fingerprint.startswith(f"{current}."):
+        return True
+    attempt = state.first_write
+    if attempt is None:
+        return False
+    roles, pending = _recovery_roster(attempt, roster)
+    recovered = _roster_fingerprint(mapping, state, members, roster, roles, pending)
+    return attempt.expected_fingerprint.startswith(f"{recovered}.")
 
 
 def _first_write(mapping, state, members, roster, preview, action, member):
@@ -504,26 +540,30 @@ def _first_write(mapping, state, members, roster, preview, action, member):
     )
 
 
-def _confirmed_first_write(mapping, state, members, roster, preview):
-    attempt = state.first_write
-    if attempt is None:
-        return False
+def _recovery_roster(attempt, roster):
     member_roles = _member_roles(roster)
+    pending = roster.pending
     member = attempt.member
     if attempt.action == "add" and member.github_id not in member_roles:
         # A single matching invitation explains a pending add. Normalize it
         # for the comparison only, leaving the reported roster and counts intact.
         matching = [
             invite
-            for invite in preview.pending
+            for invite in pending
             if invite.login and invite.login.lower() == member.login.lower()
         ]
-        if len(matching) != 1 or matching[0].role != "direct_member":
-            return False
-        preview = preview.model_copy(
-            update={"pending": [invite for invite in preview.pending if invite != matching[0]]}
-        )
-        member_roles[member.github_id] = (member.login.lower(), "member")
+        if len(matching) == 1 and matching[0].role == "direct_member":
+            pending = [invite for invite in pending if invite != matching[0]]
+            member_roles[member.github_id] = (member.login.lower(), "member")
+    return member_roles, pending
+
+
+def _confirmed_first_write(mapping, state, members, roster, preview):
+    attempt = state.first_write
+    if attempt is None:
+        return False
+    member_roles, pending = _recovery_roster(attempt, roster)
+    preview = preview.model_copy(update={"pending": pending})
     return (
         _recovery_fingerprint(mapping, state, members, roster, preview, member_roles)
         == attempt.expected_fingerprint

@@ -135,7 +135,10 @@ it retains the expected result alongside the approval. A timeout or rate limit
 alone keeps the approval for the next pass. On restart the runner can retry
 an unchanged plan or continue after confirming that only the expected change
 occurred. Other changes, including a GitHub team rename, pause the team for
-a new review. A definitive
+a new review. The runner checks the directory and GitHub rosters before
+link and eligibility calls, so a later rate limit cannot hide unrelated drift.
+Approvals awaiting their first confirmed write that lack a separate roster
+fingerprint pause for fresh review. A definitive
 `stale_roster` or `directory_changed` conflict during preflight or confirmation
 also triggers this pause. Reversing an observed change does not lift it.
 
