@@ -139,7 +139,7 @@ def _audit(request: Request, **fields) -> None:
 
 
 def _client_ip(request: Request) -> str | None:
-    candidate = client_identity(request, trust_proxy=get_settings().trust_proxy_headers)
+    candidate = client_identity(request)
     try:
         return str(ip_address(candidate))
     except ValueError:

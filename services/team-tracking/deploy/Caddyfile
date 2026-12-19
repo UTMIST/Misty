@@ -44,7 +44,7 @@ team-tracking.utmist.ca {
 
     # ---- Proxy ----
     reverse_proxy localhost:8000 {
-        # Forward the real client IP so the app-level audit log can see it
+        # Overwrite forwarding headers for a server configured to trust this proxy
         header_up X-Real-IP {remote_host}
         header_up X-Forwarded-For {remote_host}
         header_up X-Forwarded-Proto {scheme}

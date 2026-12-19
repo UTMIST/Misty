@@ -71,10 +71,9 @@ class Settings(BaseSettings):
 
     gateway_env: Literal["local", "staging", "production"] = "local"
 
-    # Trust only an ingress that overwrites X-Real-IP, such as Railway's public
-    # edge. X-Forwarded-For is ignored. Keep false for direct access or internal
-    # callers, whose headers are not sanitized by Railway's public edge.
+    # An authenticated ingress supplies the original client address over TLS.
     trust_proxy_headers: bool = False
+    gateway_ingress_secret: SecretStr = SecretStr("")
     login_status_per_minute: int = Field(default=600, ge=1, le=10000)
     edge_requests_per_minute: int = Field(default=1200, ge=120, le=20000)
 
@@ -120,6 +119,16 @@ class Settings(BaseSettings):
                 if target.fragment:
                     raise ValueError("MCP client redirect URIs must not have a fragment")
         return value
+
+    @model_validator(mode="after")
+    def require_ingress_secret(self):
+        if self.trust_proxy_headers:
+            secret = self.gateway_ingress_secret.get_secret_value()
+            if len(secret) < 32 or not all("!" <= c <= "~" for c in secret):
+                raise ValueError(
+                    "TRUST_PROXY_HEADERS requires a strong ASCII GATEWAY_INGRESS_SECRET"
+                )
+        return self
 
     @model_validator(mode="after")
     def status_capacity_has_edge_headroom(self):

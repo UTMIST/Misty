@@ -88,7 +88,7 @@ The auth machinery itself lives in the shared `platform_auth` package (`packages
 
 **Env bootstrap key.** The `API_KEY` setting is a deprecated grace-period key: if set and matched (constant-time compare), it grants `admin` scope so a brand-new deployment can reach the API before any DB keys exist. Every real consumer should have its own DB-issued key.
 
-**Audit middleware.** `AuditLogMiddleware` (from the shared `platform_auth` package, wired in directly in `src/api/app.py`) emits exactly one JSON line to stdout per request — method, path, status, duration, the resolved `key_name`, `is_bootstrap`, and the real client IP (read from `X-Real-IP`/`X-Forwarded-For` set by the reverse proxy). Auth stashes the resolved key on `request.state.auth_key`; the middleware reads it after the handler runs. Logging never fails the request. Ship stdout to any aggregator; grep by `key_name`/`status` for investigations (see [DEPLOYMENT.md](DEPLOYMENT.md)).
+**Audit middleware.** `AuditLogMiddleware` (from the shared `platform_auth` package, wired in directly in `src/api/app.py`) emits exactly one JSON line to stdout per request — method, path, status, duration, the resolved `key_name`, `is_bootstrap`, and the ASGI connection peer. Configure the ASGI server to trust only a verified reverse proxy when deriving the remote address. Auth stashes the resolved key on `request.state.auth_key`; the middleware reads it after the handler runs. Logging never fails the request. Ship stdout to any aggregator; grep by `key_name`/`status` for investigations (see [DEPLOYMENT.md](DEPLOYMENT.md)).
 
 **Self-introspection.** `GET /api-keys/self` returns the calling key's `{name, scopes}` sorted alphabetically. No additional scope required.
 
