@@ -104,3 +104,24 @@ def test_membership_link_requires_matching_current_generation():
     del report["generation"]
     with pytest.raises(GitHubProviderError, match="invalid_link_status"):
         client.linked(member)
+
+
+@pytest.mark.parametrize(
+    "status,detail", [(503, "directory_binding_rejected"), (409, "unknown_binding_error")]
+)
+def test_unknown_binding_errors_fail_closed(status, detail):
+    from contracts.github_memberships import DirectoryMember
+    from src.providers.github_teams import HttpGitHubMembershipsClient
+
+    client = HttpGitHubMembershipsClient(
+        url="https://connector.example",
+        key="fake",
+        client=httpx.Client(
+            transport=httpx.MockTransport(lambda _: httpx.Response(status, json={"detail": detail}))
+        ),
+    )
+    member = DirectoryMember(
+        person_id=uuid4(), github_id=44, login="current", generation=uuid4(), discord_id="566"
+    )
+    with pytest.raises(GitHubProviderError, match="provider_unavailable"):
+        client.linked(member)

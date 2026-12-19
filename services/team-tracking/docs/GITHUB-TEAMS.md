@@ -83,8 +83,9 @@ attempt. Transport failures, malformed responses, and ambiguous writes keep
 the reservation pending.
 
 Provider errors are static codes without vendor bodies.
-Provider requests have timeouts and a 64 KiB response cap; there are no automatic
-write retries. Keep the admin token outside logs and content-fetch tools.
+Provider requests have timeouts and a 64 KiB response cap, except for
+[invitation pages](../../connectors/docs/API.md#managed-github-team-membership).
+Writes have no automatic retries. Keep the admin token outside logs and content-fetch tools.
 
 Apply the revised directory migration 012 before enabling the routes. Disposable
 preview databases that ran the earlier 012 need a fresh migration before testing. Upgrade, downgrade one
@@ -128,7 +129,8 @@ approval in place.
 If the runner stops during its first write, it keeps the approval and the
 expected result of that write. On restart it can retry an unchanged plan or
 continue after confirming that only the expected change occurred. Other changes,
-including a GitHub team rename, pause the team for a new review.
+including a GitHub team rename, pause the team for a new review. Reversing
+an observed change does not lift that pause.
 
 Add one `protected_github_ids` query parameter per numeric account ID to preview
 preserving manually managed ordinary members. Send the same IDs with the plan
@@ -141,12 +143,15 @@ When re-enabling a paused team, include the IDs again to keep those protections.
   with active people. A GitHub account must have a verified directory identity
   and a fresh connector status for the same numeric account and link
   generation. The runner checks that link again before each addition.
-  An unresolved link is shown on the preview. When an active
+  A rejected Discord binding marks that person as `link_not_current`.
+  Connector outages still block the whole preview. When an active
   member still has a directory identity during relinking, its matching
   provider account is protected until the link resolves or is removed.
 - Adds use the ordinary GitHub `member` role and require current membership in
   the GitHub organization. Outside collaborators and pending organization
-  members are ineligible. Misty team administrators receive no automatic
+  members are ineligible. Organization owners appear as unresolved with
+  `organization_owner` and require manual review because they would join as
+  maintainers. Misty team administrators receive no automatic
   GitHub role elevation.
 - The reviewed policy preserves all maintainers, operator-protected accounts,
   and pending invitations. The preview reports the reason for each protected

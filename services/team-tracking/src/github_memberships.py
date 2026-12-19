@@ -151,16 +151,18 @@ class GitHubMembershipSync:
                 raise GitHubProviderError("inconsistent_provider_roster")
             addition = GitHubMember(github_id=github_id, login=member.login, role="member")
             _check_time(deadline)
-            if self.provider.eligible(mapping.organization_id, addition):
-                preview.adds.append(addition)
-            else:
-                preview.unresolved.append(
-                    UnresolvedMember(
-                        person_id=member.person_id,
-                        github_id=github_id,
-                        reason="organization_membership_required",
-                    )
-                )
+            try:
+                if self.provider.eligible(mapping.organization_id, addition):
+                    preview.adds.append(addition)
+                    continue
+                reason = "organization_membership_required"
+            except GitHubProviderError as error:
+                if error.code != "organization_owner":
+                    raise
+                reason = error.code
+            preview.unresolved.append(
+                UnresolvedMember(person_id=member.person_id, github_id=github_id, reason=reason)
+            )
         return preview
 
     def _observe(self, mapping, protected_github_ids, deadline):
@@ -338,7 +340,7 @@ class GitHubMembershipSync:
                     )
                     if not definitive:
                         raise
-                    if code == "organization_membership_required":
+                    if code in ("organization_membership_required", "organization_owner"):
                         if state.reviewed_fingerprint is not None:
                             _pause_sync(state)
                             raise MembershipConflict("reviewed_plan_changed") from error
@@ -356,6 +358,14 @@ class GitHubMembershipSync:
                     _check_time(deadline)
                     observed = self.provider.snapshot(mapping)
                     if not _matches_change(roster, observed, member, action):
+                        # An unchanged read can be a delayed write. A conflicting
+                        # observation must survive even if the drift is reversed.
+                        if (
+                            state.reviewed_fingerprint is not None
+                            and observed.revision != roster.revision
+                        ):
+                            _pause_sync(state)
+                            raise MembershipConflict("reviewed_plan_changed")
                         raise MembershipConflict("provider_changed")
                 except (GitHubProviderError, MembershipConflict) as error:
                     run.failures.append(

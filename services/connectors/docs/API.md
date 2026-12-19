@@ -381,7 +381,7 @@ exposed by this API.
 | Method and path | Scope | Result |
 |---|---|---|
 | GET `/github/teams/{id}/memberships?organization_id=<id>` | `github-memberships:read` | Complete roster with numeric IDs, the live team `slug`, member logins and roles, pending invitations, and a provider revision |
-| POST `/github/teams/membership-eligibility` | `github-memberships:read` | `{"eligible":true}` for an active organization member whose login matches the supplied numeric account ID |
+| POST `/github/teams/membership-eligibility` | `github-memberships:read` | `{"eligible":true}` for an active organization member with role `member` whose login matches the supplied numeric account ID |
 | POST `/github/teams/{id}/memberships` | `github-memberships:write` | One guarded add or remove, returning `state` of `active`, `pending` or `removed` |
 
 Eligibility accepts `organization_id`, `github_id` and `login`. A membership
@@ -390,9 +390,13 @@ change accepts those fields plus `action` (`add` or `remove`) and
 members, maintainers and invitations before checking the revision and exact
 target. A pending invitation's numeric ID identifies the invitation, and its
 optional login and organization invitation role do not establish membership.
-GitHub may return pending from an add, so count that separately from active.
+Eligibility and add preflight return `409 organization_owner` for organization
+owners. Their team membership requires manual review. GitHub may return
+pending from an add, so count that separately from active.
 
-Collections follow at most five 50-row pages each. At 250 members or 250
+Collections follow at most five 50-row pages each. Invitation pages allow
+200 KiB to accommodate nested inviter profiles. Other responses retain the
+64 KiB limit. At 250 members or 250
 pending invitations, additions fail with `pagination_limit` because either
 collection could grow. Removals remain available. Provider failures, pagination
 limits and inconsistent data return errors with no partial roster or successful

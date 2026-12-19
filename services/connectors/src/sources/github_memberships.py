@@ -111,7 +111,7 @@ class GitHubMembershipsProvider(GitHubTeamsProvider):
             raise GitHubTeamError("invalid_app_key") from None
         return (unsigned + b"." + encode(signature)).decode()
 
-    def _pages(self, path, deadline, **params):
+    def _pages(self, path, deadline, *, max_bytes=65536, **params):
         rows = []
         for page in range(1, MAX_PAGES + 1):
             if monotonic() >= deadline:
@@ -121,6 +121,7 @@ class GitHubMembershipsProvider(GitHubTeamsProvider):
                 path,
                 expected=200,
                 deadline=deadline,
+                max_bytes=max_bytes,
                 params={**params, "page": page, "per_page": PAGE_SIZE},
             )
             if not isinstance(data, list) or len(data) > PAGE_SIZE:
@@ -150,9 +151,10 @@ class GitHubMembershipsProvider(GitHubTeamsProvider):
                 for row in self._pages(f"{path}/members", deadline, role="maintainer")
             ]
             maintainers = {m.github_id: m.login.lower() for m in maintainer_rows}
+            # Each invitation embeds a full inviter profile. Allow 4 KiB per row.
             pending = [
                 TeamInvitation(invitation_id=row["id"], login=row["login"], role=row["role"])
-                for row in self._pages(f"{path}/invitations", deadline)
+                for row in self._pages(f"{path}/invitations", deadline, max_bytes=PAGE_SIZE * 4096)
             ]
         except (KeyError, TypeError, ValidationError):
             raise GitHubTeamError("invalid_provider_response") from None
@@ -227,7 +229,13 @@ class GitHubMembershipsProvider(GitHubTeamsProvider):
                 return False
             if row["state"] not in ("active", "pending"):
                 raise GitHubTeamError("invalid_provider_response")
-            return row["state"] == "active"
+            if row["state"] == "pending":
+                return False
+            if row["role"] == "admin":
+                raise GitHubTeamError("organization_owner")
+            if row["role"] != "member":
+                raise GitHubTeamError("invalid_provider_response")
+            return True
         except (KeyError, TypeError):
             raise GitHubTeamError("invalid_provider_response") from None
 

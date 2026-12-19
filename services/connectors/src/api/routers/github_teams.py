@@ -33,6 +33,7 @@ def _call(fn):
             "name_conflict",
             "stale_roster",
             "organization_membership_required",
+            "organization_owner",
         ):
             code = 409
         raise HTTPException(

@@ -23,6 +23,7 @@ class GitHub:
         self.rate_limit = False
         self.wrong_identity = False
         self.org_membership = "active"
+        self.org_role = "member"
         self.inherited = False
 
     def handle(self, request):
@@ -95,6 +96,7 @@ class GitHub:
                     "organization": {"id": 123},
                     "user": {"id": 4},
                     "state": self.org_membership,
+                    "role": self.org_role,
                 },
             )
         if path == TEAM + "/memberships/user-4":
@@ -153,13 +155,17 @@ def test_pagination_roles_pending_stale_guard_and_numeric_identity(monkeypatch):
     assert github.mutations == [("DELETE", TEAM + "/memberships/user-2")]
 
 
+@pytest.mark.parametrize("collection", ["members", "invitations"])
 @pytest.mark.parametrize("member_count", [250, 251])
-def test_membership_snapshot_at_pagination_limit(monkeypatch, member_count):
+def test_membership_snapshot_at_pagination_limit(monkeypatch, member_count, collection):
     github = GitHub()
     pages = []
 
     def handle(request):
-        if request.url.path != TEAM + "/members" or request.url.params["role"] != "all":
+        if (
+            request.url.path != f"{TEAM}/{collection}"
+            or request.url.params.get("role") == "maintainer"
+        ):
             return github.handle(request)
         page = int(request.url.params["page"])
         per_page = int(request.url.params["per_page"])
@@ -173,13 +179,63 @@ def test_membership_snapshot_at_pagination_limit(monkeypatch, member_count):
                 (page - 1) * per_page + 1, min(page * per_page, member_count) + 1
             )
         ]
+        if collection == "invitations":
+            login = "inviter-account-test"
+            url = f"https://api.github.com/users/{login}"
+            inviter = {
+                "id": 500,
+                "login": login,
+                "node_id": "fixture-node-id",
+                "avatar_url": "https://avatars.githubusercontent.com/u/500?v=4",
+                "gravatar_id": "",
+                "url": url,
+                "html_url": f"https://github.com/{login}",
+                "type": "User",
+                "site_admin": False,
+            }
+            for resource in (
+                "followers",
+                "following",
+                "gists",
+                "starred",
+                "subscriptions",
+                "organizations",
+                "repos",
+                "events",
+                "received_events",
+            ):
+                inviter[f"{resource}_url"] = f"{url}/{resource}"
+            inviter["following_url"] += "{/other_user}"
+            inviter["gists_url"] += "{/gist_id}"
+            inviter["starred_url"] += "{/owner}{/repo}"
+            inviter["events_url"] += "{/privacy}"
+            inviter["user_view_type"] = "public"
+            for row in rows:
+                row.update(
+                    role="direct_member",
+                    inviter=inviter,
+                    email="invited-member@example.test",
+                    team_count=1,
+                    created_at="2026-01-01T00:00:00Z",
+                    failed_at=None,
+                    failed_reason=None,
+                    invitation_teams_url=f"https://api.github.com/orgs/UTMIST/invitations/{row['id']}/teams",
+                    invitation_source="member",
+                    invitee_id=row["id"],
+                    node_id="fixture-invitation-id",
+                )
+            assert len(httpx.Response(200, json=rows).content) > 65536
         return httpx.Response(200, json=rows, headers=headers)
 
     provider = make_provider(handle)
     monkeypatch.setattr(provider, "_get_token", lambda **_: "test")
     if member_count == 250:
         snapshot = provider.snapshot(77, organization_id=123)
-        assert [member.github_id for member in snapshot.members] == list(range(1, 251))
+        if collection == "members":
+            assert [member.github_id for member in snapshot.members] == list(range(1, 251))
+        else:
+            assert [invite.invitation_id for invite in snapshot.pending] == list(range(1, 251))
+            assert "inviter" not in snapshot.model_dump_json()
     else:
         with pytest.raises(GitHubTeamError, match="^pagination_limit$"):
             provider.snapshot(77, organization_id=123)
@@ -269,6 +325,7 @@ def test_installation_mints_org_only_credentials_and_renews(monkeypatch):
                 "organization": {"id": 123},
                 "user": {"id": 4},
                 "state": "active",
+                "role": "member",
             },
         )
 
@@ -302,3 +359,29 @@ def test_full_collection_blocks_add_but_allows_removal(monkeypatch, full):
         provider.change(77, change(snapshot.revision, 4, "add"))
     assert github.mutations == []
     assert provider.change(77, change(snapshot.revision)) == "removed"
+
+
+@pytest.mark.parametrize(
+    "role,code", [("admin", "organization_owner"), ("unknown", "invalid_provider_response")]
+)
+def test_organization_role_checked_in_preview_and_before_put(monkeypatch, role, code):
+    github = GitHub()
+    provider = make_provider(github.handle)
+    monkeypatch.setattr(provider, "_get_token", lambda **_: "test")
+    revision = provider.snapshot(77, organization_id=123).revision
+    assert provider.eligible(123, 4, "user-4")
+    github.org_role = role
+    with pytest.raises(GitHubTeamError, match=code):
+        provider.eligible(123, 4, "user-4")
+    with pytest.raises(GitHubTeamError, match=code):
+        provider.change(77, change(revision, 4, "add"))
+    assert github.mutations == []
+
+
+def test_invitation_response_still_has_a_byte_limit(monkeypatch):
+    github = GitHub()
+    github.pending[0]["inviter"] = {"login": "x" * (201 * 1024)}
+    provider = make_provider(github.handle)
+    monkeypatch.setattr(provider, "_get_token", lambda **_: "test")
+    with pytest.raises(GitHubTeamError, match="invalid_provider_response"):
+        provider.snapshot(77, organization_id=123)

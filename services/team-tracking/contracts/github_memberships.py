@@ -47,7 +47,9 @@ class GitHubRoster(BaseModel):
 class UnresolvedMember(BaseModel):
     person_id: UUID
     github_id: int | None = None
-    reason: Literal["unlinked", "link_not_current", "organization_membership_required"]
+    reason: Literal[
+        "unlinked", "link_not_current", "organization_membership_required", "organization_owner"
+    ]
 
 
 class MembershipPreview(BaseModel):

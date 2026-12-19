@@ -31,7 +31,9 @@ class GitHubTeamsProvider:
     def _get_token(self, *, deadline=None):
         return self.token
 
-    def _read_response(self, method, path, *, expected=None, deadline=None, auth=None, **kwargs):
+    def _read_response(
+        self, method, path, *, expected=None, deadline=None, auth=None, max_bytes=65536, **kwargs
+    ):
         if not self.organization_id:
             raise GitHubTeamError("not_configured")
         if deadline is not None and monotonic() >= deadline:
@@ -82,7 +84,7 @@ class GitHubTeamsProvider:
                     content.extend(chunk)
                     if deadline is not None and monotonic() >= deadline:
                         raise GitHubTeamError("provider_timeout", uncertain=method != "GET")
-                    if len(content) > 65536:
+                    if len(content) > max_bytes:
                         raise GitHubTeamError(
                             "invalid_provider_response", uncertain=method != "GET"
                         )

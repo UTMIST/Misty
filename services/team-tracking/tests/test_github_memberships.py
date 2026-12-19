@@ -569,3 +569,106 @@ def test_eligibility_changes_during_first_removal_pause_sync(store, drift):
     with pytest.raises(MembershipConflict, match="sync_paused"):
         GitHubMembershipSync(store, provider).reconcile(team.id, actor="runner")
     assert provider.calls == [("remove", 11)]
+
+
+def check_first_write_rename_and_restore(store):
+    team = setup_team(store)
+    add_directory_member(store, team, 13)
+    provider = Provider()
+    sync = GitHubMembershipSync(store, provider)
+    sync.enable(team.id, sync.preview(team.id).plan, actor="admin")
+
+    def rename(action, member):
+        assert action == "remove"
+        provider.slug = "renamed"
+
+    provider.fail = rename
+    report = sync.reconcile(team.id, actor="runner")
+    assert not report.enabled and report.run.error == "reviewed_plan_changed"
+    assert report.first_write is None and report.reviewed_fingerprint is None
+    provider.slug = "github-ops"
+    provider.fail = None
+    restarted = GitHubMembershipSync(store, provider)
+    with pytest.raises(MembershipConflict, match="sync_paused"):
+        restarted.reconcile(team.id, actor="runner")
+    assert provider.calls == [("remove", 11)]
+    restarted.enable(team.id, restarted.preview(team.id).plan, actor="admin")
+    assert restarted.reconcile(team.id, actor="runner").run.status == "success"
+    assert provider.calls == [("remove", 11), ("add", 13)]
+
+
+def test_first_write_rename_and_restore(store):
+    check_first_write_rename_and_restore(store)
+
+
+def test_rejected_binding_protects_member_without_blocking_removal(store):
+    import httpx
+
+    from src.providers.github_teams import HttpGitHubMembershipsClient
+
+    team = setup_team(store)
+    add_directory_member(store, team, 13)
+    provider = Provider()
+    sync = GitHubMembershipSync(store, provider)
+    sync.enable(team.id, sync.preview(team.id).plan, actor="admin")
+    assert sync.reconcile(team.id, actor="runner").run.status == "success"
+
+    def rejected(request):
+        assert request.url.path == "/github/oauth/status"
+        return httpx.Response(409, json={"detail": "directory_binding_rejected"})
+
+    provider.linked = HttpGitHubMembershipsClient(
+        url="https://connector.example",
+        key="fake",
+        client=httpx.Client(transport=httpx.MockTransport(rejected)),
+    ).linked
+    provider.members[19] = github_member(19)
+    preview = sync.preview(team.id)
+    assert [m.reason for m in preview.unresolved] == ["link_not_current"]
+    assert (13, "link_not_current") in [(m.github_id, m.reason) for m in preview.protected]
+    assert sync.reconcile(team.id, actor="runner").run.status == "success"
+    assert provider.calls[-1] == ("remove", 19)
+    assert 13 in provider.members
+
+
+def test_owner_needs_manual_review_and_cannot_be_added(store):
+    team = setup_team(store)
+    add_directory_member(store, team, 13)
+    provider = Provider()
+    provider.members.pop(11)
+    sync = GitHubMembershipSync(store, provider)
+    sync.enable(team.id, sync.preview(team.id).plan, actor="admin")
+
+    def owner(*_):
+        raise GitHubProviderError("organization_owner")
+
+    provider.fail = owner
+    report = sync.reconcile(team.id, actor="runner")
+    assert not report.enabled and report.run.error == "reviewed_plan_changed"
+    provider.eligible = owner
+    preview = sync.preview(team.id)
+    assert preview.complete and not preview.adds
+    assert [(m.github_id, m.reason) for m in preview.unresolved] == [(13, "organization_owner")]
+
+
+def test_unchanged_confirmation_can_recover_delayed_removal(store):
+    team = setup_team(store)
+    add_directory_member(store, team, 13)
+    provider = Provider()
+    sync = GitHubMembershipSync(store, provider)
+    sync.enable(team.id, sync.preview(team.id).plan, actor="admin")
+    change = provider.change
+
+    def delayed_change(mapping, revision, member, action):
+        assert action == "remove" and member.github_id == 11
+        return "removed"
+
+    provider.change = delayed_change
+    report = sync.reconcile(team.id, actor="runner")
+    assert report.enabled and report.first_write and report.reviewed_fingerprint
+    assert report.run.error == "provider_changed"
+    provider.members.pop(11)
+    provider.change = change
+    recovered = GitHubMembershipSync(store, provider).reconcile(team.id, actor="runner")
+    assert recovered.run.status == "success"
+    assert provider.calls == [("add", 13)]

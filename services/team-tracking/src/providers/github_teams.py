@@ -131,9 +131,16 @@ class HttpGitHubMembershipsClient:
             if response.status_code == 200:
                 return result
             detail = result.get("detail")
+            if (
+                path == "/github/oauth/status"
+                and response.status_code == 409
+                and detail == "directory_binding_rejected"
+            ):
+                return {"status": "unlinked"}
             code = detail.get("code") if isinstance(detail, dict) else None
             if code in {
                 "stale_roster",
+                "organization_owner",
                 "organization_membership_required",
                 "pagination_limit",
                 "not_configured",
