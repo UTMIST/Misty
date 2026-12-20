@@ -97,10 +97,10 @@ def test_log_line_on_403_scope_denial(client, adapter, capsys):
     assert entry["key_name"] == "read-only"
 
 
-def test_log_line_respects_x_forwarded_for(client, capsys):
+def test_log_line_uses_connection_peer(client, capsys):
     client.get(
         "/role_kinds",
         headers={"X-API-Key": "env-test-key", "X-Forwarded-For": "203.0.113.7"},
     )
     entry = _last_log_line(capsys)
-    assert entry["remote"] == "203.0.113.7"
+    assert entry["remote"] == entry["peer"] == "testclient"

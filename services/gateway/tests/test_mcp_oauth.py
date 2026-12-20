@@ -706,22 +706,30 @@ def test_ip_start_limit_is_shared_with_other_apps(env):
     assert "Too many attempts" in response.text
 
 
-def test_login_page_uses_the_real_client_ip_from_trusted_proxy(monkeypatch):
+@pytest.mark.parametrize(
+    ("via_relay", "expected_ip"), [(True, "198.51.100.7"), (False, "192.0.2.10")]
+)
+def test_browser_login_quotas_use_ingress_identity(monkeypatch, via_relay, expected_ip):
+    secret = "synthetic-test-ingress-credential-32"
     monkeypatch.setenv("TRUST_PROXY_HEADERS", "true")
+    monkeypatch.setenv("GATEWAY_INGRESS_SECRET", secret)
     app, store, *_ = _build(monkeypatch)
     seen = []
     original = store.allow_login_request
 
     def record(owner, operation, client_ip, now, **kwargs):
-        seen.append((owner, client_ip))
+        seen.append((owner, operation, client_ip))
         return original(owner, operation, client_ip, now, **kwargs)
 
     store.allow_login_request = record
-    with TestClient(app, base_url=ORIGIN, follow_redirects=False) as client:
-        client.headers["X-Real-IP"] = "198.51.100.7"
-        open_login_page(client)
-        submit_email(client)
-    assert seen == [("mcp", "198.51.100.7")]
+    with TestClient(
+        app, base_url=ORIGIN, client=("192.0.2.10", 50000), follow_redirects=False
+    ) as client:
+        client.headers["X-Real-IP"] = "192.0.2.99"
+        if via_relay:
+            client.headers.update({"X-Misty-Ingress-Key": secret, "X-Misty-Client-IP": expected_ip})
+        sign_in(client)
+    assert seen == [("mcp", "start", expected_ip), ("mcp", "confirm", expected_ip)]
     get_settings.cache_clear()
 
 

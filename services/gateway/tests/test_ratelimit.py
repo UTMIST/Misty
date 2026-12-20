@@ -5,7 +5,7 @@ import pytest
 
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
-from starlette.requests import Request
+from pydantic import SecretStr
 
 from src.api.auth import require_scope
 from src.api.deps import get_storage
@@ -15,7 +15,6 @@ from src.api.ratelimit import (
     ClientRateLimitMiddleware,
     FixedWindowCounter,
     build_key_rate_limit,
-    client_identity,
 )
 from src.storage.in_memory import InMemoryStorageAdapter
 
@@ -87,42 +86,16 @@ def test_restarting_a_window_moves_an_entry_to_the_back():
     assert set(c._hits) == {"a", "c"}
 
 
-# --- client_identity ----------------------------------------------------------
+_INGRESS_SECRET = SecretStr("synthetic-test-ingress-credential-32")
 
 
-def _request(headers: dict, peer: str = "10.0.0.1") -> Request:
-    raw = [(k.lower().encode(), v.encode()) for k, v in headers.items()]
-    return Request({"type": "http", "headers": raw, "client": (peer, 1234)})
-
-
-def test_untrusted_proxy_headers_are_ignored():
-    r = _request({"X-Forwarded-For": "1.2.3.4", "X-Real-IP": "5.6.7.8"})
-    assert client_identity(r, trust_proxy=False) == "10.0.0.1"
-
-
-def test_trusted_proxy_uses_real_ip_instead_of_the_forwarded_chain():
-    # Railway supplies the client in X-Real-IP; XFF may include a shared proxy hop.
-    r = _request({"X-Real-IP": "203.0.113.1", "X-Forwarded-For": "203.0.113.1, 100.64.0.2"})
-    assert client_identity(r, trust_proxy=True) == "203.0.113.1"
-
-
-@pytest.mark.parametrize("real_ip", [None, "", "not-an-ip", "1.2.3.4, 5.6.7.8"])
-def test_missing_or_invalid_real_ip_falls_back_to_peer(real_ip):
-    headers = {"X-Forwarded-For": "1.2.3.4"}
-    if real_ip is not None:
-        headers["X-Real-IP"] = real_ip
-    assert client_identity(_request(headers), trust_proxy=True) == "10.0.0.1"
-
-
-def test_duplicate_real_ip_headers_fall_back_to_peer():
-    request = Request(
-        {
-            "type": "http",
-            "headers": [(b"x-real-ip", b"203.0.113.1"), (b"x-real-ip", b"203.0.113.2")],
-            "client": ("10.0.0.1", 1234),
-        }
-    )
-    assert client_identity(request, trust_proxy=True) == "10.0.0.1"
+def _forwarded(address):
+    return {
+        "X-Misty-Ingress-Key": _INGRESS_SECRET.get_secret_value(),
+        "X-Misty-Client-IP": address,
+        "X-Railway-Edge": "test",
+        "X-Real-IP": "192.0.2.1",  # The second hop sees the relay.
+    }
 
 
 # --- per-IP middleware --------------------------------------------------------
@@ -141,7 +114,8 @@ def _ip_app(**kwargs) -> TestClient:
         return {"status": "ok"}
 
     app.add_middleware(ClientRateLimitMiddleware, **kwargs)
-    return TestClient(app)
+    app.add_middleware(AuditLogMiddleware, logger_name="gateway.audit")
+    return TestClient(app, client=("10.0.0.1", 1234))
 
 
 def test_ip_limit_applies_without_any_key():
@@ -161,9 +135,9 @@ def test_rotating_the_api_key_does_not_escape_the_ip_limit():
 
 
 def test_clients_behind_the_same_proxy_have_independent_budgets():
-    c = _ip_app(limit=2, window_s=60, trust_proxy=True)
-    first = {"X-Real-IP": "203.0.113.1", "X-Forwarded-For": "203.0.113.1, 100.64.0.2"}
-    second = {"X-Real-IP": "203.0.113.2", "X-Forwarded-For": "203.0.113.2, 100.64.0.2"}
+    c = _ip_app(limit=2, window_s=60, ingress_secret=_INGRESS_SECRET)
+    first = _forwarded("203.0.113.1")
+    second = _forwarded("203.0.113.2")
     for headers in (first, second):
         assert c.get("/x", headers=headers).status_code == 200
         assert c.get("/x", headers=headers).status_code == 200
@@ -174,9 +148,66 @@ def test_clients_behind_the_same_proxy_have_independent_budgets():
 
 
 def test_equivalent_ipv6_addresses_share_a_budget():
-    c = _ip_app(limit=1, window_s=60, trust_proxy=True)
-    assert c.get("/x", headers={"X-Real-IP": "2001:0db8:0000::1"}).status_code == 200
-    assert c.get("/x", headers={"X-Real-IP": "2001:db8::1"}).status_code == 429
+    c = _ip_app(limit=1, window_s=60, ingress_secret=_INGRESS_SECRET)
+    assert c.get("/x", headers=_forwarded("2001:0db8:0000::1")).status_code == 200
+    assert c.get("/x", headers=_forwarded("2001:db8::1")).status_code == 429
+
+
+@pytest.mark.parametrize("ingress", [None, _INGRESS_SECRET])
+def test_private_requests_use_peer_for_quota_and_audit(ingress, capsys):
+    c = _ip_app(limit=1, ingress_secret=ingress)
+    for i, status in enumerate((200, 429), 1):
+        headers = {"X-Real-IP": f"203.0.113.{i}", "X-Forwarded-For": "192.0.2.5"}
+        assert c.get("/x", headers=headers).status_code == status
+        entry = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+        assert entry["remote"] == entry["peer"] == "10.0.0.1"
+
+
+def test_verified_client_is_audited_on_success_and_quota_rejection(capsys):
+    c = _ip_app(limit=1, ingress_secret=_INGRESS_SECRET)
+    for address, status in [("::ffff:203.0.113.2", 200), ("203.0.113.2", 429)]:
+        assert c.get("/x", headers=_forwarded(address)).status_code == status
+        audit_line = capsys.readouterr().out.strip().splitlines()[-1]
+        assert _INGRESS_SECRET.get_secret_value() not in audit_line
+        entry = json.loads(audit_line)
+        assert entry["remote"] == "203.0.113.2"
+        assert entry["peer"] == "10.0.0.1"
+
+
+@pytest.mark.parametrize("address", ["", "not-an-ip", "192.0.2.1, 192.0.2.2", "fe80::1%en0"])
+def test_invalid_attested_address_is_refused(address):
+    assert (
+        _ip_app(ingress_secret=_INGRESS_SECRET).get("/x", headers=_forwarded(address)).status_code
+        == 403
+    )
+
+
+@pytest.mark.parametrize("duplicate", ["X-Misty-Ingress-Key", "X-Misty-Client-IP"])
+def test_duplicate_attestation_header_is_refused(duplicate):
+    headers = _forwarded("203.0.113.1")
+    values = [*headers.items(), (duplicate, headers[duplicate])]
+    assert _ip_app(ingress_secret=_INGRESS_SECRET).get("/x", headers=values).status_code == 403
+
+
+@pytest.mark.parametrize("ingress", [None, _INGRESS_SECRET])
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"X-Railway-Edge": "test", "X-Real-IP": "203.0.113.1"},
+        {"X-Misty-Client-IP": "203.0.113.1"},
+        {"X-Misty-Ingress-Key": _INGRESS_SECRET.get_secret_value()},
+        {"X-Misty-Ingress-Key": "invalid", "X-Misty-Client-IP": "203.0.113.1"},
+    ],
+)
+def test_unverified_forwarding_fails_closed_and_audits_peer(ingress, headers, capsys):
+    c = _ip_app(ingress_secret=ingress)
+    assert c.get("/x", headers=headers).status_code == 403
+    entry = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert entry["remote"] == entry["peer"] == "10.0.0.1"
+
+
+def test_peer_only_mode_refuses_relay_claims():
+    assert _ip_app().get("/x", headers=_forwarded("203.0.113.1")).status_code == 403
 
 
 @pytest.mark.parametrize("path", ["/health", "/health/ready"])
@@ -184,7 +215,7 @@ def test_health_is_exempt(path):
     # Deployment probes stay available; readiness bounds its DB work separately.
     c = _ip_app(limit=1, window_s=60)
     for _ in range(5):
-        assert c.get(path).status_code == 200
+        assert c.get(path, headers={"X-Railway-Edge": "test"}).status_code == 200
 
 
 # --- per-key quota ------------------------------------------------------------
