@@ -39,6 +39,10 @@ const SILENCE_MS = 5000;
 // Bounds provider spend if the command is left looping: each synthesis is one
 // short fixed sentence.
 const MAX_SYNTHESES = 200;
+// Silence sent after the last audio packet of each sentence, with the
+// connection still open and unmuted. Listeners hold audio in a jitter buffer,
+// so ending too soon can clip the end of a word.
+const TAILS_MS = [100, 500, 1500];
 
 export function voiceSpikeAllowed(env = process.env) {
   if (!env.RAILWAY_ENVIRONMENT_ID && !env.RAILWAY_ENVIRONMENT_NAME) return true;
@@ -91,6 +95,19 @@ export const voiceSpikeCommand = defineCommand({
           required: false,
           description: 'Leave self-mute on while playing (default: clear it, then restore it)',
         },
+        {
+          name: 'tail',
+          type: 'string',
+          required: false,
+          description: 'Silence sent after each sentence before ending, in ms (default 100)',
+          choices: TAILS_MS.map((ms) => ({ name: `${ms} ms`, value: String(ms) })),
+        },
+        {
+          name: 'attach',
+          type: 'boolean',
+          required: false,
+          description: 'Also attach the synthesized audio files to this private reply',
+        },
       ],
       handler: unreachable,
     },
@@ -128,10 +145,10 @@ function packetLabel(packetUs) {
   return packetUs.map((us) => `${us / 1000}`).join('/');
 }
 
-function renderSay(rows, { voice, keptMuted, usedRecording }) {
+function renderSay(rows, { voice, tailMs, keptMuted, usedRecording }) {
   const playable = rows.every((row) => row.packetUs?.length === 1 && row.packetUs[0] === 20_000);
   return [
-    `**Speech spike** (voice ${voice}; ${usedRecording ? 'on the live recording connection' : 'joined for this test'}; self-mute ${keptMuted ? 'left on' : 'cleared while playing'})`,
+    `**Speech spike** (voice ${voice}; ${usedRecording ? 'on the live recording connection' : 'joined for this test'}; self-mute ${keptMuted ? 'left on' : 'cleared while playing'}; ${tailMs} ms of trailing silence)`,
     '```',
     ' # chars  first  total  fetch  start  audio  played   wall  pkt_ms  ch',
     ...rows.map((row) =>
@@ -150,7 +167,7 @@ function renderSay(rows, { voice, keptMuted, usedRecording }) {
       ].join(''),
     ),
     '```',
-    'All times in ms. `first`/`total`: the provider’s first audio byte and last byte, measured in the meeting service. `fetch`: the bot’s whole request. `start`: play() until the player reports Playing. `audio`: length from the Opus packet headers. `played`: the player’s own progress count. `wall`: Playing until Idle, which includes five trailing silence frames.',
+    'All times in ms. `first`/`total`: the provider’s first audio byte and last byte, measured in the meeting service. `fetch`: the bot’s whole request. `start`: play() until the player reports Playing. `audio`: length from the Opus packet headers. `played`: the player’s own progress count. `wall`: Playing until Idle, which includes the trailing silence.',
     playable
       ? 'Every packet is 20 ms, the size Discord voice sends, so no transcoding was needed. Confirm by ear that speed and pitch were normal.'
       : '⚠️ Packets are not all 20 ms. The player sends one packet per 20 ms tick, so this audio will not play at the right speed without re-framing.',
@@ -248,6 +265,8 @@ export function createVoiceSpike({
       return reply('The synthesis limit for this deployment has been reached.');
     }
     const keptMuted = request.muted === true;
+    const tailMs = TAILS_MS.includes(Number(request.tail)) ? Number(request.tail) : TAILS_MS[0];
+    const files = [];
     const outcome = await withConnection(
       request,
       { keepMuted: keptMuted },
@@ -261,15 +280,24 @@ export function createVoiceSpike({
           const played = await playOnce(
             player,
             [speech.audio],
-            { inputType: StreamType.OggOpus, objectMode: false, silencePaddingFrames: 5 },
+            {
+              inputType: StreamType.OggOpus,
+              objectMode: false,
+              silencePaddingFrames: tailMs / 20,
+            },
             whole(speech.audioMs) ?? 30_000,
           );
           rows.push({ sentence: index + 1, fetchMs, ...speech, ...played, audio: undefined });
+          if (request.attach === true) {
+            files.push({ name: `${voice}-sentence-${index + 1}.ogg`, data: speech.audio });
+          }
         }
-        return renderSay(rows, { voice, keptMuted, ...used });
+        return renderSay(rows, { voice, tailMs, keptMuted, ...used });
       },
     );
-    return reply(outcome ?? 'Join the dev voice channel first, or start a recording.');
+    const payload = reply(outcome ?? 'Join the dev voice channel first, or start a recording.');
+    // Fixed synthetic sentences only. The handler sends these privately.
+    return outcome && files.length ? { ...payload, files } : payload;
   }
 
   async function silence(request) {
@@ -344,7 +372,18 @@ export async function handleVoiceSpikeInteraction(interaction, appContext) {
     sentence: interaction.options.getString('sentence'),
     voice: interaction.options.getString('voice'),
     muted: interaction.options.getBoolean('muted'),
+    tail: interaction.options.getString('tail'),
+    attach: interaction.options.getBoolean('attach'),
     state: interaction.options.getString('state'),
   });
-  return safeReply(interaction, payload);
+  const sent = await safeReply(interaction, payload);
+  if (payload?.files?.length) {
+    await interaction
+      .followUp({
+        files: payload.files.map((file) => ({ attachment: file.data, name: file.name })),
+        flags: MessageFlags.Ephemeral,
+      })
+      .catch(() => console.error('Could not deliver voice spike audio files'));
+  }
+  return sent;
 }

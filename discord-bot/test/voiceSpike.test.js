@@ -195,6 +195,27 @@ test('say passes the chosen provider voice through and falls back for an unknown
   assert.ok(choices.some((choice) => choice.value === 'polly-generative'));
 });
 
+test('say sends the chosen trailing silence and attaches the audio only when asked', async () => {
+  const fakes = harness();
+  const plain = await fakes.run({ subcommand: 'say' });
+  const long = await fakes.run({ subcommand: 'say', sentence: 'all', tail: '1500', attach: true });
+  const odd = await fakes.run({ subcommand: 'say', tail: '99999' });
+
+  assert.equal(plain.files, undefined);
+  assert.match(plain.content, /100 ms of trailing silence/);
+  assert.deepEqual(
+    fakes.resources.map((resource) => resource.options.silencePaddingFrames),
+    [5, 75, 75, 75, 5],
+  );
+  assert.match(long.content, /1500 ms of trailing silence/);
+  assert.deepEqual(
+    long.files.map((file) => file.name),
+    ['polly-neural-sentence-1.ogg', 'polly-neural-sentence-2.ogg', 'polly-neural-sentence-3.ogg'],
+  );
+  assert.ok(long.files.every((file) => Buffer.isBuffer(file.data)));
+  assert.match(odd.content, /100 ms of trailing silence/);
+});
+
 test('say with no recording joins self-muted, plays, and leaves', async () => {
   const fakes = harness();
   const payload = await fakes.run({ subcommand: 'say' });
@@ -388,7 +409,11 @@ test('the interaction is routed to the spike and answered privately', async () =
       voiceSpike: {
         run: async (request) => {
           ran.push(request);
-          return { content: 'done', ephemeral: true };
+          return {
+            content: 'done',
+            ephemeral: true,
+            files: [{ name: 'a.ogg', data: Buffer.from('ogg') }],
+          };
         },
       },
     },
@@ -402,8 +427,8 @@ test('the interaction is routed to the spike and answered privately', async () =
     isAutocomplete: () => false,
     options: {
       getSubcommand: () => 'say',
-      getString: (name) => ({ sentence: '3', voice: 'polly-neural' })[name] ?? null,
-      getBoolean: () => null,
+      getString: (name) => ({ sentence: '3', voice: 'polly-neural', tail: '500' })[name] ?? null,
+      getBoolean: (name) => (name === 'attach' ? true : null),
     },
     async deferReply(opts) {
       calls.push(['deferReply', opts]);
@@ -413,10 +438,21 @@ test('the interaction is routed to the spike and answered privately', async () =
     async editReply(body) {
       calls.push(['editReply', body]);
     },
+    async followUp(body) {
+      calls.push(['followUp', body]);
+    },
   });
 
   assert.equal(calls[0][1].flags, MessageFlags.Ephemeral);
   assert.equal(calls[1][1].content, 'done');
+  assert.equal(calls[1][1].files, undefined);
+  assert.deepEqual(calls[2], [
+    'followUp',
+    {
+      files: [{ attachment: Buffer.from('ogg'), name: 'a.ogg' }],
+      flags: MessageFlags.Ephemeral,
+    },
+  ]);
   assert.deepEqual(ran, [
     {
       guildId: 'g1',
@@ -426,6 +462,8 @@ test('the interaction is routed to the spike and answered privately', async () =
       sentence: '3',
       voice: 'polly-neural',
       muted: null,
+      tail: '500',
+      attach: true,
       state: null,
     },
   ]);
