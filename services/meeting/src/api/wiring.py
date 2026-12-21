@@ -94,12 +94,52 @@ def get_qna_runner() -> QnaRunner:
 
 
 @lru_cache(maxsize=1)
+def get_speech_synthesizers() -> dict:
+    """FastAPI dependency for the dev speech spike (#334): voice name ->
+    ``synthesize(text)``. A provider with no credentials configured contributes
+    no voices. Tests override it."""
+    from src.tts.elevenlabs import create_elevenlabs_synthesizer
+    from src.tts.polly import create_polly_synthesizer
+    from src.tts.spike import VOICES
+
+    settings = get_settings()
+    elevenlabs_key = settings.elevenlabs_api_key.get_secret_value()
+    synthesizers = {}
+    for name, (provider, options) in VOICES.items():
+        if provider == "polly":
+            synthesizers[name] = create_polly_synthesizer(settings.aws_region, **options)
+        elif provider == "elevenlabs" and elevenlabs_key:
+            synthesizers[name] = create_elevenlabs_synthesizer(
+                elevenlabs_key, voice_id=settings.elevenlabs_voice_id, **options
+            )
+    return synthesizers
+
+
+class TrailingSilence:
+    """Dev measurement switch (#334): how much zero-filled audio a Transcribe
+    stream may add after each pause. Read when a speaker's stream is created,
+    so a change applies to speakers first heard after it. Held in this process
+    only: it starts at zero, the unchanged audio path, and a restart returns it
+    there. Only the dev-only spike endpoint can change it."""
+
+    def __init__(self) -> None:
+        self.ms = 0
+
+
+@lru_cache(maxsize=1)
+def get_trailing_silence() -> TrailingSilence:
+    return TrailingSilence()
+
+
+@lru_cache(maxsize=1)
 def get_session_registry() -> SessionRegistry:
     """FastAPI dependency: process-wide ``SessionRegistry`` wired to real
     Opus/AWS/LLM adapters. Tests override via
     ``app.dependency_overrides[get_session_registry] = lambda: fake_registry``."""
     deps = {
-        "make_transcription_stream": lambda: create_transcription_stream(get_settings().aws_region),
+        "make_transcription_stream": lambda: create_transcription_stream(
+            get_settings().aws_region, trailing_silence_ms=get_trailing_silence().ms
+        ),
         "audio": AudioAdapter(),
         "report_builder": _build_report_builder(),
         "qna_runner": get_qna_runner().run,

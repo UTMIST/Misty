@@ -441,7 +441,10 @@ export function createMeetingSurface({
       ]);
       if (notice.status === 'rejected') console.warn('Could not report saved meeting status');
       if (pdf.status === 'rejected') throw pdf.reason;
-      return pdf.value;
+      // Measurement only (#334): pass the service's content-free Transcribe
+      // timing to whoever asked for the stop. Never posted to a channel.
+      const timing = report.transcribe_timing;
+      return timing ? { ...pdf.value, transcribeTiming: timing } : pdf.value;
     } catch (err) {
       console.error(`meetingSurface: error stopping meeting for guild ${guildId}:`, err);
       if (reason !== 'capture.stop_requested') {

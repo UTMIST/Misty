@@ -6,6 +6,7 @@ import { resolvePrincipal } from '../../auth/principal.js';
 import { authorize } from '../../auth/policy.js';
 import { DirectoryUnavailable } from '../../clients/directoryClient.js';
 import { humansIn } from './voice.js';
+import { renderTranscribeTiming } from '../../meeting/transcribeTiming.js';
 import { safeReply } from './interactions.js';
 
 // Recording drives Discord voice I/O, so both slash commands and helper actions
@@ -333,6 +334,9 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
           : null,
       );
     } else await reply("Couldn't determine whether the recording stopped.");
+    // Measurement only (#334): private to the person who stopped the recording.
+    const timing = renderTranscribeTiming(result.transcribeTiming);
+    if (timing) payload.content = `${payload.content}\n\n${timing}`;
     return payload;
   }
 
