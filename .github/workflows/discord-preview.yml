@@ -61,7 +61,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
       - name: Install Railway CLI
         run: npm install --global @railway/cli@5.49.6
       # The selector uses only Node built-ins. No PR source or dependencies

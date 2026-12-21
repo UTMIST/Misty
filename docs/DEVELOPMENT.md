@@ -43,7 +43,7 @@ DB-free.
 
 ## Quickstart
 
-Prerequisites: Docker, Python 3.11+, [`uv`](https://github.com/astral-sh/uv), Node 22.12+, git (see the runtime mismatch below).
+You need Docker, Python 3.11+, [`uv`](https://github.com/astral-sh/uv), Node 24+, and Git.
 
 **Directory API (team-tracking):**
 
@@ -160,10 +160,7 @@ Docker runs Postgres for the four database-backed services.
   subdirectory.
   No `ffmpeg` binary is needed anywhere, including for `meeting` — Opus decode
   runs in-process via PyAV, which bundles its own ffmpeg libraries.
-- **Node 22.12+** — required by the locked `@discordjs/voice` dependency.
-  The bot package declaration, Dockerfile and CI still select/allow Node 20;
-  this is an unresolved runtime/dependency mismatch, not a compatibility guarantee.
-  See the [bot prerequisites](../discord-bot/README.md#setup).
+- **Node 24+** for the [Discord bot](../discord-bot/README.md#setup).
   Check with `node --version`. The bot reads its `.env` via Node's built-in `--env-file`, so no `dotenv` package needed.
 
 Sanity check: `git --version`, `docker --version`, `uv --version`, `node --version`
@@ -581,7 +578,7 @@ before merging an update into `staging`. The CI and Docker pins update separatel
 - **`documentation-system-test`** — Postgres 16 service container, runs `alembic upgrade head`, then `pytest` with `RUN_PG_TESTS=1` and `RUN_PG_MIGRATION_TESTS=1` + ruff check/format
 - **`gateway-test`** — isolated wheel install, migration round trip, opt-in Postgres tests, pytest, ruff check/format, and a loopback login replay through directory, verification and the telemetry collector
 - **`node-test`** — the bot’s `node --test` suite, ESLint and Prettier `--check`, plus readiness-checker, promotion/sync and directory-key provisioning regressions
-- **`docker-build`** — builds *and boot-smoke-tests* every service image (`python -c "import src.api.app"` for the seven APIs, `node --check src/index.js` for the bot), plus the directory/gateway HTTP smoke check
+- **`docker-build`** — builds every service image, imports `src.api.app` for each API, checks the bot's `src/index.js` syntax, imports `@discordjs/voice`, and tests the gateway over HTTP against the directory and verification services
 
 The same jobs also run on pushes to `staging` and `main`, and on
 `merge_group` events targeting `staging`. Queue enforcement is configured
