@@ -303,13 +303,13 @@ export function createMeetingClient({
 
   // Measurement spike (#334): one FIXED synthetic sentence, chosen by index,
   // as Ogg Opus bytes plus the service's content-free timing headers.
-  async function speechSpike({ sentence, engine }) {
+  async function speechSpike({ sentence, voice }) {
     let resp;
     try {
       resp = await http.send('/spike/speech', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sentence, engine }),
+        body: JSON.stringify({ sentence, voice }),
       });
     } catch {
       throw new SpeechSpikeError(503);

@@ -5,16 +5,14 @@ and returns the Ogg Opus bytes, with content-free timing in response headers.
 It answers 404 everywhere except a local run and the Railway ``dev`` instance.
 """
 
-from typing import Literal
-
 from fastapi import APIRouter, Depends, HTTPException, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from src.api.auth import require_scope
 from src.api.routers.meetings import MEETINGS_SCOPE
-from src.api.wiring import get_speech_synthesizer
+from src.api.wiring import get_speech_synthesizers
 from src.config import get_settings, speech_spike_allowed
-from src.tts.spike import SENTENCES, SpeechProviderError, synthesize_fixed
+from src.tts.spike import DEFAULT_VOICE, SENTENCES, VOICES, SpeechProviderError, synthesize_fixed
 
 router = APIRouter()
 
@@ -22,7 +20,14 @@ router = APIRouter()
 class SpeechSpikeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     sentence: int = Field(ge=0, lt=len(SENTENCES))
-    engine: Literal["standard", "neural", "generative"] = "neural"
+    voice: str = DEFAULT_VOICE
+
+    @field_validator("voice")
+    @classmethod
+    def _known_voice(cls, value: str) -> str:
+        if value not in VOICES:
+            raise ValueError("unknown voice")
+        return value
 
 
 # A plain ``def`` on purpose: FastAPI runs it on its own worker threads, not on
@@ -31,12 +36,16 @@ class SpeechSpikeRequest(BaseModel):
 def spike_speech(
     request: SpeechSpikeRequest,
     _key=Depends(require_scope(MEETINGS_SCOPE)),
-    synthesize=Depends(get_speech_synthesizer),
+    synthesizers=Depends(get_speech_synthesizers),
 ) -> Response:
     if not speech_spike_allowed(get_settings()):
         raise HTTPException(status_code=404, detail="Not Found")
+    synthesize = synthesizers.get(request.voice)
+    if synthesize is None:
+        provider = VOICES[request.voice][0]
+        raise HTTPException(503, f"speech provider not configured: {provider}")
     try:
-        speech = synthesize_fixed(request.sentence, request.engine, synthesize)
+        speech = synthesize_fixed(request.sentence, synthesize)
     except SpeechProviderError as exc:
         raise HTTPException(502, f"speech provider error: {exc.code}") from None
     except ValueError:

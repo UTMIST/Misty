@@ -19,12 +19,20 @@ import { safeReply } from '../adapters/discord/interactions.js';
 //
 // It plays FIXED synthetic sentences (chosen by number; the text lives in the
 // meeting service) so three Discord behaviours can be observed in a real call:
-// whether Polly's Ogg Opus plays without transcoding and reports progress,
+// whether a provider's Ogg Opus plays without transcoding and reports progress,
 // whether changing self-mute disturbs capture, and whether the avatar ring
 // lights for silent audio. Replies are private and hold numbers only.
 
 const SENTENCES = 3;
-const ENGINES = ['neural', 'standard', 'generative'];
+// Must match the meeting service's voice names. One it does not know, or whose
+// provider has no credentials there, comes back as its refusal.
+const VOICES = [
+  'polly-neural',
+  'polly-standard',
+  'polly-generative',
+  'elevenlabs-flash',
+  'elevenlabs-v4-turbo',
+];
 // Discord's Opus silence frame, 20 ms.
 const SILENCE = Buffer.from([0xf8, 0xff, 0xfe]);
 const SILENCE_MS = 5000;
@@ -71,11 +79,11 @@ export const voiceSpikeCommand = defineCommand({
           ],
         },
         {
-          name: 'engine',
+          name: 'voice',
           type: 'string',
           required: false,
-          description: 'Polly engine (default neural)',
-          choices: ENGINES.map((engine) => ({ name: engine, value: engine })),
+          description: 'Provider and voice (default polly-neural)',
+          choices: VOICES.map((voice) => ({ name: voice, value: voice })),
         },
         {
           name: 'muted',
@@ -120,10 +128,10 @@ function packetLabel(packetUs) {
   return packetUs.map((us) => `${us / 1000}`).join('/');
 }
 
-function renderSay(rows, { engine, keptMuted, usedRecording }) {
+function renderSay(rows, { voice, keptMuted, usedRecording }) {
   const playable = rows.every((row) => row.packetUs?.length === 1 && row.packetUs[0] === 20_000);
   return [
-    `**Speech spike** (engine ${engine}; ${usedRecording ? 'on the live recording connection' : 'joined for this test'}; self-mute ${keptMuted ? 'left on' : 'cleared while playing'})`,
+    `**Speech spike** (voice ${voice}; ${usedRecording ? 'on the live recording connection' : 'joined for this test'}; self-mute ${keptMuted ? 'left on' : 'cleared while playing'})`,
     '```',
     ' # chars  first  total  fetch  start  audio  played   wall  pkt_ms  ch',
     ...rows.map((row) =>
@@ -142,7 +150,7 @@ function renderSay(rows, { engine, keptMuted, usedRecording }) {
       ].join(''),
     ),
     '```',
-    'All times in ms. `first`/`total`: Polly first audio byte and last byte, measured in the meeting service. `fetch`: the bot’s whole request. `start`: play() until the player reports Playing. `audio`: length from the Opus packet headers. `played`: the player’s own progress count. `wall`: Playing until Idle, which includes five trailing silence frames.',
+    'All times in ms. `first`/`total`: the provider’s first audio byte and last byte, measured in the meeting service. `fetch`: the bot’s whole request. `start`: play() until the player reports Playing. `audio`: length from the Opus packet headers. `played`: the player’s own progress count. `wall`: Playing until Idle, which includes five trailing silence frames.',
     playable
       ? 'Every packet is 20 ms, the size Discord voice sends, so no transcoding was needed. Confirm by ear that speed and pitch were normal.'
       : '⚠️ Packets are not all 20 ms. The player sends one packet per 20 ms tick, so this audio will not play at the right speed without re-framing.',
@@ -229,7 +237,7 @@ export function createVoiceSpike({
   }
 
   async function say(request) {
-    const engine = ENGINES.includes(request.engine) ? request.engine : 'neural';
+    const voice = VOICES.includes(request.voice) ? request.voice : VOICES[0];
     const chosen = request.sentence ?? '1';
     const indexes =
       chosen === 'all'
@@ -248,7 +256,7 @@ export function createVoiceSpike({
         for (const index of indexes) {
           syntheses += 1;
           const asked = monotonic();
-          const speech = await synthesize({ sentence: index, engine });
+          const speech = await synthesize({ sentence: index, voice });
           const fetchMs = Math.round(monotonic() - asked);
           const played = await playOnce(
             player,
@@ -258,7 +266,7 @@ export function createVoiceSpike({
           );
           rows.push({ sentence: index + 1, fetchMs, ...speech, ...played, audio: undefined });
         }
-        return renderSay(rows, { engine, keptMuted, ...used });
+        return renderSay(rows, { voice, keptMuted, ...used });
       },
     );
     return reply(outcome ?? 'Join the dev voice channel first, or start a recording.');
@@ -334,7 +342,7 @@ export async function handleVoiceSpikeInteraction(interaction, appContext) {
     voiceChannel: interaction.member?.voice?.channel ?? null,
     subcommand: interaction.options.getSubcommand(false),
     sentence: interaction.options.getString('sentence'),
-    engine: interaction.options.getString('engine'),
+    voice: interaction.options.getString('voice'),
     muted: interaction.options.getBoolean('muted'),
     state: interaction.options.getString('state'),
   });

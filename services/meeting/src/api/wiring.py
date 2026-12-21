@@ -94,11 +94,25 @@ def get_qna_runner() -> QnaRunner:
 
 
 @lru_cache(maxsize=1)
-def get_speech_synthesizer():
-    """FastAPI dependency for the dev speech spike (#334). Tests override it."""
+def get_speech_synthesizers() -> dict:
+    """FastAPI dependency for the dev speech spike (#334): voice name ->
+    ``synthesize(text)``. A provider with no credentials configured contributes
+    no voices. Tests override it."""
+    from src.tts.elevenlabs import create_elevenlabs_synthesizer
     from src.tts.polly import create_polly_synthesizer
+    from src.tts.spike import VOICES
 
-    return create_polly_synthesizer(get_settings().aws_region)
+    settings = get_settings()
+    elevenlabs_key = settings.elevenlabs_api_key.get_secret_value()
+    synthesizers = {}
+    for name, (provider, options) in VOICES.items():
+        if provider == "polly":
+            synthesizers[name] = create_polly_synthesizer(settings.aws_region, **options)
+        elif provider == "elevenlabs" and elevenlabs_key:
+            synthesizers[name] = create_elevenlabs_synthesizer(
+                elevenlabs_key, voice_id=settings.elevenlabs_voice_id, **options
+            )
+    return synthesizers
 
 
 @lru_cache(maxsize=1)

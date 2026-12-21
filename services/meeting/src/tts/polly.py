@@ -8,12 +8,12 @@ from src.tts.spike import SpeechProviderError
 _CHUNK_BYTES = 4096
 
 
-def create_polly_synthesizer(region: str):
-    """Returns ``synthesize(text=, voice=, engine=)``, yielding Ogg Opus chunks
-    at 48 kHz -- the only rate Polly offers for that format, and Discord's own."""
+def create_polly_synthesizer(region: str, *, engine: str, voice: str):
+    """Returns ``synthesize(text)``, yielding Ogg Opus chunks at 48 kHz -- the
+    only rate Polly offers for that format, and Discord's own."""
     client = None
 
-    def synthesize(*, text: str, voice: str, engine: str):
+    def synthesize(text: str):
         nonlocal client
         import boto3
         from botocore.exceptions import BotoCoreError, ClientError

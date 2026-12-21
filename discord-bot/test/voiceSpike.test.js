@@ -144,9 +144,9 @@ test('refuses outside the dev bot and outside the test server before doing anyth
 
 test('say on a live recording clears self-mute, plays, restores it, and keeps the connection', async () => {
   const fakes = harness({ connection: {} });
-  const payload = await fakes.run({ subcommand: 'say', sentence: '2', engine: 'standard' });
+  const payload = await fakes.run({ subcommand: 'say', sentence: '2', voice: 'polly-standard' });
 
-  assert.deepEqual(fakes.synthesized, [{ sentence: 1, engine: 'standard' }]);
+  assert.deepEqual(fakes.synthesized, [{ sentence: 1, voice: 'polly-standard' }]);
   assert.deepEqual(fakes.log, [
     'rejoin selfMute=false',
     'play',
@@ -160,13 +160,13 @@ test('say on a live recording clears self-mute, plays, restores it, and keeps th
     silencePaddingFrames: 5,
   });
   assert.equal(payload.ephemeral, true);
-  assert.match(payload.content, /engine standard; on the live recording connection/);
+  assert.match(payload.content, /voice polly-standard; on the live recording connection/);
   const row = payload.content.split('\n').find((line) => line.startsWith(' 2'));
   assert.deepEqual(row.trim().split(/\s+/), [
     '2', // sentence
     '63', // characters
-    '180', // Polly first byte
-    '250', // Polly total
+    '180', // provider first byte
+    '250', // provider total
     '300', // bot fetch
     '40', // player start
     '3200', // audio length from packet headers
@@ -178,11 +178,28 @@ test('say on a live recording clears self-mute, plays, restores it, and keeps th
   assert.match(payload.content, /no transcoding was needed/);
 });
 
+test('say passes the chosen provider voice through and falls back for an unknown one', async () => {
+  const fakes = harness();
+  const chosen = await fakes.run({ subcommand: 'say', voice: 'elevenlabs-flash' });
+  await fakes.run({ subcommand: 'say', voice: 'a-voice-nobody-defined' });
+
+  assert.deepEqual(fakes.synthesized, [
+    { sentence: 0, voice: 'elevenlabs-flash' },
+    { sentence: 0, voice: 'polly-neural' },
+  ]);
+  assert.match(chosen.content, /voice elevenlabs-flash; joined for this test/);
+  const choices = voiceSpikeCommand.subcommands
+    .find((sub) => sub.name === 'say')
+    .options.find((option) => option.name === 'voice').choices;
+  assert.ok(choices.some((choice) => choice.value === 'elevenlabs-v4-turbo'));
+  assert.ok(choices.some((choice) => choice.value === 'polly-generative'));
+});
+
 test('say with no recording joins self-muted, plays, and leaves', async () => {
   const fakes = harness();
   const payload = await fakes.run({ subcommand: 'say' });
 
-  assert.deepEqual(fakes.synthesized, [{ sentence: 0, engine: 'neural' }]);
+  assert.deepEqual(fakes.synthesized, [{ sentence: 0, voice: 'polly-neural' }]);
   assert.deepEqual(fakes.log, [
     'join selfMute=true selfDeaf=false',
     'rejoin selfMute=false',
@@ -385,7 +402,7 @@ test('the interaction is routed to the spike and answered privately', async () =
     isAutocomplete: () => false,
     options: {
       getSubcommand: () => 'say',
-      getString: (name) => ({ sentence: '3', engine: 'neural' })[name] ?? null,
+      getString: (name) => ({ sentence: '3', voice: 'polly-neural' })[name] ?? null,
       getBoolean: () => null,
     },
     async deferReply(opts) {
@@ -407,7 +424,7 @@ test('the interaction is routed to the spike and answered privately', async () =
       voiceChannel: { id: 'vc1' },
       subcommand: 'say',
       sentence: '3',
-      engine: 'neural',
+      voice: 'polly-neural',
       muted: null,
       state: null,
     },
@@ -446,12 +463,12 @@ test('speechSpike posts a sentence index and reads only numeric timing headers',
     }),
   );
 
-  const result = await client.speechSpike({ sentence: 2, engine: 'neural' });
+  const result = await client.speechSpike({ sentence: 2, voice: 'polly-neural' });
 
   assert.equal(requests[0].url, 'http://meeting.test/spike/speech');
   assert.equal(requests[0].init.method, 'POST');
   assert.equal(requests[0].init.headers['X-API-Key'], 'k');
-  assert.deepEqual(JSON.parse(requests[0].init.body), { sentence: 2, engine: 'neural' });
+  assert.deepEqual(JSON.parse(requests[0].init.body), { sentence: 2, voice: 'polly-neural' });
   assert.deepEqual(result, {
     audio: Buffer.from('ogg-bytes'),
     firstByteMs: 181,
@@ -468,24 +485,27 @@ test('speechSpike surfaces a provider code and drops any other detail', async ()
   const refused = clientReturning(
     Response.json({ detail: 'speech provider error: AccessDeniedException' }, { status: 502 }),
   );
-  await assert.rejects(refused.client.speechSpike({ sentence: 0, engine: 'neural' }), (error) => {
-    assert.ok(error instanceof SpeechSpikeError);
-    assert.equal(error.status, 502);
-    assert.equal(error.detail, 'speech provider error: AccessDeniedException');
-    return true;
-  });
+  await assert.rejects(
+    refused.client.speechSpike({ sentence: 0, voice: 'polly-neural' }),
+    (error) => {
+      assert.ok(error instanceof SpeechSpikeError);
+      assert.equal(error.status, 502);
+      assert.equal(error.detail, 'speech provider error: AccessDeniedException');
+      return true;
+    },
+  );
 
   const odd = clientReturning(
     Response.json({ detail: [{ msg: 'a <structured> validation error' }] }, { status: 422 }),
   );
-  await assert.rejects(odd.client.speechSpike({ sentence: 9, engine: 'neural' }), (error) => {
+  await assert.rejects(odd.client.speechSpike({ sentence: 9, voice: 'polly-neural' }), (error) => {
     assert.equal(error.status, 422);
     assert.equal(error.detail, '');
     return true;
   });
 
   const down = clientReturning(new Error('connect ECONNREFUSED'));
-  await assert.rejects(down.client.speechSpike({ sentence: 0, engine: 'neural' }), (error) => {
+  await assert.rejects(down.client.speechSpike({ sentence: 0, voice: 'polly-neural' }), (error) => {
     assert.equal(error.status, 503);
     assert.equal(error.detail, '');
     return true;

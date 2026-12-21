@@ -58,6 +58,10 @@ class Settings(BaseSettings):
     # Injected by Railway, never set by hand. Read only to keep the measurement
     # spike endpoint (#334) inside the persistent dev instance.
     railway_environment_name: str = ""
+    # Dev speech spike only (#334). With no key the ElevenLabs voices are simply
+    # not offered. SecretStr for the reason given above.
+    elevenlabs_api_key: SecretStr = SecretStr("")
+    elevenlabs_voice_id: str = "JBFqnCBsd6RMkjVDRZzb"
 
 
 def speech_spike_allowed(settings: Settings) -> bool:
