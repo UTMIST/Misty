@@ -58,8 +58,11 @@ def test_each_result_records_kind_and_time_since_audio_was_last_sent():
                 "at_ms": 170,
                 "since_audio_ms": 120,
                 "words": 1,
+                "audio_start_ms": 100,
                 "audio_end_ms": 300,
                 "audio_sent_ms": 20,
+                "first_word_ms": 100,
+                "last_word_ms": 100,
                 "closing": False,
             },
             {
@@ -67,8 +70,11 @@ def test_each_result_records_kind_and_time_since_audio_was_last_sent():
                 "at_ms": 870,
                 "since_audio_ms": 820,
                 "words": 2,
+                "audio_start_ms": 100,
                 "audio_end_ms": 900,
                 "audio_sent_ms": 20,
+                "first_word_ms": 100,
+                "last_word_ms": 512,
                 "closing": False,
             },
         ]

@@ -70,7 +70,16 @@ class ResultTiming:
             )
 
     def result(
-        self, *, partial: bool, words: int, audio_end_ms: int, audio_sent_ms: int, closing: bool
+        self,
+        *,
+        partial: bool,
+        words: int,
+        audio_end_ms: int,
+        audio_sent_ms: int,
+        closing: bool,
+        audio_start_ms: int | None = None,
+        first_word_ms: int | None = None,
+        last_word_ms: int | None = None,
     ) -> None:
         now = self._clock()
         self._counts["partials" if partial else "finals"] += 1
@@ -80,8 +89,11 @@ class ResultTiming:
                 "at_ms": self._ms(now),
                 "since_audio_ms": self._since_audio(now),
                 "words": words,
+                "audio_start_ms": audio_start_ms,
                 "audio_end_ms": audio_end_ms,
                 "audio_sent_ms": audio_sent_ms,
+                "first_word_ms": first_word_ms,
+                "last_word_ms": last_word_ms,
                 "closing": closing,
             }
         )

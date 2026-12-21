@@ -38,6 +38,9 @@ const timing = [
         since_audio_ms: 180,
         words: 9,
         audio_sent_ms: 4300,
+        audio_start_ms: 3000,
+        first_word_ms: 3010,
+        last_word_ms: 4050,
         audio_end_ms: 4150,
         closing: false,
       },
@@ -66,15 +69,15 @@ test('renders one row per final, pause and session end, collapsing partial runs'
   );
   const table = lines.slice(lines.indexOf('```') + 2, lines.lastIndexOf('```'));
   assert.deepEqual(table, [
-    '    4.5  partial x3, last             300      3     100',
+    '    4.5  partial x3, last             300      3     100    4.20                            4.10',
     '   19.2  session ended: idle        15000',
     '   24.2  audio resumed, gap         20000',
-    '   24.4  final                        180      9     150',
-    '   30.0  final (at stop)             5000      4     100',
+    '   24.4  final                        180      9     150    4.30    3.00    3.01    4.05    4.15',
+    '   30.0  final (at stop)             5000      4     100    6.00                            5.90',
   ]);
   assert.equal(
     lines[lines.indexOf('```') + 1],
-    '   at_s  event                since_audio  words  behind',
+    '   at_s  event                since_audio  words  behind    sent   start w_first  w_last     end',
   );
 });
 
@@ -111,9 +114,9 @@ test('added silence is summarized and marked where it began', () => {
     text,
   );
   assert.deepEqual(lines.slice(lines.indexOf('```') + 2, lines.lastIndexOf('```')), [
-    '    2.1  partial x1, last             100      3     100',
+    '    2.1  partial x1, last             100      3     100    2.00                            1.90',
     '    2.2  silence started              200',
-    '    2.7  final                        700      3       0',
+    '    2.7  final                        700      3       0    2.00                            2.00',
   ]);
 });
 

@@ -39,6 +39,10 @@ class TranscribeTimingEvent(BaseModel):
     # on the speaker's audio timeline, how much audio had been sent by then, and
     # whether it arrived after stop began closing the stream.
     words: int | None = None
+    # Where the result and its first and last word start, on the same timeline.
+    audio_start_ms: int | None = None
+    first_word_ms: int | None = None
+    last_word_ms: int | None = None
     audio_end_ms: int | None = None
     audio_sent_ms: int | None = None
     closing: bool = False

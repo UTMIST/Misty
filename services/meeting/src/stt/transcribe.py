@@ -475,6 +475,12 @@ class _StreamingTranscription:
                         self._timing.result(
                             partial=bool(result.is_partial),
                             words=len(words),
+                            audio_start_ms=_speech_ms(
+                                round((result.start_time or 0.0) * 1000), silences
+                            )
+                            + offset_ms,
+                            first_word_ms=words[0]["start_ms"] if words else None,
+                            last_word_ms=words[-1]["start_ms"] if words else None,
                             audio_end_ms=_speech_ms(
                                 round((result.end_time or 0.0) * 1000), silences
                             )

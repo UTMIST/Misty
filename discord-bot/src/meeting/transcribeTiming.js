@@ -46,10 +46,24 @@ function rows(events) {
   return out;
 }
 
-const line = (at, text, elapsed, words, behind) =>
-  [cell(at, 7), '  ', text.padEnd(20), cell(elapsed, 12), cell(words, 7), cell(behind, 8)]
+const line = (at, text, elapsed, words, behind, sent, start, first, last, end) =>
+  [
+    cell(at, 7),
+    '  ',
+    text.padEnd(20),
+    cell(elapsed, 12),
+    cell(words, 7),
+    cell(behind, 8),
+    cell(sent, 8),
+    cell(start, 8),
+    cell(first, 8),
+    cell(last, 8),
+    cell(end, 8),
+  ]
     .join('')
     .trimEnd();
+
+const seconds = (ms) => (whole(ms) === null ? '' : (ms / 1000).toFixed(2));
 
 function renderRow(row) {
   const at = whole(row.at_ms);
@@ -61,6 +75,11 @@ function renderRow(row) {
     row.kind === 'audio_resumed' ? whole(row.gap_ms) : whole(row.since_audio_ms),
     whole(row.words),
     sent === null || end === null ? '' : sent - end,
+    seconds(row.audio_sent_ms),
+    seconds(row.audio_start_ms),
+    seconds(row.first_word_ms),
+    seconds(row.last_word_ms),
+    seconds(row.audio_end_ms),
   );
 }
 
@@ -101,7 +120,20 @@ function renderStream(stream, index) {
   const shown = all.slice(-MAX_ROWS);
   if (shown.length) {
     lines.push('```');
-    lines.push(line('at_s', 'event', 'since_audio', 'words', 'behind'));
+    lines.push(
+      line(
+        'at_s',
+        'event',
+        'since_audio',
+        'words',
+        'behind',
+        'sent',
+        'start',
+        'w_first',
+        'w_last',
+        'end',
+      ),
+    );
     if (all.length > shown.length)
       lines.push(`(${all.length - shown.length} earlier rows omitted)`);
     lines.push(...shown.map(renderRow));
@@ -116,6 +148,7 @@ export function renderTranscribeTiming(streams) {
   return [
     '**Transcribe timing** (measurement for #334; counts and milliseconds only)',
     '`since_audio`: ms since speech audio was last sent on that stream. `behind`: audio sent minus where the result ends.',
+    'The last five columns are seconds on the speaker’s speech-only audio: how much had been sent, where the result starts, where its first and last words start, and where it ends.',
     ...streams.map(renderStream),
   ].join('\n');
 }
