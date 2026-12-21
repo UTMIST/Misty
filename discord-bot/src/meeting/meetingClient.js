@@ -344,5 +344,24 @@ export function createMeetingClient({
     };
   }
 
-  return { encodeFrame, openStream, getTranscript, stop, qna, speechSpike };
+  // Measurement spike (#334): how much silence the service may add after a
+  // pause, for speakers first heard from now on. Returns the value it set.
+  async function trailingSilenceSpike({ ms }) {
+    let resp;
+    try {
+      resp = await http.send('/spike/trailing-silence', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ms }),
+      });
+    } catch {
+      throw new SpeechSpikeError(503);
+    }
+    if (!resp.ok) throw new SpeechSpikeError(resp.status);
+    const body = await resp.json().catch(() => null);
+    if (!Number.isSafeInteger(body?.ms)) throw new SpeechSpikeError(502);
+    return body.ms;
+  }
+
+  return { encodeFrame, openStream, getTranscript, stop, qna, speechSpike, trailingSilenceSpike };
 }

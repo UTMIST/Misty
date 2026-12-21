@@ -115,13 +115,31 @@ def get_speech_synthesizers() -> dict:
     return synthesizers
 
 
+class TrailingSilence:
+    """Dev measurement switch (#334): how much zero-filled audio a Transcribe
+    stream may add after each pause. Read when a speaker's stream is created,
+    so a change applies to speakers first heard after it. Held in this process
+    only: it starts at zero, the unchanged audio path, and a restart returns it
+    there. Only the dev-only spike endpoint can change it."""
+
+    def __init__(self) -> None:
+        self.ms = 0
+
+
+@lru_cache(maxsize=1)
+def get_trailing_silence() -> TrailingSilence:
+    return TrailingSilence()
+
+
 @lru_cache(maxsize=1)
 def get_session_registry() -> SessionRegistry:
     """FastAPI dependency: process-wide ``SessionRegistry`` wired to real
     Opus/AWS/LLM adapters. Tests override via
     ``app.dependency_overrides[get_session_registry] = lambda: fake_registry``."""
     deps = {
-        "make_transcription_stream": lambda: create_transcription_stream(get_settings().aws_region),
+        "make_transcription_stream": lambda: create_transcription_stream(
+            get_settings().aws_region, trailing_silence_ms=get_trailing_silence().ms
+        ),
         "audio": AudioAdapter(),
         "report_builder": _build_report_builder(),
         "qna_runner": get_qna_runner().run,

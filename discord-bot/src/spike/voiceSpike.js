@@ -22,6 +22,10 @@ import { safeReply } from '../adapters/discord/interactions.js';
 // whether a provider's Ogg Opus plays without transcoding and reports progress,
 // whether changing self-mute disturbs capture, and whether the avatar ring
 // lights for silent audio. Replies are private and hold numbers only.
+//
+// `trail` is the odd one out: it plays nothing. It sets how much silence the
+// meeting service adds to Transcribe after a speaker pauses, so the effect on
+// dropped trailing sentences can be compared without a redeploy.
 
 const SENTENCES = 3;
 // Must match the meeting service's voice names. One it does not know, or whose
@@ -43,6 +47,9 @@ const MAX_SYNTHESES = 200;
 // connection still open and unmuted. Listeners hold audio in a jitter buffer,
 // so ending too soon can clip the end of a word.
 const TAILS_MS = [100, 500, 1500];
+// Silence the meeting service may add to Transcribe after each pause. Zero is
+// the unchanged audio path.
+const TRAILS_MS = [0, 300, 600, 1000, 2000];
 
 export function voiceSpikeAllowed(env = process.env) {
   if (!env.RAILWAY_ENVIRONMENT_ID && !env.RAILWAY_ENVIRONMENT_NAME) return true;
@@ -133,6 +140,20 @@ export const voiceSpikeCommand = defineCommand({
       description: 'Dev only: transmit five seconds of silent audio with self-mute off',
       handler: unreachable,
     },
+    {
+      name: 'trail',
+      description: 'Dev only: silence added to Transcribe after a pause, for new recordings',
+      options: [
+        {
+          name: 'ms',
+          type: 'string',
+          required: true,
+          description: 'Most silence per pause, in ms (0 turns it off)',
+          choices: TRAILS_MS.map((ms) => ({ name: `${ms} ms`, value: String(ms) })),
+        },
+      ],
+      handler: unreachable,
+    },
   ],
   handler: unreachable,
 });
@@ -176,6 +197,7 @@ function renderSay(rows, { voice, tailMs, keptMuted, usedRecording }) {
 
 export function createVoiceSpike({
   synthesize,
+  setTrailingSilence,
   getConnection = getVoiceConnection,
   join = joinVoiceChannel,
   connectionReady = (connection) => entersState(connection, VoiceConnectionStatus.Ready, 20_000),
@@ -331,12 +353,34 @@ export function createVoiceSpike({
     );
   }
 
+  async function trail(request) {
+    // Number(null) is 0, and a missing option must not quietly turn it off.
+    const ms = /^\d{1,4}$/.test(String(request.ms)) ? Number(request.ms) : NaN;
+    if (!TRAILS_MS.includes(ms)) return reply(`Choose one of ${TRAILS_MS.join(', ')} ms.`);
+    if (typeof setTrailingSilence !== 'function') {
+      return reply('The meeting service is not configured on this bot.');
+    }
+    try {
+      const set = await setTrailingSilence({ ms });
+      return reply(
+        set === 0
+          ? 'Trailing silence is **off**: recordings started from now on send Transcribe speech only, as usual.'
+          : `Trailing silence is **${set} ms**: in recordings started from now on, up to ${set} ms of silence follows each pause. It returns to off when the meeting service restarts.`,
+      );
+    } catch (error) {
+      return reply(
+        `Could not set trailing silence: ${error?.name === 'SpeechSpikeError' ? error.status : (error?.name ?? 'unknown error')}.`,
+      );
+    }
+  }
+
   async function run(request) {
     if (!voiceSpikeAllowed(request.env)) return reply('This command exists only on the dev bot.');
     if (!request.guildId || !request.testGuildId || request.guildId !== request.testGuildId) {
       return reply('This command works only in the dev test server.');
     }
     if (request.subcommand === 'mute') return mute(request);
+    if (request.subcommand === 'trail') return trail(request);
     if (!['say', 'silence'].includes(request.subcommand)) return reply('Unknown subcommand.');
     if (typeof synthesize !== 'function' && request.subcommand === 'say') {
       return reply('The meeting service is not configured on this bot.');
@@ -363,7 +407,10 @@ export function createVoiceSpike({
 
 export async function handleVoiceSpikeInteraction(interaction, appContext) {
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-  appContext.voiceSpike ??= createVoiceSpike({ synthesize: appContext.speechSpike });
+  appContext.voiceSpike ??= createVoiceSpike({
+    synthesize: appContext.speechSpike,
+    setTrailingSilence: appContext.trailingSilenceSpike,
+  });
   const payload = await appContext.voiceSpike.run({
     guildId: interaction.guildId,
     testGuildId: appContext.discordGuildId,
@@ -375,6 +422,7 @@ export async function handleVoiceSpikeInteraction(interaction, appContext) {
     tail: interaction.options.getString('tail'),
     attach: interaction.options.getBoolean('attach'),
     state: interaction.options.getString('state'),
+    ms: interaction.options.getString('ms'),
   });
   const sent = await safeReply(interaction, payload);
   if (payload?.files?.length) {

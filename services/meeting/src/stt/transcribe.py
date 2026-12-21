@@ -38,16 +38,45 @@ _MAX_BARREN_SESSIONS = 3
 # Consecutive session failures tolerated before this speaker is given up on.
 _MAX_SESSION_FAILURES = 3
 
+# Trailing silence (measurement, #334; off unless a stream is created with a
+# budget). Speech reaches Transcribe with nothing after its last frame, and a
+# sentence is only finalized once audio follows it. With a budget, the pump
+# sends zero-filled audio during a pause, never more than the wall-clock time
+# since the last speech frame, and stops at the budget or when speech resumes.
+#
+# The pause must outlast ordinary delivery jitter before silence starts, so a
+# late frame is not split from the word it belongs to.
+_SILENCE_START_MS = 200
+_SILENCE_TICK_S = 0.1
+_SILENCE_MAX_CHUNK_MS = 200
+
 _logger = logging.getLogger("meeting.audit")
 
 
-def _words_from_result(result, offset_ms: int = 0) -> list[dict]:
+def _speech_ms(session_ms: int, silences: list[list[int]]) -> int:
+    """Map a time on ONE AWS session's audio (speech plus any silence this
+    module inserted) back onto speech-only time, the timeline every caller of
+    ``words()`` expects. ``silences`` is ``[start_ms, length_ms]`` runs in
+    session time, in order. A time inside a run maps to the run's start."""
+    removed = 0
+    for start, length in silences:
+        if session_ms <= start:
+            break
+        removed += min(length, session_ms - start)
+    return session_ms - removed
+
+
+def _words_from_result(result, offset_ms: int = 0, silences=()) -> list[dict]:
     """Pronunciation items of a FINAL result, as {text, start_ms} shifted by
-    ``offset_ms`` (the audio already sent through earlier AWS sessions)."""
+    ``offset_ms`` (the audio already sent through earlier AWS sessions), with
+    any inserted ``silences`` taken back out."""
     if not result.alternatives:
         return []
     return [
-        {"text": item.content, "start_ms": round((item.start_time or 0.0) * 1000) + offset_ms}
+        {
+            "text": item.content,
+            "start_ms": _speech_ms(round((item.start_time or 0.0) * 1000), silences) + offset_ms,
+        }
         for item in (result.alternatives[0].items or [])
         if item.item_type == PRONUNCIATION_ITEM_TYPE
     ]
@@ -76,10 +105,27 @@ class _StreamingTranscription:
     ``sessions.py``'s anchors expect.
     """
 
-    def __init__(self, region: str, client=None, sample_rate: int = 16000, clock=time.monotonic):
+    def __init__(
+        self,
+        region: str,
+        client=None,
+        sample_rate: int = 16000,
+        clock=time.monotonic,
+        trailing_silence_ms: int = 0,
+    ):
         self._region = region
         self._client = client
         self._sample_rate = sample_rate
+        self._clock = clock
+        # Measurement only (#334). Zero leaves the audio path exactly as it was.
+        self._trailing_silence_ms = max(0, trailing_silence_ms)
+        self._last_speech: float | None = None
+        self._pause_silence_ms = 0
+        # This AWS session's audio so far, and the silence runs within it.
+        # Silence is never counted in the byte totals below: they describe the
+        # speaker's speech-only timeline and the flush outcome.
+        self._session_ms = 0.0
+        self._session_silences: list[list[int]] = []
         # Measurement only (#334): when each result arrived relative to the
         # audio sent on this stream. Counts and milliseconds, never content.
         self._timing = ResultTiming(clock)
@@ -157,7 +203,10 @@ class _StreamingTranscription:
 
     def timing(self) -> dict:
         """Content-free result timing for this stream. A read, like words()."""
-        return self._timing.snapshot(self._delivered_bytes // self._bytes_per_ms)
+        return {
+            **self._timing.snapshot(self._delivered_bytes // self._bytes_per_ms),
+            "trailing_silence_ms": self._trailing_silence_ms,
+        }
 
     def is_running(self) -> bool:
         return self._task is not None and not self._task.done()
@@ -345,7 +394,52 @@ class _StreamingTranscription:
         self._attempted_bytes += len(chunk)
         await stream.input_stream.send_audio_event(audio_chunk=chunk)
         self._delivered_bytes += len(chunk)
+        self._session_ms += len(chunk) / self._bytes_per_ms
+        self._last_speech = self._clock()
+        self._pause_silence_ms = 0
         self._timing.audio_sent()
+
+    def _silence_pending(self) -> bool:
+        """Whether the current pause still has silence budget to spend."""
+        return (
+            self._trailing_silence_ms > 0
+            and self._last_speech is not None
+            and not self._closing
+            and self._pause_silence_ms < self._trailing_silence_ms
+        )
+
+    async def _send_silence(self, stream) -> None:
+        """Send the silence this pause has earned so far, if any. Never more
+        than the time since the last speech frame, so the stream stays in real
+        time and nothing queues ahead of speech that resumes."""
+        if not self._silence_pending():
+            return  # stop began, or the budget was spent, while this tick waited
+        elapsed_ms = round((self._clock() - self._last_speech) * 1000)
+        if elapsed_ms < _SILENCE_START_MS:
+            return
+        owed_ms = min(elapsed_ms, self._trailing_silence_ms) - self._pause_silence_ms
+        owed_ms = min(owed_ms, _SILENCE_MAX_CHUNK_MS)
+        if owed_ms <= 0:
+            return
+        start_ms = round(self._session_ms)
+        try:
+            await stream.input_stream.send_audio_event(
+                audio_chunk=bytes(owed_ms * self._bytes_per_ms)
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 -- best effort; speech sends report real failures
+            # Spend the budget so a broken session is not retried every tick.
+            self._pause_silence_ms = self._trailing_silence_ms
+            return
+        self._timing.silence_sent(owed_ms, first=self._pause_silence_ms == 0)
+        self._pause_silence_ms += owed_ms
+        self._session_ms += owed_ms
+        last = self._session_silences[-1] if self._session_silences else None
+        if last is not None and last[0] + last[1] == start_ms:
+            last[1] += owed_ms
+        else:
+            self._session_silences.append([start_ms, owed_ms])
 
     async def _run_session(self, pending: list[bytes]) -> bool:
         """Run ONE AWS streaming session until it ends, feeding it queued audio.
@@ -367,6 +461,8 @@ class _StreamingTranscription:
             SESSION_CONNECT_TIMEOUT_S,
         )
         self._timing.session_opened()
+        self._session_ms = 0.0
+        self._session_silences = silences = []
 
         async def consume() -> None:
             try:
@@ -375,11 +471,14 @@ class _StreamingTranscription:
                     if transcript is None:
                         continue
                     for result in transcript.results or []:
-                        words = _words_from_result(result, offset_ms)
+                        words = _words_from_result(result, offset_ms, silences)
                         self._timing.result(
                             partial=bool(result.is_partial),
                             words=len(words),
-                            audio_end_ms=round((result.end_time or 0.0) * 1000) + offset_ms,
+                            audio_end_ms=_speech_ms(
+                                round((result.end_time or 0.0) * 1000), silences
+                            )
+                            + offset_ms,
                             audio_sent_ms=self._delivered_bytes // self._bytes_per_ms,
                             closing=self._closing,
                         )
@@ -409,15 +508,32 @@ class _StreamingTranscription:
                 chunk = pending.pop()
                 await self._send_chunk(stream, chunk)
 
+            get_next = None
             while True:
-                get_next = asyncio.ensure_future(self._queue.get())
+                if get_next is None:
+                    get_next = asyncio.ensure_future(self._queue.get())
                 try:
+                    # The timeout exists only while a pause has silence left to
+                    # send; otherwise this waits exactly as it always has.
                     await asyncio.wait(
-                        {get_next, consume_task}, return_when=asyncio.FIRST_COMPLETED
+                        {get_next, consume_task},
+                        timeout=_SILENCE_TICK_S if self._silence_pending() else None,
+                        return_when=asyncio.FIRST_COMPLETED,
                     )
                 except asyncio.CancelledError:
                     get_next.cancel()
                     raise
+
+                if not consume_task.done() and not get_next.done():
+                    # A tick with nothing new: the speaker is pausing. The read
+                    # stays pending across the send, so no chunk is ever taken
+                    # off the queue and then dropped.
+                    try:
+                        await self._send_silence(stream)
+                    except asyncio.CancelledError:
+                        get_next.cancel()
+                        raise
+                    continue
 
                 # Check the AWS side FIRST. asyncio.wait can return with BOTH
                 # ready, and if the queue wins that tie we would send audio into
@@ -441,6 +557,7 @@ class _StreamingTranscription:
                     return False
 
                 chunk = get_next.result()
+                get_next = None
                 if chunk is None:  # sentinel from aclose()
                     ended = True
                     await self._flush(stream, consume_task)
@@ -470,8 +587,18 @@ class _StreamingTranscription:
 
 
 def create_transcription_stream(
-    region: str, client=None, sample_rate: int = 16000, clock=time.monotonic
+    region: str,
+    client=None,
+    sample_rate: int = 16000,
+    clock=time.monotonic,
+    trailing_silence_ms: int = 0,
 ):
     """Build one speaker's persistent transcription stream. ``client`` is
     injectable (tests use a fake, no network)."""
-    return _StreamingTranscription(region, client=client, sample_rate=sample_rate, clock=clock)
+    return _StreamingTranscription(
+        region,
+        client=client,
+        sample_rate=sample_rate,
+        clock=clock,
+        trailing_silence_ms=trailing_silence_ms,
+    )

@@ -14,6 +14,7 @@ function percentile(sorted, fraction) {
 function label(event) {
   if (event.kind === 'final') return event.closing === true ? 'final (at stop)' : 'final';
   if (event.kind === 'audio_resumed') return 'audio resumed, gap';
+  if (event.kind === 'silence_started') return 'silence started';
   if (event.kind === 'session_ended') {
     const reason = ['idle', 'closed', 'error'].includes(event.reason) ? event.reason : 'unknown';
     return `session ended: ${reason}`;
@@ -67,8 +68,13 @@ function renderStream(stream, index) {
   const events = Array.isArray(stream?.events) ? stream.events : [];
   const audioMs = whole(stream?.audio_ms) ?? 0;
   const dropped = whole(stream?.events_dropped) ?? 0;
+  const trailing = whole(stream?.trailing_silence_ms) ?? 0;
+  const silenceMs = whole(stream?.silence_ms) ?? 0;
   const summary = [
     `${(audioMs / 1000).toFixed(1)} s audio`,
+    ...(trailing
+      ? [`${(silenceMs / 1000).toFixed(1)} s silence added (up to ${trailing} ms per pause)`]
+      : []),
     `${whole(stream?.sessions) ?? 0} AWS sessions`,
     `${whole(stream?.partials) ?? 0} partial`,
     `${whole(stream?.finals) ?? 0} final`,
@@ -109,7 +115,7 @@ export function renderTranscribeTiming(streams) {
   if (!Array.isArray(streams) || streams.length === 0) return null;
   return [
     '**Transcribe timing** (measurement for #334; counts and milliseconds only)',
-    '`since_audio`: ms since audio was last sent on that stream. `behind`: audio sent minus where the result ends.',
+    '`since_audio`: ms since speech audio was last sent on that stream. `behind`: audio sent minus where the result ends.',
     ...streams.map(renderStream),
   ].join('\n');
 }

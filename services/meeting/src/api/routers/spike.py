@@ -1,8 +1,10 @@
-"""Dev-only speech spike (measurement, #334). Not part of the product API.
+"""Dev-only measurement spikes (#334). Not part of the product API.
 
 ``POST /spike/speech`` synthesizes one of a fixed list of synthetic sentences
 and returns the Ogg Opus bytes, with content-free timing in response headers.
-It answers 404 everywhere except a local run and the Railway ``dev`` instance.
+``POST /spike/trailing-silence`` sets how much silence a Transcribe stream may
+add after a pause, for speakers first heard from then on.
+Both answer 404 everywhere except a local run and the Railway ``dev`` instance.
 """
 
 from fastapi import APIRouter, Depends, HTTPException, Response
@@ -10,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from src.api.auth import require_scope
 from src.api.routers.meetings import MEETINGS_SCOPE
-from src.api.wiring import get_speech_synthesizers
+from src.api.wiring import get_speech_synthesizers, get_trailing_silence
 from src.config import get_settings, speech_spike_allowed
 from src.tts.spike import DEFAULT_VOICE, SENTENCES, VOICES, SpeechProviderError, synthesize_fixed
 
@@ -63,3 +65,23 @@ def spike_speech(
             "X-Speech-Channels": str(speech.channels),
         },
     )
+
+
+MAX_TRAILING_SILENCE_MS = 3000
+
+
+class TrailingSilenceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ms: int = Field(ge=0, le=MAX_TRAILING_SILENCE_MS)
+
+
+@router.post("/spike/trailing-silence")
+def spike_trailing_silence(
+    request: TrailingSilenceRequest,
+    _key=Depends(require_scope(MEETINGS_SCOPE)),
+    trailing=Depends(get_trailing_silence),
+) -> dict:
+    if not speech_spike_allowed(get_settings()):
+        raise HTTPException(status_code=404, detail="Not Found")
+    trailing.ms = request.ms
+    return {"ms": trailing.ms}

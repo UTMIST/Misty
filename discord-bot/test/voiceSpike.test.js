@@ -34,7 +34,7 @@ test('the spike command stays out of the shared command map and builds for regis
   const data = buildDiscordData(voiceSpikeCommand);
   assert.deepEqual(
     data.options.map((option) => option.name),
-    ['say', 'mute', 'silence'],
+    ['say', 'mute', 'silence', 'trail'],
   );
   // No free-text option exists: sentences are chosen from fixed values.
   for (const sub of data.options) {
@@ -56,7 +56,7 @@ const speech = (overrides = {}) => ({
   ...overrides,
 });
 
-function harness({ connection, synthesize, join } = {}) {
+function harness({ connection, synthesize, join, setTrailingSilence } = {}) {
   const log = [];
   let clock = 0;
   const live =
@@ -76,6 +76,7 @@ function harness({ connection, synthesize, join } = {}) {
   const synthesized = [];
   const resources = [];
   const spike = createVoiceSpike({
+    setTrailingSilence,
     synthesize:
       synthesize ??
       (async (request) => {
@@ -132,8 +133,8 @@ test('refuses outside the dev bot and outside the test server before doing anyth
     { guildId: 'another-server' },
     { testGuildId: null },
   ]) {
-    for (const subcommand of ['say', 'mute', 'silence']) {
-      const payload = await fakes.run({ subcommand, state: 'off', ...request });
+    for (const subcommand of ['say', 'mute', 'silence', 'trail']) {
+      const payload = await fakes.run({ subcommand, state: 'off', ms: '600', ...request });
       assert.equal(payload.ephemeral, true);
       assert.match(payload.content, /only (on the dev bot|in the dev test server)/);
     }
@@ -465,6 +466,7 @@ test('the interaction is routed to the spike and answered privately', async () =
       tail: '500',
       attach: true,
       state: null,
+      ms: null,
     },
   ]);
 });
@@ -548,4 +550,69 @@ test('speechSpike surfaces a provider code and drops any other detail', async ()
     assert.equal(error.detail, '');
     return true;
   });
+});
+
+test('trail sets the silence budget on the meeting service and says what it set', async () => {
+  const asked = [];
+  const fakes = harness({
+    setTrailingSilence: async (request) => {
+      asked.push(request);
+      return request.ms;
+    },
+  });
+
+  const on = await fakes.run({ subcommand: 'trail', ms: '600' });
+  const off = await fakes.run({ subcommand: 'trail', ms: '0' });
+
+  assert.deepEqual(asked, [{ ms: 600 }, { ms: 0 }]);
+  assert.equal(on.ephemeral, true);
+  assert.match(on.content, /\*\*600 ms\*\*.*recordings started from now on/);
+  assert.match(off.content, /\*\*off\*\*/);
+  // It plays nothing and touches no voice connection.
+  assert.deepEqual(fakes.log, []);
+});
+
+test('trail accepts only the offered amounts and reports a refusal by status', async () => {
+  const asked = [];
+  const picky = harness({ setTrailingSilence: async (request) => asked.push(request) });
+  for (const ms of ['450', '-1', 'lots', null]) {
+    assert.match((await picky.run({ subcommand: 'trail', ms })).content, /Choose one of/);
+  }
+  assert.deepEqual(asked, []);
+
+  const refused = harness({
+    setTrailingSilence: async () => {
+      throw new SpeechSpikeError(404, 'anything the service said');
+    },
+  });
+  assert.equal(
+    (await refused.run({ subcommand: 'trail', ms: '600' })).content,
+    'Could not set trailing silence: 404.',
+  );
+
+  const unwired = harness();
+  assert.match(
+    (await unwired.run({ subcommand: 'trail', ms: '600' })).content,
+    /meeting service is not configured/,
+  );
+});
+
+test('trailingSilenceSpike posts the amount and returns what the service set', async () => {
+  const { client, requests } = clientReturning(Response.json({ ms: 600 }));
+
+  assert.equal(await client.trailingSilenceSpike({ ms: 600 }), 600);
+  assert.equal(requests[0].url, 'http://meeting.test/spike/trailing-silence');
+  assert.equal(requests[0].init.method, 'POST');
+  assert.deepEqual(JSON.parse(requests[0].init.body), { ms: 600 });
+
+  for (const [response, status] of [
+    [Response.json({ detail: 'Not Found' }, { status: 404 }), 404],
+    [Response.json({ ms: 'six hundred' }), 502],
+    [new Error('connect ECONNREFUSED'), 503],
+  ]) {
+    await assert.rejects(
+      clientReturning(response).client.trailingSilenceSpike({ ms: 600 }),
+      (error) => error instanceof SpeechSpikeError && error.status === status,
+    );
+  }
 });

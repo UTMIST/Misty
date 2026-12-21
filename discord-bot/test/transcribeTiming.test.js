@@ -78,6 +78,45 @@ test('renders one row per final, pause and session end, collapsing partial runs'
   );
 });
 
+test('added silence is summarized and marked where it began', () => {
+  const text = renderTranscribeTiming([
+    {
+      audio_ms: 2000,
+      sessions: 1,
+      partials: 1,
+      finals: 1,
+      events_dropped: 0,
+      silence_ms: 600,
+      trailing_silence_ms: 600,
+      events: [
+        partial(2100, 100, 2000, 1900),
+        { kind: 'silence_started', at_ms: 2200, since_audio_ms: 200 },
+        {
+          kind: 'final',
+          at_ms: 2700,
+          since_audio_ms: 700,
+          words: 3,
+          audio_sent_ms: 2000,
+          audio_end_ms: 2000,
+        },
+      ],
+    },
+  ]);
+  const lines = text.split('\n');
+
+  assert.ok(
+    lines.includes(
+      'Stream 1: 2.0 s audio, 0.6 s silence added (up to 600 ms per pause), 1 AWS sessions, 1 partial, 1 final',
+    ),
+    text,
+  );
+  assert.deepEqual(lines.slice(lines.indexOf('```') + 2, lines.lastIndexOf('```')), [
+    '    2.1  partial x1, last             100      3     100',
+    '    2.2  silence started              200',
+    '    2.7  final                        700      3       0',
+  ]);
+});
+
 test('returns null when the service sent no timing', () => {
   for (const absent of [undefined, null, [], 'x', {}]) {
     assert.equal(renderTranscribeTiming(absent), null);

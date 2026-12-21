@@ -22,7 +22,13 @@ class ResultTiming:
         self._origin = clock()
         self._last_audio: float | None = None
         self._events: list[dict] = []
-        self._counts = {"sessions": 0, "partials": 0, "finals": 0, "events_dropped": 0}
+        self._counts = {
+            "sessions": 0,
+            "partials": 0,
+            "finals": 0,
+            "events_dropped": 0,
+            "silence_ms": 0,
+        }
 
     def _ms(self, moment: float) -> int:
         return round((moment - self._origin) * 1000)
@@ -47,6 +53,21 @@ class ResultTiming:
         if gap is not None and gap >= AUDIO_GAP_MS:
             self._add({"kind": "audio_resumed", "at_ms": self._ms(now), "gap_ms": gap})
         self._last_audio = now
+
+    def silence_sent(self, ms: int, *, first: bool) -> None:
+        """Zero-filled audio sent during a pause. It is not "audio" for
+        ``since_audio``: that keeps measuring from the last speech frame, which
+        is what shows how soon after speech a final arrives."""
+        self._counts["silence_ms"] += ms
+        if first:
+            now = self._clock()
+            self._add(
+                {
+                    "kind": "silence_started",
+                    "at_ms": self._ms(now),
+                    "since_audio_ms": self._since_audio(now),
+                }
+            )
 
     def result(
         self, *, partial: bool, words: int, audio_end_ms: int, audio_sent_ms: int, closing: bool

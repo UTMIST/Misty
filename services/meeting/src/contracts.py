@@ -30,7 +30,7 @@ class TranscribeTimingEvent(BaseModel):
     """
 
     model_config = ConfigDict(extra="forbid")
-    kind: Literal["partial", "final", "audio_resumed", "session_ended"]
+    kind: Literal["partial", "final", "audio_resumed", "session_ended", "silence_started"]
     # Milliseconds since this speaker's stream was created (monotonic).
     at_ms: int
     # Milliseconds since audio was last sent on this stream.
@@ -55,6 +55,9 @@ class TranscribeStreamTiming(BaseModel):
     partials: int
     finals: int
     events_dropped: int
+    # Zero-filled audio added after pauses, and the most allowed per pause.
+    silence_ms: int = 0
+    trailing_silence_ms: int = 0
     events: list[TranscribeTimingEvent] = []
 
 
