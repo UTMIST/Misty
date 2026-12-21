@@ -5,7 +5,13 @@ from pydantic import ValidationError
 
 from platform_auth.telemetry import trace_headers
 
-from contracts.directory import RecruitmentAccess, CmsAccess, DirectoryTimeout, DirectoryUnavailable
+from contracts.directory import (
+    CmsAccess,
+    ComputeAccess,
+    DirectoryTimeout,
+    DirectoryUnavailable,
+    RecruitmentAccess,
+)
 
 _TIMEOUT = httpx.Timeout(5.0)
 
@@ -90,6 +96,13 @@ class HttpDirectoryClient:
             return CmsAccess.model_validate(result)
         except ValidationError:
             raise DirectoryUnavailable("invalid directory CMS access response") from None
+
+    def get_compute_access(self, person_id: str) -> ComputeAccess:
+        result = self._request("GET", f"/compute-access/people/{quote(person_id, safe='')}")
+        try:
+            return ComputeAccess.model_validate(result)
+        except ValidationError:
+            raise DirectoryUnavailable("invalid directory compute access response") from None
 
     def list_identifiers(self, person_id: str) -> list[dict]:
         result = self._request("GET", f"/people/{quote(person_id, safe='')}/identifiers")

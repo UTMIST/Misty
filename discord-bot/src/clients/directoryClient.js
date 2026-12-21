@@ -272,6 +272,57 @@ export function createDirectoryClient({ baseUrl, apiKey, fetchImpl = fetch }) {
       );
     },
 
+    async getComputeAccess(personId) {
+      return send(
+        `/compute-access/people/${encodeURIComponent(personId)}`,
+        {},
+        async (resp, parseJson) => {
+          if (!resp.ok) throw new DirectoryUnavailable('compute access unavailable');
+          const body = await parseJson(resp);
+          if (
+            typeof body?.active !== 'boolean' ||
+            typeof body.banned !== 'boolean' ||
+            (body.banned && typeof body.reason !== 'string') ||
+            (body.expires_at != null && Number.isNaN(Date.parse(body.expires_at)))
+          )
+            throw new DirectoryUnavailable('invalid compute access');
+          return body;
+        },
+      );
+    },
+
+    async changeComputeBan({ requesterId, personId, banned, reason, days }) {
+      return send(
+        '/compute-access/bans',
+        {
+          method: 'PATCH',
+          headers: { 'X-On-Behalf-Of': requesterId },
+          body: JSON.stringify({
+            person_id: personId,
+            banned,
+            ...(banned ? { reason, ...(days ? { days } : {}) } : {}),
+          }),
+        },
+        async (resp, parseJson) => {
+          if (resp.status === 401) return 'DIRECTORY_KEY_REFUSED';
+          if (resp.status === 403 || resp.status === 404) {
+            const body = await parseJson(resp).catch(() => null);
+            if (resp.status === 404)
+              return body?.detail === 'member not found' ? 'NOT_FOUND' : 'ENDPOINT_MISSING';
+            return body?.detail === 'missing scope: compute:write:delegated'
+              ? 'MISSING_SCOPE'
+              : 'FORBIDDEN';
+          }
+          if (resp.status === 400 || resp.status === 422) return 'INVALID';
+          if (resp.status === 200) {
+            const body = await parseJson(resp);
+            if (typeof body?.changed === 'boolean') return body.changed ? 'CHANGED' : 'UNCHANGED';
+          }
+          throw new DirectoryUnavailable('unconfirmed compute ban change');
+        },
+      );
+    },
+
     async changeCmsAccess({ requesterId, personId, roleId, grant }) {
       return send(
         '/cms-access/assignments',

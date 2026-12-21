@@ -1,7 +1,7 @@
 from contracts.github_identity import VerifiedGitHubIdentity
 from contracts.github import GitHubTeamMapping
 import threading
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
 from contracts.recruitment import (
@@ -23,6 +23,13 @@ from contracts.cms import (
     CmsGrant,
     CmsRole,
     WebsiteCmsRoleId,
+)
+from contracts.compute import (
+    ComputeAccess,
+    ComputeBan,
+    ComputeBanChange,
+    ComputeForbidden,
+    ComputeTargetMissing,
 )
 from contracts.types import (
     ApiKey,
@@ -104,6 +111,7 @@ class InMemoryStorageAdapter:
         self._cms_grants: dict[UUID, CmsGrant] = {}
         self._recruitment_owners: dict[UUID, RecruitmentOwnership] = {}
         self._recruitment_grants: dict[UUID, RecruitmentGrant] = {}
+        self._compute_bans: dict[UUID, ComputeBan] = {}
         # Publish account, team and membership changes atomically with grant checks.
         self._website_role_lock = threading.Lock()
         self._api_keys: dict[UUID, ApiKey] = {}
@@ -368,6 +376,71 @@ class InMemoryStorageAdapter:
                 assignment.revoked_by_person_id = payload.requester_id
                 assignment.updated_at = now
                 assignment.updated_by = actor
+            return True
+
+    # --- Compute access ---
+
+    def _compute_ban_in_force(self, person_id: UUID, now: datetime) -> ComputeBan | None:
+        return next(
+            (
+                ban
+                for ban in self._compute_bans.values()
+                if ban.person_id == person_id
+                and ban.lifted_at is None
+                and (ban.expires_at is None or ban.expires_at > now)
+            ),
+            None,
+        )
+
+    def get_compute_access(self, person_id: UUID) -> ComputeAccess:
+        with self._website_role_lock:
+            person = self._people.get(person_id)
+            ban = self._compute_ban_in_force(person_id, _now())
+            return ComputeAccess(
+                active=person is not None and person.active,
+                banned=ban is not None,
+                reason=ban.reason if ban else None,
+                expires_at=ban.expires_at if ban else None,
+            )
+
+    def change_compute_ban(
+        self, change: ComputeBanChange, *, requester_id: UUID, actor: str
+    ) -> bool:
+        with self._website_role_lock:
+            requester = self._people.get(requester_id)
+            if (
+                requester is None
+                or not requester.active
+                or requester.access_level not in ("admin", "superuser")
+            ):
+                raise ComputeForbidden()
+            target = self._people.get(change.person_id)
+            if target is None:
+                raise ComputeTargetMissing()
+            if requester.access_level != "superuser" and target.access_level != "member":
+                raise ComputeForbidden()
+            now = _now()
+            if not change.banned and self._compute_ban_in_force(target.id, now) is None:
+                return False
+            for ban in self._compute_bans.values():
+                if ban.person_id == target.id and ban.lifted_at is None:
+                    ban.lifted_at = now
+                    ban.lifted_by_person_id = requester_id
+                    ban.updated_at = now
+                    ban.updated_by = actor
+            if change.banned:
+                row = ComputeBan(
+                    id=uuid4(),
+                    person_id=target.id,
+                    reason=change.reason,
+                    banned_by_person_id=requester_id,
+                    expires_at=now + timedelta(days=change.days) if change.days else None,
+                    created_at=now,
+                    updated_at=now,
+                    created_by=actor,
+                    updated_by=actor,
+                )
+                self._compute_bans[row.id] = row
             return True
 
     # --- People ---

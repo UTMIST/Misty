@@ -13,6 +13,7 @@ from platform_auth.telemetry import active_span, span, trace_headers
 from contracts.directory import DirectoryClient, DirectoryTimeout, DirectoryUnavailable
 from contracts.login import (
     CmsAccessOut,
+    ComputeAccessOut,
     RecruitmentAccessOut,
     EmailConfirmIn,
     EmailConfirmOut,
@@ -345,3 +346,15 @@ def recruitment_access(
         department_ids=access.department_ids,
         issuer=_issuer(),
     )
+
+
+@router.get("/people/{person_id}/compute-access", response_model=ComputeAccessOut)
+def compute_access(
+    person_id: UUID,
+    key: AuthedKey = Depends(_login_key("compute:read")),
+    storage: StorageAdapter = Depends(get_storage),
+    directory: DirectoryClient = Depends(get_directory),
+) -> ComputeAccessOut:
+    _quota(storage, key.name, "status")
+    access = directory.get_compute_access(str(person_id))
+    return ComputeAccessOut(**access.model_dump(), issuer=_issuer())

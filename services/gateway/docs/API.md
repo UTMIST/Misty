@@ -225,6 +225,24 @@ department lists, mismatched issuers, and all errors as
 denials. A malformed directory response or an outage returns 503. Enforce the
 posting's current department and any destination department on the website.
 
+### Compute access
+
+`GET /v1/auth/people/{person_id}/compute-access` requires `compute:read`, with
+email login enabled. It shares the status quota, uses `Cache-Control: no-store`,
+and returns the issuer, activity and the
+[compute ban](../../team-tracking/docs/API.md#compute-access) in force.
+
+```json
+{"issuer":"misty:staging","active":true,"banned":true,"reason":"shared account","expires_at":"2027-01-08T15:00:00Z"}
+```
+
+`reason` and `expires_at` are `null` without a ban, and `expires_at` is `null`
+for a ban that lasts until lifted. An expired ban reads as not banned. Compute
+removes a banned person's account and restores it once the ban no longer reads
+as in force. A malformed directory response or an outage returns 503. Compute
+keeps its last known state on any error and never lifts a ban because a lookup
+failed.
+
 ### Limits and failures
 
 Login limits are persistent and atomic across concurrent requests and restarts.
@@ -234,7 +252,7 @@ Windows start on the first admitted request and expire after the duration below.
 |---|---|
 | App start requests | 30/minute, 300/hour |
 | App confirm requests | 60/minute |
-| App status/issuer/CMS/recruitment requests | `LOGIN_STATUS_PER_MINUTE` (default 600/minute), separate from login admission |
+| App status/issuer/CMS/recruitment/compute requests | `LOGIN_STATUS_PER_MINUTE` (default 600/minute), separate from login admission |
 | Backend-attested client IP | 5 starts/minute, 20 starts/hour, 30 confirms/minute, shared across apps |
 | Mailbox sends | 1/minute, 5/hour, 20/day, shared across apps |
 | Challenge guesses | 3, reserved before calling verification |
@@ -289,6 +307,7 @@ oversized body → 413; invalid input → 422; disabled login or unavailable ups
 5. Check status on protected compute requests (or adopt a documented short cache
    window). Fail closed on false, 429, timeout, or 5xx. An active Misty identity is
    eligibility; compute still owns its authorization and resource permissions.
+   With `compute:read`, also apply [compute bans](#compute-access).
 
 This is an email-code backchannel contract, not OIDC and not a bearer-token issuer.
 There are no refresh tokens, public browser callbacks, or compute sessions here.

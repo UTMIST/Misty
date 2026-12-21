@@ -410,3 +410,13 @@ explicit grants for active people and active owning teams reach the
 [gateway](../../gateway/docs/API.md#website-recruitment-access). Changes to a
 recipient's team membership do not revoke an explicit grant. Review grants
 when moving a department or offboarding someone.
+
+## Compute bans
+
+`compute_bans` records each ban from UTMIST compute with its reason, optional
+expiry, the human requester and the service actor. One unlifted row per person
+is the current ban. It is in force until someone lifts it or its expiry passes.
+A new ban closes the current row and adds another, so replaced, expired and
+lifted bans stay as history. A ban never changes `people.active`. The
+[gateway](../../gateway/docs/API.md#compute-access) reports it to the compute
+host, which removes and restores the account.

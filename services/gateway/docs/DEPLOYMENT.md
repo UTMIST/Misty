@@ -80,7 +80,8 @@ next request and preserves the original revocation audit metadata on repeat call
 To rotate, issue a new uniquely named key, update the consumer, then revoke the old
 key. The CLI rejects missing scopes, unknown scopes, and `admin`.
 
-The compute backend receives `auth:email` and `auth:status` for email login.
+The compute backend receives `auth:email` and `auth:status` for email login,
+and `compute:read` to apply [compute bans](#compute-access).
 `resolve:discord` remains independent; never grant unused scopes.
 
 ### Website CMS access
@@ -110,6 +111,15 @@ alongside `auth:email`, `auth:status` and `cms:read` where used. Keep the
 delegated write scope exclusive to the bot's directory key. Verify the
 [website response](API.md#website-recruitment-access) for a synthetic linked
 member before and after an owning-team admin grants and revokes a department role.
+
+## Compute access
+
+After the [directory migration and key changes](../../team-tracking/docs/DEPLOYMENT.md#compute-bans),
+rotate the gateway's team-tracking consumer key to include `compute:read`.
+Issue the compute backend a new key with `auth:email`, `auth:status` and
+`compute:read`, install it on the compute host, then revoke the old key.
+Verify the [compute response](API.md#compute-access) for a synthetic member
+before and after an admin bans and unbans them.
 
 ## Verify the deployment
 
@@ -200,7 +210,7 @@ See [the capacity contract](API.md#limits-and-failures).
 
    ```bash
    uv --directory services/gateway --project . run python -m src.cli issue \
-     --name compute --scopes auth:email auth:status
+     --name compute --scopes auth:email auth:status compute:read
    ```
 
 6. Store the `gw_` key only in compute's backend secret store. Implement the

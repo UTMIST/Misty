@@ -39,6 +39,7 @@ Each endpoint requires a specific scope. A key only reaches an endpoint if its s
 | Identifiers | `identifiers:read`, `identifiers:write` |
 | Channels | `channels:read`, `channels:write` |
 | Recruitment access | `recruitment:read`, `recruitment:write:delegated` |
+| Compute access | `compute:read`, `compute:write:delegated` |
 | CMS access | `cms:read`, `cms:write`, `cms:configure:delegated` |
 | Dev-only | `dev:spoof` — legacy marker; refused against `TT_ENV=production` at both issuance and request time |
 | Wildcard | `admin` — grants every scope, but does NOT satisfy the `dev:spoof` guard |
@@ -102,6 +103,24 @@ on an issued bot key. The bot supplies the linked caller's Misty UUID in
 returns 403 and an unknown or ineligible target returns 404. A concurrent
 registration to a different owner returns 409. Repeating a completed write
 returns `{"changed":false}`.
+
+## Compute access
+
+A compute ban removes one person's access to UTMIST compute and leaves their
+Misty account active.
+
+| Operation under `/compute-access` | Result |
+|---|---|
+| `GET /people/{person_id}` | Requires `compute:read`. Returns `active`, `banned`, and the `reason` and `expires_at` of the ban in force, both `null` when there is none. An unknown person is inactive and not banned. |
+| `PATCH /bans` | Send `person_id`, a boolean `banned`, and for a ban a `reason` of up to 200 characters, with no NUL, and optional `days` from 1 to 365. Omit `days` to ban until lifted. |
+
+`PATCH /bans` requires the literal `compute:write:delegated` scope on an issued
+bot key, with the linked caller's Misty UUID in `X-On-Behalf-Of`. An active
+admin can ban or unban members. Acting on an admin or superuser takes an active
+superuser. A missing requester returns 400, insufficient authority returns 403
+and an unknown person returns 404. A new ban replaces the one in force. Lifting
+a ban that is not in force returns `{"changed":false}`. A ban stops applying
+when its expiry passes, without a write.
 
 The picker and the write both check current authority. Active superusers can
 manage every registered role. Active directory admins need current membership

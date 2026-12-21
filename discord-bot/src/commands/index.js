@@ -14,6 +14,7 @@ import recruitmentAssignTeam from './recruitment-assign-team.js';
 import recruitmentAccess from './recruitment-access.js';
 import cmsAccess from './cms-access.js';
 import cmsAssignTeam from './cms-assign-team.js';
+import computeAccess from './compute-access.js';
 import help from './help.js';
 import record from './record.js';
 import qna from './qna.js';
@@ -40,6 +41,7 @@ export const commands = new Map([
   [recruitmentAccess.name, recruitmentAccess],
   [cmsAccess.name, cmsAccess],
   [cmsAssignTeam.name, cmsAssignTeam],
+  [computeAccess.name, computeAccess],
   [help.name, help],
   [record.name, record],
   [qna.name, qna],

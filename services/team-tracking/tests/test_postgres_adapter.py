@@ -1017,6 +1017,17 @@ def test_recruitment_access(adapter, monkeypatch):
     check_recruitment_access(adapter, today)
 
 
+def test_compute_access(adapter, monkeypatch):
+    from compute_cases import check_compute_access, moving_clock
+
+    check_compute_access(adapter, moving_clock(monkeypatch, postgres))
+    with adapter._engine.connect() as conn:
+        # Replaced, expired and lifted bans all stay as history.
+        assert conn.execute(
+            text("SELECT count(*), count(*) FILTER (WHERE lifted_at IS NULL) FROM compute_bans")
+        ).one() == (5, 1)
+
+
 def test_recruitment_owner_denies_admin_before_waiting_for_locks(adapter, clean_db):
     admin = adapter.create_person(
         PersonCreate(display_name="Admin", primary_email="admin@example.com", access_level="admin"),

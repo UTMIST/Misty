@@ -37,6 +37,7 @@ from contracts.recruitment import (
     RecruitmentRole,
 )
 from contracts.cms import CmsAccess, CmsAccessChange, WebsiteCmsRoleId
+from contracts.compute import ComputeAccess, ComputeBanChange
 
 
 class StorageAdapter(Protocol):
@@ -108,6 +109,24 @@ class StorageAdapter(Protocol):
 
         Return whether the assignment changed. An active superuser can manage any team’s
         roles. An active admin must be a current member of the owning team.
+        """
+        ...
+
+    def get_compute_access(self, person_id: UUID) -> ComputeAccess:
+        """Return active status and the ban in force, if any.
+
+        A ban is in force until it is lifted or its expiry passes. Unknown people are
+        inactive and not banned.
+        """
+        ...
+
+    def change_compute_ban(
+        self, change: ComputeBanChange, *, requester_id: UUID, actor: str
+    ) -> bool:
+        """Ban or unban a person. Return whether the ban in force changed.
+
+        The requester must be an active superuser, or an active admin acting on a member.
+        A new ban replaces the one in force. Earlier bans stay as history.
         """
         ...
 

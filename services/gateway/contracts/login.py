@@ -7,7 +7,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, IPvAnyAddress, SecretStr, field_validator
 
-from contracts.directory import CmsAccess, RecruitmentAccess
+from contracts.directory import CmsAccess, ComputeAccess, RecruitmentAccess
 
 
 class VerificationUnavailable(Exception):
@@ -93,6 +93,10 @@ class RecruitmentAccessOut(IssuerOut, RecruitmentAccess):
 
 
 class CmsAccessOut(IssuerOut, CmsAccess):
+    pass
+
+
+class ComputeAccessOut(IssuerOut, ComputeAccess):
     pass
 
 

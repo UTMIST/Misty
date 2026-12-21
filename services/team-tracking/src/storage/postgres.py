@@ -4,7 +4,7 @@ from contracts.github import GitHubTeamMapping
 from src.storage.schema import team_github_mappings
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
 from sqlalchemy import Table, Text, and_, delete, func, insert, or_, select, text, update
@@ -29,6 +29,12 @@ from contracts.cms import (
     CmsAccessNotFound,
     CmsRoleExists,
     WebsiteCmsRoleId,
+)
+from contracts.compute import (
+    ComputeAccess,
+    ComputeBanChange,
+    ComputeForbidden,
+    ComputeTargetMissing,
 )
 from contracts.types import (
     ApiKey,
@@ -62,6 +68,7 @@ from src.storage.schema import (
     recruitment_roles,
     cms_grants,
     cms_roles,
+    compute_bans,
     people,
     person_identifiers,
     providers,
@@ -589,6 +596,92 @@ class PostgresStorageAdapter:
                 grant,
                 actor,
             )
+
+    # --- Compute access ---
+
+    def get_compute_access(self, person_id: UUID) -> ComputeAccess:
+        bans = compute_bans.c
+        now = _now()
+        in_force = and_(
+            bans.person_id == people.c.id,
+            bans.lifted_at.is_(None),
+            or_(bans.expires_at.is_(None), bans.expires_at > now),
+        )
+        stmt = (
+            select(people.c.active, bans.id, bans.reason, bans.expires_at)
+            .select_from(people.outerjoin(compute_bans, in_force))
+            .where(people.c.id == person_id)
+        )
+        with self._engine.connect() as conn:
+            row = conn.execute(stmt).one_or_none()
+        if row is None:
+            return ComputeAccess(active=False, banned=False)
+        return ComputeAccess(
+            active=row.active,
+            banned=row.id is not None,
+            reason=row.reason,
+            expires_at=row.expires_at,
+        )
+
+    def change_compute_ban(
+        self, change: ComputeBanChange, *, requester_id: UUID, actor: str
+    ) -> bool:
+        bans = compute_bans.c
+        with self._engine.begin() as conn:
+            # Lock both people in ID order so changes to one person's ban queue up.
+            found = {
+                row.id: row
+                for row in conn.execute(
+                    select(people.c.id, people.c.active, people.c.access_level)
+                    .where(people.c.id.in_([requester_id, change.person_id]))
+                    .order_by(people.c.id)
+                    .with_for_update(key_share=True)
+                )
+            }
+            requester, target = found.get(requester_id), found.get(change.person_id)
+            if (
+                requester is None
+                or not requester.active
+                or requester.access_level not in ("admin", "superuser")
+            ):
+                raise ComputeForbidden()
+            if target is None:
+                raise ComputeTargetMissing()
+            if requester.access_level != "superuser" and target.access_level != "member":
+                raise ComputeForbidden()
+            now = _now()
+            unlifted = (bans.person_id == change.person_id, bans.lifted_at.is_(None))
+            if not change.banned and (
+                conn.scalar(
+                    select(bans.id).where(
+                        *unlifted, or_(bans.expires_at.is_(None), bans.expires_at > now)
+                    )
+                )
+                is None
+            ):
+                return False
+            conn.execute(
+                update(compute_bans)
+                .where(*unlifted)
+                .values(
+                    lifted_at=now,
+                    lifted_by_person_id=requester_id,
+                    updated_at=now,
+                    updated_by=actor,
+                )
+            )
+            if change.banned:
+                conn.execute(
+                    insert(compute_bans).values(
+                        person_id=change.person_id,
+                        reason=change.reason,
+                        banned_by_person_id=requester_id,
+                        expires_at=now + timedelta(days=change.days) if change.days else None,
+                        created_by=actor,
+                        updated_by=actor,
+                    )
+                )
+            return True
 
     # --- People ---
 
