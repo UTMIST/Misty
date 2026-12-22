@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol
 from uuid import UUID
@@ -8,6 +9,15 @@ class VerifiedMember:
     person_id: UUID
     display_name: str | None
     primary_email: str
+
+
+@dataclass(frozen=True)
+class TeamShareTarget:
+    team_id: UUID
+    slug: str
+    label: str
+    active: bool
+    synced_group_email: str | None
 
 
 class DirectoryUnavailable(Exception):
@@ -55,6 +65,19 @@ class DirectoryClient(Protocol):
     def get_active_member_by_verified_email(self, email: str) -> VerifiedMember | None:
         """Resolve a primary or verified additional email only when active=True.
         Returns None for unknown or retired people; raises DirectoryUnavailable on failure."""
+        ...
+
+    def is_person_active(self, person_id: UUID) -> bool:
+        """Return True iff person_id exists in directory with active=True.
+        Returns False for missing or retired people; raises DirectoryUnavailable on outage."""
+        ...
+
+    def resolve_teams_for_sharing(self, team_ids: Sequence[UUID]) -> dict[UUID, TeamShareTarget]:
+        """Resolve explicit team IDs to active state, labels, and healthy synced Google Groups.
+
+        Unknown team IDs are omitted from the returned dict; synced_group_email is
+        populated only when the team's managed Google Group has status == 'synced'
+        and a non-empty group_name. Raises DirectoryUnavailable on outage."""
         ...
 
     def get_team_id_by_synced_google_group(self, email: str) -> UUID | None:

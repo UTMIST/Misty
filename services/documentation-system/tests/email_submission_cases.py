@@ -24,8 +24,8 @@ RETIRED_ID = UUID("33333333-3333-3333-3333-333333333333")
 
 
 class Clock:
-    def __init__(self) -> None:
-        self.t = datetime(2026, 11, 27, 4, 0, tzinfo=timezone.utc)
+    def __init__(self, start: datetime | None = None) -> None:
+        self.t = start or datetime(2026, 11, 27, 4, 0, tzinfo=timezone.utc)
 
     def __call__(self) -> datetime:
         return self.t
@@ -760,10 +760,10 @@ class EmailSubmissionCases:
                 gmail.fail_inspect.add(mid)
 
         accepted_total = 0
-        # Batch size smaller than the 25-message Gmail page forces mid-page
-        # continuation via page-local scan_deferred_ids across all 21 pages.
-        for _ in range(70):
-            res = svc.poll(limit=10, max_pages=1, actor="email-poller")
+        # Batch size smaller than Gmail's page size forces mid-page continuation
+        # via page-local scan_deferred_ids across all pages past 500 deferred items.
+        for _ in range(300):
+            res = svc.poll(limit=3, max_pages=1, actor="email-poller")
             accepted_total += res.accepted
             if not res.has_more:
                 break

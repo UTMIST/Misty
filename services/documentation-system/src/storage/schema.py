@@ -344,6 +344,31 @@ email_submissions = Table(
     Column("subject", Text, nullable=True),
     Column("status", Text, nullable=False),
     Column("persistence_status", Text, nullable=False),
+    Column("doc_id", UUID(as_uuid=True), ForeignKey("docs.id"), nullable=True),
+    Column("google_document_id", Text, nullable=True, unique=True),
+    Column("doc_url", Text, nullable=True),
+    Column("create_attempt_id", UUID(as_uuid=True), nullable=True),
+    Column("create_lease_until", DateTime(timezone=True), nullable=True),
+    Column("persistence_attempts", Integer, nullable=False, server_default=text("0")),
+    Column("next_reconcile_at", DateTime(timezone=True), nullable=True),
+    Column("index_pending", Boolean, nullable=False, server_default=text("false")),
+    Column("sharing_sync_pending", Boolean, nullable=False, server_default=text("false")),
+    Column("submitter_share_active", Boolean, nullable=False, server_default=text("true")),
+    Column(
+        "audience_team_ids", ARRAY(UUID(as_uuid=True)), nullable=False, server_default=text("'{}'")
+    ),
+    Column("audience_team_labels", ARRAY(Text), nullable=False, server_default=text("'{}'")),
+    Column("audience_group_emails", ARRAY(Text), nullable=False, server_default=text("'{}'")),
+    Column("google_deleted_at", DateTime(timezone=True), nullable=True),
+    Column("google_deletions", JSONB, nullable=False, server_default=text("'{}'")),
+    Column(
+        "removed_google_document_ids",
+        ARRAY(Text),
+        nullable=False,
+        server_default=text("'{}'"),
+    ),
+    Column("removed_at", DateTime(timezone=True), nullable=True),
+    Column("removed_by", Text, nullable=True),
     Column("delimiter_detected", Boolean, nullable=False, server_default=text("false")),
     Column("truncated", Boolean, nullable=False, server_default=text("false")),
     Column("omitted_attachment_count", Integer, nullable=False, server_default=text("0")),
@@ -384,6 +409,7 @@ email_submissions = Table(
     ),
     Index("ix_email_submissions_submitter", "submitter_person_id", "created_at"),
     Index("ix_email_submissions_due", "next_attempt_at"),
+    Index("ix_email_submissions_reconcile", "next_attempt_at", "next_reconcile_at"),
 )
 
 email_processed_messages = Table(

@@ -88,10 +88,22 @@ class Providers:
             return httpx.Response(200, json=self.documents[url])
         if request.url.host == "llm":
             return self._embed(request)
-        assert request.url.host == "directory" and request.method == "GET"
+        assert request.url.host == "directory"
         path = request.url.path
         if self.directory_failure and self.directory_failure in path:
             return httpx.Response(503, json={"detail": "offline"})
+        if request.method == "POST" and path == "/people/search":
+            body = json.loads(request.content)
+            email = body["email"]
+            assert "email" not in str(request.url) and "@" not in str(request.url)
+            person = next((p for p, addr in EMAILS.items() if addr == email), None)
+            if person is None and email == "alice-alternate@example.test":
+                person = P1
+            return httpx.Response(
+                200,
+                json={"matches": [{"id": str(person)}] if person else [], "has_more": False},
+            )
+        assert request.method == "GET"
         if path == "/memberships":
             assert request.url.params["active_only"] == "true"
             teams = self.memberships[UUID(request.url.params["person_id"])]
@@ -102,14 +114,6 @@ class Providers:
                 eligible = eligible | self.individual_groups
             teams = self.source_memberships[UUID(path.split("/")[2])] & eligible
             return httpx.Response(200, json=[{"team_id": str(t)} for t in sorted(teams)])
-        if path.startswith("/people/by-email/"):
-            person = next((p for p, email in EMAILS.items() if path.endswith(email)), None)
-            return httpx.Response(200, json={"id": str(person)}) if person else httpx.Response(404)
-        if path.startswith("/people/by-identifier/email/"):
-            # A verified alternate email exercises the real directory client's fallback.
-            if path.endswith("alice-alternate@example.test"):
-                return httpx.Response(200, json={"id": str(P1)})
-            return httpx.Response(404)
         if path.startswith("/teams/by-synced-google-group/"):
             eligible = self.healthy_groups
             if request.url.params.get("include_individual") == "true":

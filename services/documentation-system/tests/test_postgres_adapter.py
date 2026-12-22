@@ -23,6 +23,7 @@ from tests.chunk_storage_cases import ChunkStorageCases, make_chunk, make_doc
 from tests.ingestion_retrieval_cases import IngestionRetrievalCases
 from tests.retrieval_cases import RetrievalCases
 from tests.fake_embedder import FAKE_MODEL
+from tests.email_pipeline_cases import EmailPipelineCases
 from tests.email_submission_cases import EmailSubmissionCases
 from tests.meeting_record_cases import MeetingRecordCases
 
@@ -36,6 +37,10 @@ class TestDocChunks(ChunkStorageCases):
 
 
 class TestEmailSubmissions(EmailSubmissionCases):
+    pass
+
+
+class TestEmailPipeline(EmailPipelineCases):
     pass
 
 
@@ -1060,6 +1065,174 @@ def test_email_submission_storage_error_omits_private_mail_parameters(adapter):
                 ):
                     assert secret not in str(exc)
                     assert secret not in tb
+    finally:
+        timed.dispose()
+        blocker.dispose()
+
+
+def test_catalog_email_submission_storage_error_omits_private_content_parameters(adapter):
+    import traceback
+
+    from contracts.email import EmailStorageError, EmailSubmission
+    from contracts.fetcher import FetchResult
+
+    now = datetime.now(timezone.utc)
+    person_id = uuid4()
+    stored, _ = adapter.put_email_submission(
+        EmailSubmission(
+            submission_id=uuid4(),
+            mailbox_identity="misty@utmist.ca",
+            gmail_message_id="msg_cat_lock",
+            gmail_thread_id="thr_cat_lock",
+            outer_message_id="<cat-lock@utoronto.ca>",
+            submitter_person_id=person_id,
+            submitter_label="Private Member",
+            verified_sender_email="secret-catalog@utoronto.ca",
+            auth_mechanism="dmarc_pass",
+            received_at=now,
+            subject="Confidential Catalog Subject",
+            google_document_id="gdoc_cat_lock_1",
+            doc_url="https://docs.google.com/document/d/gdoc_cat_lock_1/edit",
+            pending_payload={"forwarded_body": "TOP-SECRET-PENDING-PAYLOAD-999"},
+            created_at=now,
+            updated_at=now,
+            created_by="email-poller",
+            updated_by="email-poller",
+        )
+    )
+    grant = SourceGrant(
+        grantee_type="person",
+        grantee_id=person_id,
+        source_permission_id="user:secret",
+        source_principal="secret-catalog@utoronto.ca",
+        source_role="reader",
+    )
+    fetch_res = FetchResult(
+        title="Confidential Catalog Title",
+        content="TOP-SECRET-EMAIL-ARCHIVE-BODY-999",
+        content_snapshot="TOP-SECRET-EMAIL-ARCHIVE-BODY-999",
+    )
+
+    blocker = create_engine(get_settings().database_url, future=True)
+    timed = create_engine(
+        get_settings().database_url,
+        future=True,
+        connect_args={"options": "-c lock_timeout=50ms"},
+    )
+    try:
+        with blocker.begin() as conn:
+            # Lock doc_content so catalog_email_submission fails specifically while
+            # binding content_text into INSERT INTO doc_content ...
+            conn.execute(text("LOCK TABLE doc_content IN EXCLUSIVE MODE"))
+            timed_adapter = PostgresStorageAdapter(timed)
+            try:
+                timed_adapter.catalog_email_submission(
+                    stored,
+                    fetch_res,
+                    [grant],
+                    expires_at=now + timedelta(hours=48),
+                    actor="email-records",
+                )
+                pytest.fail("expected EmailStorageError on doc_content lock timeout")
+            except EmailStorageError as exc:
+                tb = traceback.format_exc()
+                assert exc.__cause__ is None
+                assert exc.__suppress_context__ is True
+                for secret in (
+                    "TOP-SECRET-EMAIL-ARCHIVE-BODY-999",
+                    "TOP-SECRET-PENDING-PAYLOAD-999",
+                    "Confidential Catalog Subject",
+                    "secret-catalog@utoronto.ca",
+                ):
+                    assert secret not in str(exc)
+                    assert secret not in tb
+    finally:
+        timed.dispose()
+        blocker.dispose()
+
+
+def test_refetch_and_reingest_content_storage_error_omits_private_body(adapter):
+    import traceback
+
+    from contracts.fetcher import FetchResult, SourcePermission
+    from contracts.storage import ContentStorageError
+    from src.api.routers.docs import _refetch_doc_source
+    from src.fetch.registry import FetcherRegistry
+    from tests.email_pipeline_cases import FakePipelineDirectory
+
+    url = "https://docs.google.com/document/d/gdoc_refetch_secret/edit"
+    doc = adapter.create_doc(
+        url=url,
+        url_normalized=url,
+        title="Private Forward",
+        description=None,
+        source_id="gdocs",
+        owning_team_id=None,
+        owning_team_label=None,
+        owning_person_id=None,
+        owning_person_label=None,
+        content_snapshot=None,
+        fetched_at=None,
+        tags=[],
+        actor="test",
+    )
+    secret_body = "TOP-SECRET-REFETCH-EMAIL-BODY-777"
+
+    class _FakeFetchers(FetcherRegistry):
+        def __init__(self):
+            super().__init__({})
+
+        def fetch_for(self, source_id, url):
+            return FetchResult(
+                title="Private Forward",
+                content=secret_body,
+                content_snapshot=secret_body,
+                permissions=[
+                    SourcePermission(
+                        permission_id="u1",
+                        principal_type="user",
+                        principal="alice@utmist.ca",
+                        role="reader",
+                    )
+                ],
+            )
+
+    blocker = create_engine(get_settings().database_url, future=True)
+    timed = create_engine(
+        get_settings().database_url,
+        future=True,
+        connect_args={"options": "-c lock_timeout=50ms"},
+    )
+    try:
+        with blocker.begin() as conn:
+            conn.execute(text("LOCK TABLE doc_content IN EXCLUSIVE MODE"))
+            timed_adapter = PostgresStorageAdapter(timed)
+            try:
+                _refetch_doc_source(
+                    doc,
+                    storage=timed_adapter,
+                    fetchers=_FakeFetchers(),
+                    directory=FakePipelineDirectory(),
+                    actor="refetch-test",
+                    source_access_max_age_hours=48,
+                )
+                pytest.fail("expected ContentStorageError on doc_content lock timeout")
+            except ContentStorageError as exc:
+                tb = traceback.format_exc()
+                assert exc.__cause__ is None
+                assert exc.__suppress_context__ is True
+                assert secret_body not in str(exc)
+                assert secret_body not in tb
+
+            res = ingest_doc(
+                DocIngest(url=doc.url),
+                storage=timed_adapter,
+                fetchers=_FakeFetchers(),
+                directory=FakePipelineDirectory(),
+                actor="reingest-test",
+            )
+            assert any("content storage unavailable" in w for w in res.warnings)
+            assert secret_body not in " ".join(res.warnings)
     finally:
         timed.dispose()
         blocker.dispose()
