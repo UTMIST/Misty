@@ -41,6 +41,8 @@ class Settings(BaseSettings):
     google_oauth_refresh_token: SecretStr = SecretStr("")
     google_meeting_root_folder_id: str = ""
     google_meeting_admin_emails: list[str] = []
+    google_email_root_folder_id: str = ""
+    google_email_admin_emails: list[str] = []
     # Optional dedicated Gmail forwarding mailbox (separate Workspace user OAuth
     # with gmail.readonly and gmail.send; isolated from the Drive meeting writer).
     google_gmail_address: str = ""
@@ -141,15 +143,29 @@ def verify_production_secrets(settings: Settings | None = None) -> None:
     insecure: list[str] = []
     if settings.api_key.get_secret_value() == DEFAULT_DEV_API_KEY:
         insecure.append("API_KEY")
-    writer_fields = {
+    oauth_fields = {
         "GOOGLE_OAUTH_CLIENT_ID": settings.google_oauth_client_id.get_secret_value(),
         "GOOGLE_OAUTH_CLIENT_SECRET": settings.google_oauth_client_secret.get_secret_value(),
         "GOOGLE_OAUTH_REFRESH_TOKEN": settings.google_oauth_refresh_token.get_secret_value(),
+    }
+    meeting_fields = {
         "GOOGLE_MEETING_ROOT_FOLDER_ID": settings.google_meeting_root_folder_id,
         "GOOGLE_MEETING_ADMIN_EMAILS": settings.google_meeting_admin_emails,
     }
-    if any(writer_fields.values()):
-        insecure.extend(name for name, value in writer_fields.items() if not value)
+    email_doc_fields = {
+        "GOOGLE_EMAIL_ROOT_FOLDER_ID": settings.google_email_root_folder_id,
+        "GOOGLE_EMAIL_ADMIN_EMAILS": settings.google_email_admin_emails,
+    }
+    missing_writer: list[str] = []
+    if any(oauth_fields.values()) or any(meeting_fields.values()) or any(email_doc_fields.values()):
+        missing_writer.extend(name for name, value in oauth_fields.items() if not value)
+    if any(meeting_fields.values()) or (
+        any(oauth_fields.values()) and not any(email_doc_fields.values())
+    ):
+        missing_writer.extend(name for name, value in meeting_fields.items() if not value)
+    if any(email_doc_fields.values()):
+        missing_writer.extend(name for name, value in email_doc_fields.items() if not value)
+    insecure.extend(dict.fromkeys(missing_writer))
     gmail_fields = {
         "GOOGLE_GMAIL_ADDRESS": settings.google_gmail_address.strip(),
         "GOOGLE_GMAIL_OAUTH_CLIENT_ID": settings.google_gmail_oauth_client_id.get_secret_value(),

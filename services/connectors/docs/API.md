@@ -9,6 +9,7 @@ Business endpoints require `X-API-Key`. `/health` and the API documentation/sche
 | POST | `/discover/google` | `discover` | List one metadata page of direct shares or folder children |
 | POST | `/fetch` | `fetch` | Fetch a document's text content from a source |
 | POST / PUT / GET / DELETE | `/google/docs` route group | `meeting-write` / `meeting-fetch` | Meeting-Doc operations; see [per-route scopes](#meeting-writer-googledocs) |
+| POST / PUT / GET / DELETE | `/google/email-docs` route group | `email-doc-write` / `email-doc-fetch` | Archived forwarded-email Doc operations; see [email Doc writer](#email-doc-writer-googleemail-docs) |
 | POST | `/google/gmail` route group | `email-read` / `email-send` | Forwarded-email inbox inspection and threaded receipts; see [Gmail forwarding mailbox](#gmail-forwarding-mailbox-googlegmail) |
 | GET | `/health` | — | Liveness probe |
 
@@ -371,3 +372,23 @@ threads with `includeSpamTrash=true` (optionally bounded by
 fallback scan hits its page limit without finding the receipt.
 Audit logs record only message counts, classification codes, or boolean receipt
 presence — never addresses, subjects, headers, or message bodies.
+
+## Email Doc writer (`/google/email-docs`)
+
+Creates, reconciles, shares, reads, checks, and deletes archived forwarded-email
+Google Docs inside the dedicated admin-only root folder
+(`GOOGLE_EMAIL_ROOT_FOLDER_ID`). Uses the same Workspace user OAuth `drive.file`
+credentials as `/google/docs`, with its own admin allowlist
+(`GOOGLE_EMAIL_ADMIN_EMAILS`).
+
+| Method/path | Scope | Request / result |
+|---|---|---|
+| `POST /google/email-docs` | `email-doc-write` | Create an archived email Doc (`CreateEmailDoc`) |
+| `POST /google/email-docs/search` | `email-doc-write` | Reconcile an existing Doc by `submission_id` (`EmailDocSearch`) |
+| `PUT /google/email-docs/{document_id}/sharing` | `email-doc-write` | Reconcile private submitter + reader-group permissions (`EmailDocSharing`) |
+| `POST /google/email-docs/{document_id}/fetch` | `email-doc-fetch` | Owner-read archived email Doc text |
+| `GET /google/email-docs/{document_id}/status` | `email-doc-fetch` | Check Doc status (`exists`, `trashed`, `inaccessible`) |
+| `DELETE /google/email-docs/{document_id}` | `email-doc-write` | Permanently delete an archived email Doc |
+
+Errors return `detail: {code, uncertain}` (`503` when `writer_not_configured`,
+`502` on uncertain upstream failures, `409` on definite refusals).

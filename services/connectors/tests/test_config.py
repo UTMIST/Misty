@@ -147,3 +147,42 @@ def test_partial_gmail_config_fails_at_boot_and_secrets_never_leak():
     assert "gmail-private-client" not in repr(settings)
     assert "gmail-private-secret" not in repr(settings)
     assert "gmail-private-refresh" not in repr(settings)
+
+
+def test_meeting_and_email_doc_writers_can_be_configured_independently():
+    # Meeting writer configured without email writer passes boot check.
+    verify_production_secrets(
+        Settings(
+            connectors_env="production",
+            api_key="real-key",
+            google_oauth_client_id="cid",
+            google_oauth_client_secret="csec",
+            google_oauth_refresh_token="rtok",
+            google_meeting_root_folder_id="meeting-root",
+            google_meeting_admin_emails=["infra@utmist.ca"],
+        )
+    )
+    # Email writer configured without meeting writer passes boot check.
+    verify_production_secrets(
+        Settings(
+            connectors_env="production",
+            api_key="real-key",
+            google_oauth_client_id="cid",
+            google_oauth_client_secret="csec",
+            google_oauth_refresh_token="rtok",
+            google_email_root_folder_id="email-root",
+            google_email_admin_emails=["infra@utmist.ca"],
+        )
+    )
+    # Partial email writer configuration fails boot check outside local.
+    with pytest.raises(RuntimeError, match="GOOGLE_EMAIL_ADMIN_EMAILS"):
+        verify_production_secrets(
+            Settings(
+                connectors_env="production",
+                api_key="real-key",
+                google_oauth_client_id="cid",
+                google_oauth_client_secret="csec",
+                google_oauth_refresh_token="rtok",
+                google_email_root_folder_id="email-root",
+            )
+        )
