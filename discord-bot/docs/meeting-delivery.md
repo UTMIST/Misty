@@ -115,6 +115,14 @@ Use the time of the incident to find a recording trace, then filter both the
 bot and meeting logs by that trace ID. The meeting request audit contains its
 HTTP status and duration. Bot elapsed times use the local clock for each span.
 
+For a dedicated synthetic run in `local` or `staging` with recording traces
+and an OTLP log destination enabled, the private start reply and saved link
+include a support reference. It combines the UTC capture date and the last
+16 hex digits of the recording trace ID. Recovery uses the original start
+time even when a later retry crosses midnight. Keep the Meeting ID footer
+last because history recovery matches its exact suffix. A reference identifies
+an attempt and does not certify that any event reached the backend.
+
 For Collector archives, follow the [OTLP replay procedure](../../docs/OBSERVABILITY-COLLECTION.md#recording-and-workflow-cohort-reports).
 For historical stdout captures, run the following from `discord-bot/` with one
 raw bot JSON message per line from **one environment**. Use a window from recording start

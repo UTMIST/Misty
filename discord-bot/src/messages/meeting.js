@@ -16,8 +16,12 @@ function safeTitle(title) {
     .slice(0, 400);
 }
 
+export function recordingSupportNote(supportRef) {
+  return supportRef ? `\nSupport reference \`${supportRef}\`` : '';
+}
+
 /** A pointer only: never copy summary, decisions, participants or transcript. */
-export function meetingLinkMessage(record, { editing = false } = {}) {
+export function meetingLinkMessage(record, { editing = false, supportRef } = {}) {
   const requester = record.requester_discord_id;
   const time = Date.parse(record.started_at);
   const started = Number.isFinite(time) ? ` · <t:${Math.floor(time / 1000)}:f>` : '';
@@ -27,8 +31,10 @@ export function meetingLinkMessage(record, { editing = false } = {}) {
       `${requester ? `<@${requester}> ` : ''}📄 **${safeTitle(record.title)}**${started}\n` +
       `Saved Google Doc with minutes and the full transcript: <${record.doc_url}>\n` +
       (adminOnly ? 'This record is admin-only. ' : '') +
-      'You need your own Drive access; this link does not grant access.\n' +
-      `Meeting ID: \`${record.meeting_id}\``,
+      'You need your own Drive access; this link does not grant access.' +
+      recordingSupportNote(supportRef) +
+      // Recovery identifies the original post by this exact suffix.
+      `\nMeeting ID: \`${record.meeting_id}\``,
     allowedMentions: { parse: [], users: requester && !editing ? [requester] : [] },
   };
 }

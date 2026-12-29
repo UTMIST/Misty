@@ -3,6 +3,39 @@ import assert from 'node:assert/strict';
 import { createStopTracer } from '../src/meeting/stopTrace.js';
 import { createMeetingClient } from '../src/meeting/meetingClient.js';
 
+test('only synthetic pilot recordings with configured log export offer support references', () => {
+  const config = {
+    RECORDING_TRACE_ENABLED: 'true',
+    TELEMETRY_ENV: 'local',
+    TELEMETRY_TRAFFIC: 'synthetic',
+    OTEL_EXPORTER_OTLP_ENDPOINT: 'http://localhost:4318',
+  };
+  const meetingId = '00000000-abcd-4def-b000-000000000001';
+  const startedAt = Date.parse('2026-10-22T18:00:00Z');
+  const begin = createStopTracer({ config });
+  assert.match(begin(meetingId).supportRef(startedAt), /^2026-10-22-[a-f0-9]{16}$/);
+  assert.equal(begin('legacy-id').supportRef(startedAt), undefined);
+  assert.equal(begin(meetingId).supportRef(NaN), undefined);
+  // A synthetic worker can recover non-pilot records from the same catalog.
+  assert.equal(begin(meetingId, 'member').supportRef(startedAt), undefined);
+  assert.equal(begin(meetingId, 'background').supportRef(startedAt), undefined);
+  for (const override of [
+    { RECORDING_TRACE_ENABLED: 'false' },
+    { OTEL_SDK_DISABLED: 'TRUE' },
+    { TELEMETRY_ENV: 'production' },
+    { TELEMETRY_ENV: 'invalid' },
+    { TELEMETRY_TRAFFIC: 'member' },
+    { TELEMETRY_TRAFFIC: 'background' },
+    { TELEMETRY_TRAFFIC: 'invalid' },
+    { OTEL_EXPORTER_OTLP_ENDPOINT: '' },
+    { OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: 'invalid' },
+    { OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: 'file:///invalid' },
+  ]) {
+    const trace = createStopTracer({ config: { ...config, ...override } })(meetingId);
+    assert.equal(trace.supportRef(startedAt), undefined);
+  }
+});
+
 test('unknown marks never enter the export pipeline', () => {
   const records = [];
   const span = createStopTracer({ write: (line) => records.push(JSON.parse(line)) })();

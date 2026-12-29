@@ -67,7 +67,7 @@ export function createMeetingSurface({
     try {
       result = await startCapture(request, sessionId, trace);
     } finally {
-      trace?.mark(result?.status === 'recording' ? 'capture.started' : 'capture.start_failed');
+      if (result?.status !== 'recording') trace?.mark('capture.start_failed');
     }
     return result;
   }
@@ -255,7 +255,9 @@ export function createMeetingSurface({
 
     session.startedAt = now();
     session.phase = 'capturing';
-    return { status: 'recording', sessionId };
+    trace?.mark('capture.started', session.startedAt);
+    const supportRef = trace?.supportRef?.(session.startedAt);
+    return { status: 'recording', sessionId, ...(supportRef && { supportRef }) };
   }
 
   function status(guildId) {

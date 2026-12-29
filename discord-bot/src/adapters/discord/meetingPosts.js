@@ -39,7 +39,7 @@ function discordRejectedWrite(error) {
 
 /** Post to the recorded destination, recovering a previous notification where possible. */
 export function makeMeetingLinkPoster(client) {
-  return async (record, onSendAcknowledged) => {
+  return async (record, onSendAcknowledged, supportRef) => {
     if (
       !/^[0-9a-f-]{36}$/i.test(record.meeting_id ?? '') ||
       !/^\d{1,20}$/.test(record.guild_id ?? '') ||
@@ -115,7 +115,7 @@ export function makeMeetingLinkPoster(client) {
     if (message && (message.author.id !== client.user.id || !message.content.endsWith(marker))) {
       throw new Error('meeting notification receipt mismatch');
     }
-    const payload = meetingLinkMessage(record, { editing: Boolean(message) });
+    const payload = meetingLinkMessage(record, { editing: Boolean(message), supportRef });
     if (message && message.content === payload.content) return message.id;
     // Older notices may need their title or audience label refreshed even
     // though members already received the canonical link for this recording.

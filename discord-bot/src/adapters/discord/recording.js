@@ -1,4 +1,8 @@
-import { pdfDeliveryNotices, unconfirmedStopNotice } from '../../messages/meeting.js';
+import {
+  pdfDeliveryNotices,
+  recordingSupportNote,
+  unconfirmedStopNotice,
+} from '../../messages/meeting.js';
 import { MessageFlags } from 'discord.js';
 import { authMessages } from '../../messages/auth.js';
 import { renderRecordingAnnouncement } from '../../messages/helperActions.js';
@@ -250,7 +254,8 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
       const recordingChannel =
         activeRecording(appContext.meetingSurface, request.guildId)?.voiceChannel ?? voiceChannel;
       await reply(
-        `🔴 Misty is now recording in ${describeVoiceChannel(recordingChannel)}. ${autoStopMessage(recordingChannel)}`,
+        `🔴 Misty is now recording in ${describeVoiceChannel(recordingChannel)}. ${autoStopMessage(recordingChannel)}` +
+          recordingSupportNote(result.supportRef),
         renderRecordingAnnouncement('start'),
       );
     } else await reply("Couldn't start recording — the recording state is unavailable.");
