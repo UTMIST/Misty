@@ -689,3 +689,8 @@ and stable organization ID before enabling management. See the
 Set the OTLP endpoint and environment on each participating service and job.
 Use private ingestion, separate environments and role-scoped access to the backend.
 [Collection runbook](OBSERVABILITY-COLLECTION.md)
+
+For [synthetic Lighthouse export](OBSERVABILITY-COLLECTION.md#synthetic-lighthouse-export),
+keep the producer endpoint pointed at the private Collector. Enable its second
+configuration only after verifying the relay's private route to the dedicated
+staging intake. Mount the scoped bearer on the relay alone.

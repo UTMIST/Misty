@@ -100,6 +100,77 @@ Use the backend's Collector health, refused/dropped batches and independent
 service readiness monitors to investigate collection outages.
 [Recording investigation and role-scoped reports](RECORDING-TELEMETRY.md)
 
+## Synthetic Lighthouse export
+
+The optional [Collector configuration](../observability/lighthouse.yaml)
+copies logs to a loopback relay. The standard backend still receives all three
+signals and the archive retains the original logs. Lighthouse accepts a smaller
+set of fields over uncompressed OTLP/HTTP JSON at `/v1/logs`. A producer SDK's
+protobuf endpoint is incompatible with that intake.
+
+### Prepare an isolated trial
+
+1. Use a dedicated local or staging installation. Follow the
+   [Lighthouse staging runbook](https://github.com/UTMIST/Lighthouse/blob/main/rollups/README.md#synthetic-staging)
+   to enroll the hourly worker and issue a bearer for `misty/staging`. Use
+   `misty/local` for a local intake test without staging rollups. Intake
+   derives the producer and environment from the credential alone. Verify its
+   scope before mounting the token as a private, read-only file for the relay.
+   Keep it out of SDK headers, the Collector configuration and command arguments.
+2. Confirm an approved private HTTPS route to intake. Plain HTTP is accepted
+   only on IP loopback. The MCP read gateway and its sign-in credentials serve
+   a separate purpose. A host's loopback listener is unreachable from Railway
+   without a private route.
+3. Run only synthetic workloads on the participating processes. Set
+   `TELEMETRY_ENV=staging`, `TELEMETRY_TRAFFIC=synthetic` and
+   `TELEMETRY_ENABLED=true`, plus `RECORDING_TRACE_ENABLED=true` on the bot.
+   Restrict traffic forwarding to the named internal keys for this trial.
+   Never label a shared deployment's member activity synthetic.
+
+Start the relay in the Collector's private network namespace. Any process
+with loopback access could submit logs using this relay's authority. Keep the
+namespace restricted to trusted processes and leave port 4320 unpublished.
+Set `intake_url` to the approved full URL ending in `/v1/logs` and
+`token_file` to the mounted token path.
+
+```sh
+uv run --frozen --package platform-auth python scripts/telemetry/lighthouse_relay.py \
+  --environment staging --url "$intake_url" --token-file "$token_file"
+```
+
+In a second process, use the archive and primary backend settings from
+[the cohort setup](#recording-and-workflow-cohort-reports). Run one Collector
+with both files. Keep the producers pointed at its private receiver.
+
+```sh
+otelcol-contrib --config observability/collector.yaml --config observability/lighthouse.yaml
+```
+
+### Verify and disable
+
+Use the dated support reference from the synthetic recording confirmation or
+saved link to [find the start and follow its trace](https://github.com/UTMIST/Lighthouse/blob/main/gateway/context/lighthouse.md#find-a-recording).
+Only `capture.started` carries the reference. Later receipts join by trace ID,
+even across midnight. Check for voice loss independently of save and delivery.
+Lighthouse retains raw fields for 48 hours and recording transitions and
+workflow boundaries for seven days from source time. Staging publishes hourly
+counts only. Unknown coverage is expected without independent evidence.
+
+The relay checks the environment, traffic, service, scope, receipt schema and
+source time before sending allowlisted fields. It leaves 30 seconds of margin
+at both intake clock limits. Each request carries at most 256 records and
+512 KiB. Monitor filtered counts, relay status and Collector export failures.
+The Collector queues up to 64 batches in memory with one consumer. Ambiguous
+responses, throttling and temporary unavailability trigger bounded retries
+with the same event IDs for up to 60 seconds. Credentials, schema errors and
+identity conflicts require investigation. A permanent rejection can lose a
+whole batch. Queues can overflow and restarts can lose pending records.
+Neither a zero reported drop count nor a successful replay proves continuity.
+
+To disable the copy, restart the Collector with only `collector.yaml`, stop
+the relay, then revoke the scoped token and stop the staging worker as described
+in the Lighthouse runbook. Confirm normal backend and archive delivery.
+
 ## Staging cutover and rollback
 
 Use a private, access-controlled backend per environment. Restrict raw logs
@@ -128,10 +199,17 @@ uv sync --frozen --all-packages --all-extras
 .venv/bin/python scripts/telemetry/verify_jobs.py
 .venv/bin/python scripts/telemetry/verify_otel.py
 .venv/bin/python scripts/telemetry/verify_otel.py --collector /path/to/otelcol-contrib
+.venv/bin/python scripts/telemetry/verify_lighthouse.py
+.venv/bin/python scripts/telemetry/verify_lighthouse.py \
+  --collector /path/to/otelcol-contrib --lighthouse ../Lighthouse
 .venv/bin/python -m unittest discover -s scripts/telemetry
 ```
 
 The wire fixtures use ephemeral loopback endpoints and synthetic service data.
 The optional binary check also verifies the Collector's real protobuf forwarding
 and file-export encoding. Historical JSON fixtures can still be replayed with
-`collect.py import`.
+`collect.py import`. With `--collector`, the Lighthouse check injects an HTTP
+503 and verifies retry, primary forwarding and archive replay. With
+`--lighthouse`, it runs code from a trusted local checkout against ephemeral
+credentials and SQLite, checks both writer encodings and evaluates a staging
+hour against an in-memory store. Neither option requires a deployed service.
