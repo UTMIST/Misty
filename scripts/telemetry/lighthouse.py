@@ -48,9 +48,11 @@ def _project(record, source, environment, now):
 
     name = row["event_name"]
     when = utc(row["ts"])
-    # Lighthouse keeps all Misty recording markers and span boundaries on its
-    # timeline. Other shared marks expire with the raw tier.
-    timeline = row["schema"] == LEGACY or name in ("start", "end")
+    # Drop reports must survive until coverage finalization, even if the
+    # original workflow mark would ordinarily expire with the raw tier.
+    timeline = (
+        row["schema"] == LEGACY or name in ("start", "end") or row["dropped_before"] > 0
+    )
     age = now - when
     if (
         not CLOCK_MARGIN - timedelta(seconds=60)

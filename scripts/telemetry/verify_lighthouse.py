@@ -66,6 +66,7 @@ from rollups.worker import Worker, state_db
 
 for name in sys.argv[1:]:
     assert timeline_eligible({"producer": "misty", "event_name": name}), name
+assert timeline_eligible({"producer": "misty", "event_name": "admitted", "dropped_before": 1})
 
 class Fixture(Intake):
     def __init__(self):
@@ -158,6 +159,8 @@ def start_collector(stack, binary, relay, folder):
             "--config",
             ROOT / "observability/lighthouse.yaml",
             f"--set=exporters.otlp_http/lighthouse.endpoint={relay}",
+            # Permit a second, Lighthouse-side Collector on the same test host.
+            "--set=service.telemetry.metrics.level=none",
         ],
         env={
             "PATH": os.environ["PATH"],

@@ -193,6 +193,24 @@ class LighthouseTest(unittest.TestCase):
             ["link.failed", "end", "admitted", "capture.started"],
         )
 
+    def test_a_positive_drop_report_outlives_its_raw_workflow_mark(self):
+        batch = ExportLogsServiceRequest()
+        mark = dict(
+            END, service="discord-bot", operation="answer", event_name="admitted"
+        )
+        for days in (3, 7):
+            for drops in (0, 7):
+                add(
+                    batch,
+                    dict(
+                        mark, ts=iso(NOW - timedelta(days=days)), dropped_before=drops
+                    ),
+                )
+        bodies, filtered = project(batch, "local", NOW)
+        self.assertEqual(filtered, 3)
+        (retained,) = logs(bodies[0])
+        self.assertEqual(fields(retained)["dropped_before"], "7")
+
     def test_split_by_count_and_exact_encoded_size(self):
         batch = ExportLogsServiceRequest()
         add(batch, END)
