@@ -1,3 +1,4 @@
+import pytest
 from opentelemetry import trace
 from platform_auth import telemetry as t
 
@@ -17,6 +18,41 @@ def test_sdk_disabled_does_not_activate_a_workflow(monkeypatch):
     monkeypatch.setenv("OTEL_SDK_DISABLED", "true")
     with t.span("login.confirm", service="gateway"):
         assert t.trace_headers() == {}
+
+
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [
+        ("OTEL_EXPORTER_OTLP_HEADERS", "Bearer private-canary"),
+        ("OTEL_EXPORTER_OTLP_LOGS_HEADERS", "Authorization=Bearer%20private-canary%0Atest"),
+        ("OTEL_EXPORTER_OTLP_METRICS_HEADERS", "X-Tag=ok,Authorization=private-canary;bad"),
+        ("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "Auth%0D=private-canary"),
+    ],
+)
+def test_invalid_headers_fail_before_sdk_can_log_credentials(monkeypatch, caplog, variable, value):
+    from platform_auth import otel
+
+    for signal in ("LOGS", "TRACES", "METRICS"):
+        monkeypatch.delenv(f"OTEL_EXPORTER_OTLP_{signal}_HEADERS", raising=False)
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_HEADERS", "X-Tag=ok")
+    monkeypatch.setenv(variable, value)
+    monkeypatch.setattr(otel, "OTLPSpanExporter", lambda: pytest.fail("started an exporter"))
+    # Exercise each configuration without reusing a cached provider from a prior case.
+    result = otel._providers_for.__wrapped__("gateway", "local", True, True, True)
+    assert result == (None, None, None)
+    assert "Invalid OTLP exporter configuration for gateway" in caplog.text
+    assert "private-canary" not in caplog.text
+
+
+def test_valid_headers_follow_signal_override_and_common_fallback(monkeypatch):
+    from platform_auth import otel
+
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_HEADERS", "Authorization=Bearer%20abc%3D,X-Tag=ok")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_LOGS_HEADERS", "")
+    otel._check_headers("LOGS")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_HEADERS", "malformed")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_LOGS_HEADERS", "Authorization=Bearer abc==")
+    otel._check_headers("LOGS")
 
 
 def test_flush_timeout_with_a_stalled_exporter(monkeypatch):

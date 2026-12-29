@@ -21,6 +21,13 @@ exception message or user identifier is registered for automatic export.
 | `TELEMETRY_TRUSTED_TRAFFIC_KEYS` | Issued internal key names permitted to forward a traffic class after authentication. |
 | `TELEMETRY_SERVICE` | Fallback service for Python work outside request context. |
 
+Supply headers as comma-separated `name=value` pairs with percent-encoded
+values. Never put credentials in an endpoint URL. Python checks the headers
+for every enabled signal before starting any exporter, including per-signal
+overrides. Invalid syntax, control characters or non-ASCII values disable
+export for that service and produce a generic configuration error. Correct
+the secret in the deployment environment and restart the process.
+
 The public gateway starts a fresh trace. Other services accept a single valid
 W3C parent after internal authentication. Only an explicitly trusted issued key can
 forward traffic class. Retries get sibling spans. Persisted recording context lets

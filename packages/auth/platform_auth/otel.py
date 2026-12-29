@@ -2,6 +2,7 @@
 
 import logging
 import os
+import re
 import time
 from concurrent.futures import Future, wait
 from contextlib import ExitStack
@@ -9,6 +10,7 @@ from contextvars import ContextVar
 from datetime import datetime
 from functools import lru_cache
 from threading import Lock, Thread
+from urllib.parse import unquote
 from uuid import uuid4
 
 import psutil
@@ -45,6 +47,28 @@ def span_context(ids):
 
 _lock = Lock()
 _providers = {}  # SDK provider -> latest flush attempt, if any
+_HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+
+
+def _check_headers(signal):
+    # The SDK logs malformed entries verbatim. The HTTP client can also log
+    # rejected values after percent decoding. Check both before creating exporters.
+    headers = os.getenv(f"OTEL_EXPORTER_OTLP_{signal}_HEADERS") or os.getenv(
+        "OTEL_EXPORTER_OTLP_HEADERS", ""
+    )
+    for entry in headers.split(","):
+        if not entry.strip(" \t"):
+            continue
+        name, separator, value = entry.partition("=")
+        name, value = name.strip(" \t"), value.strip(" \t")
+        if (
+            not separator
+            or not _HEADER_NAME.fullmatch(name)
+            or not _HEADER_NAME.fullmatch(unquote(name))
+            or any(c in value for c in '";\\')
+            or not all(v.isascii() and v.isprintable() for v in (value, unquote(value)))
+        ):
+            raise ValueError("Invalid OTLP header")
 
 
 @lru_cache
@@ -57,6 +81,9 @@ def _providers_for(service, environment, traces, logs, metrics):
         }
     )
     try:
+        for signal, endpoint in (("TRACES", traces), ("LOGS", logs), ("METRICS", metrics)):
+            if endpoint:
+                _check_headers(signal)
         with ExitStack() as setup:
             provider = TracerProvider(
                 resource=resource,
