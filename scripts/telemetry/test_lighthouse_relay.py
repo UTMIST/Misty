@@ -4,6 +4,8 @@ from contextlib import redirect_stderr
 from datetime import datetime, timezone
 from http.client import HTTPConnection
 from io import StringIO
+import signal
+import time
 import unittest
 from unittest.mock import patch
 from urllib.parse import urlsplit
@@ -14,7 +16,15 @@ from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
 )
 from pydantic import SecretStr
 
-from lighthouse_relay import MAX_ACK, MAX_INPUT, Relay, destination, forward, listen
+from lighthouse_relay import (
+    MAX_ACK,
+    MAX_INPUT,
+    Relay,
+    delivery_budget,
+    destination,
+    forward,
+    listen,
+)
 from store import iso
 from test_lighthouse import START, add
 
@@ -39,6 +49,32 @@ class RelayTest(unittest.TestCase):
         for value in ("", "broken\r\nheader"):
             with self.assertRaises(ValueError):
                 Relay("local", URL, SecretStr(value), 0)
+
+    @unittest.skipUnless(hasattr(signal, "setitimer"), "POSIX relay deadline")
+    @patch("lighthouse_relay.DELIVERY_SECONDS", 0.1)
+    @patch("lighthouse_relay.HTTPSConnection")
+    def test_slow_ack_cannot_hold_the_consumer_across_retries(self, connection):
+        client = connection.return_value
+        reply = client.getresponse.return_value
+        reply.status = 200
+        reply.length = 2
+
+        def slow_read(limit):
+            # Each fragment arrives inside the socket inactivity timeout.
+            for _ in range(50):
+                time.sleep(0.02)
+            return b"{}"
+
+        original = signal.getsignal(signal.SIGALRM)
+        reply.read.side_effect = slow_read
+        with delivery_budget():
+            self.assertEqual(forward(destination(URL), TOKEN, b"{}"), 503)
+        self.assertEqual(signal.getsignal(signal.SIGALRM), original)
+        client.close.assert_called_once()
+        reply.read.side_effect = None
+        reply.read.return_value = b"{}"
+        with delivery_budget():
+            self.assertEqual(forward(destination(URL), TOKEN, b"{}"), 200)
 
     @patch("lighthouse_relay.HTTPSConnection")
     def test_retries_are_owned_by_collector_and_redirects_never_followed(
@@ -68,7 +104,12 @@ class RelayTest(unittest.TestCase):
                 response.status = status
                 response.length = len(body)
                 response.read.return_value = body
-                self.assertEqual(forward(destination(URL), TOKEN, b"{}"), result)
+                with redirect_stderr(StringIO()) as diagnostic:
+                    self.assertEqual(forward(destination(URL), TOKEN, b"{}"), result)
+                if status != 200:
+                    self.assertEqual(
+                        diagnostic.getvalue(), f"Lighthouse intake status={status}\n"
+                    )
                 client.request.assert_called_once()
                 client.close.assert_called_once()
         response.status = 200

@@ -8,8 +8,9 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
 import re
+import signal
 import sys
-from threading import Thread
+from threading import Thread, current_thread, main_thread
 from urllib.parse import urlsplit
 
 from google.protobuf.message import DecodeError
@@ -24,6 +25,7 @@ from lighthouse import MAX_RECORDS, project
 
 MAX_INPUT = 1024 * 1024
 MAX_ACK = 4096
+DELIVERY_SECONDS = 18  # Leave time for the Collector's 20-second HTTP deadline.
 
 
 def destination(url):
@@ -45,11 +47,33 @@ def destination(url):
     return target
 
 
+@contextmanager
+def delivery_budget():
+    # The standalone POSIX relay has one main-thread consumer. A socket timeout
+    # alone resets after each byte of a slow acknowledgement. Use one timer
+    # across every outbound body for the incoming batch. The threaded test
+    # fixture cannot install process signal handlers.
+    if current_thread() is not main_thread() or not hasattr(signal, "setitimer"):
+        yield
+        return
+
+    def expired(signum, frame):
+        raise TimeoutError
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, DELIVERY_SECONDS)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 def forward(target, token: SecretStr, body):
     # A fixed origin and path. Never follow redirects, use proxy variables, or
     # pass through inbound headers. http.client supplies one exact Content-Length.
     connection = HTTPSConnection if target.scheme == "https" else HTTPConnection
-    client = connection(target.hostname, target.port, timeout=18)
+    client = connection(target.hostname, target.port, timeout=DELIVERY_SECONDS)
     try:
         client.request(
             "POST",
@@ -61,6 +85,8 @@ def forward(target, token: SecretStr, body):
             },
         )
         reply = client.getresponse()
+        if reply.status != 200:
+            print(f"Lighthouse intake status={reply.status}", file=sys.stderr)
         if reply.status in (429, 502, 503, 504):
             return 503
         if reply.status != 200:
@@ -174,11 +200,16 @@ class Handler(BaseHTTPRequestHandler):
         bodies, filtered = project(
             batch, self.server.environment, datetime.now(timezone.utc)
         )
-        for body in bodies:
-            status = forward(self.server.target, self.server.token, body)
-            if status != 200:
-                return self.reply(status)
-        self.reply(200, filtered)
+        status = 200
+        try:
+            with delivery_budget():
+                for body in bodies:
+                    status = forward(self.server.target, self.server.token, body)
+                    if status != 200:
+                        break
+        except TimeoutError:
+            status = 503
+        self.reply(status, filtered if status == 200 else 0)
 
 
 @contextmanager
