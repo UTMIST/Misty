@@ -23,7 +23,7 @@ from pydantic import SecretStr
 from import_otlp import replay
 from lighthouse_relay import listen
 from otlp_fixture import receive
-from store import connect
+from store import CONTRACT, connect
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPLOYMENT = "a" * 40
@@ -51,18 +51,21 @@ with telemetry.span("login.start", service="gateway") as call:
 assert telemetry.flush(5)
 """
 
-# Optional isolated checkout check. Only the sanitized wire bodies cross the
-# project boundary. Leave delivery pending instead of contacting Core.
+# Only contract names and sanitized bodies cross the project boundary.
+# Leave delivery pending instead of contacting Core.
 LIGHTHOUSE = """
 import hashlib, json, sys, time, tempfile
 from http.client import HTTPConnection
 sys.path[:0] = ["intake", "."]
 from server import Handler, Intake, Server
 from ledger import Ledger
-from events import envelope
+from events import envelope, timeline_eligible
 from store import lines
 from rollups.metric import iso, timestamp
 from rollups.worker import Worker, state_db
+
+for name in sys.argv[1:]:
+    assert timeline_eligible({"producer": "misty", "event_name": name}), name
 
 class Fixture(Intake):
     def __init__(self):
@@ -279,7 +282,14 @@ def verify(collector, lighthouse):
     assert end["outcome"] == "accepted" and login == events["start"][1] != trace
     if lighthouse:
         subprocess.run(
-            [sys.executable, "-I", "-B", "-c", LIGHTHOUSE],
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                LIGHTHOUSE,
+                *CONTRACT["recording_events"],
+            ],
             cwd=lighthouse,
             env={},
             input=b"\n".join(bodies),
