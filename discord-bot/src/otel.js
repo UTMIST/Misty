@@ -33,16 +33,23 @@ export function parentContext(parent) {
     : ROOT_CONTEXT;
 }
 
+export function deployment(config) {
+  const id = config.RAILWAY_DEPLOYMENT_ID ?? '';
+  return /^(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{40})$/.test(id) ? id : 'unknown';
+}
+
 export function instruments(config) {
   const env = config.TELEMETRY_ENV;
   const endpoint = config.OTEL_EXPORTER_OTLP_ENDPOINT;
   const logs = config.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT || endpoint;
   const traces = config.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT || endpoint;
   const metrics = config.OTEL_EXPORTER_OTLP_METRICS_ENDPOINT || endpoint;
-  const key = JSON.stringify([env, logs, traces, metrics]);
+  const version = deployment(config);
+  const key = JSON.stringify([env, logs, traces, metrics, version]);
   if (!providers.has(key)) {
     const resource = resourceFromAttributes({
       'service.name': 'discord-bot',
+      'service.version': version,
       'service.instance.id': randomUUID(),
       'deployment.environment.name': env,
     });

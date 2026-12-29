@@ -9,6 +9,25 @@ const config = {
   TELEMETRY_TRAFFIC: 'synthetic',
 };
 
+test('recording resources and workflow receipts share the validated deployment', async () => {
+  for (const value of ['a'.repeat(40), 'private-canary']) {
+    const source = { ...config, RAILWAY_DEPLOYMENT_ID: value };
+    const expected = value.length === 40 ? value : 'unknown';
+    const span = instruments(source).tracer.startSpan('command');
+    assert.equal(span.resource.attributes['service.version'], expected);
+    span.end();
+    const rows = [];
+    await createTelemetry({
+      config: source,
+      write: (line) => rows.push(JSON.parse(line)),
+    }).withSpan('command', async () => {});
+    assert.deepEqual(
+      rows.map((row) => row.deployment),
+      [expected, expected],
+    );
+  }
+});
+
 test('shutdown waits for a log export in flight even if another provider fails', async (t) => {
   const sdk = instruments({
     ...config,

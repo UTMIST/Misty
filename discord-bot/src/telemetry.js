@@ -1,6 +1,13 @@
 import { SpanKind, SpanStatusCode } from '@opentelemetry/api';
 import { randomBytes } from 'node:crypto';
-import { emitReceipt, instruments, parentContext, currentCall, runInCall } from './otel.js';
+import {
+  deployment,
+  emitReceipt,
+  instruments,
+  parentContext,
+  currentCall,
+  runInCall,
+} from './otel.js';
 import { createRequire } from 'node:module';
 
 const contract = createRequire(import.meta.url)('./telemetryContract.json');
@@ -41,7 +48,6 @@ export function createTelemetry({ config = process.env, write } = {}) {
     const started = performance.now();
     let result = 'success';
     const measures = {};
-    const dep = config.RAILWAY_DEPLOYMENT_ID ?? '';
     const base = {
       schema: 'misty.telemetry.v1',
       trace_id: traceId,
@@ -52,9 +58,7 @@ export function createTelemetry({ config = process.env, write } = {}) {
       environment: config.TELEMETRY_ENV,
       traffic,
       process_id: processId,
-      deployment: /^(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{40})$/.test(dep)
-        ? dep
-        : 'unknown',
+      deployment: deployment(config),
     };
     function emit(name, state) {
       emitReceipt(
