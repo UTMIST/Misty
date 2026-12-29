@@ -346,6 +346,9 @@ jobs:
       - name: Verify Node OTLP export and workflow report replay
         working-directory: .
         run: uv run --frozen --package platform-auth python scripts/telemetry/verify_otel.py
+      - name: Verify synthetic Node and Python receipts through the Lighthouse relay
+        working-directory: .
+        run: uv run --frozen --package platform-auth python scripts/telemetry/verify_lighthouse.py
       - name: Offline telemetry collector, replay and operator regressions
         working-directory: .
         run: uv run --frozen --package platform-auth python -m unittest discover -s scripts/telemetry -p 'test_*.py'
