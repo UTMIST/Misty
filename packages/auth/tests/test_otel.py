@@ -27,6 +27,8 @@ def test_sdk_disabled_does_not_activate_a_workflow(monkeypatch):
         ("OTEL_EXPORTER_OTLP_LOGS_HEADERS", "Authorization=Bearer%20private-canary%0Atest"),
         ("OTEL_EXPORTER_OTLP_METRICS_HEADERS", "X-Tag=ok,Authorization=private-canary;bad"),
         ("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "Auth%0D=private-canary"),
+        ("OTEL_EXPORTER_OTLP_LOGS_HEADERS", "Authorization=private-canary%xy"),
+        ("OTEL_EXPORTER_OTLP_LOGS_HEADERS", "Authorization=private-canary,Empty="),
     ],
 )
 def test_invalid_headers_fail_before_sdk_can_log_credentials(monkeypatch, caplog, variable, value):
@@ -38,10 +40,51 @@ def test_invalid_headers_fail_before_sdk_can_log_credentials(monkeypatch, caplog
     monkeypatch.setenv(variable, value)
     monkeypatch.setattr(otel, "OTLPSpanExporter", lambda: pytest.fail("started an exporter"))
     # Exercise each configuration without reusing a cached provider from a prior case.
-    result = otel._providers_for.__wrapped__("gateway", "local", True, True, True)
+    endpoint = "https://receiver.invalid"
+    result = otel._providers_for.__wrapped__("gateway", "local", endpoint, endpoint, endpoint)
     assert result == (None, None, None)
     assert "Invalid OTLP exporter configuration for gateway" in caplog.text
     assert "private-canary" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        "bad endpoint",
+        "file:///private-canary",
+        "https://private-canary@receiver.invalid/logs",
+        "https://receiver.invalid:0/logs",
+        "https://receiver.invalid:bad/logs",
+        "https://receiver.invalid/logs?token=private-canary",
+        "https://receiver.invalid/logs#private-canary",
+        "https://other.invalid/v1/logs",
+        "https://receiver.invalid:444/v1/logs",
+        "http://receiver.invalid/v1/logs",
+    ],
+)
+def test_invalid_or_cross_origin_export_fails_before_sdk(monkeypatch, caplog, override):
+    from platform_auth import otel
+
+    endpoint = "https://receiver.invalid"
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint)
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_HEADERS", "Authorization=Bearer%20private-canary")
+    monkeypatch.setattr(otel, "OTLPSpanExporter", lambda: pytest.fail("started an exporter"))
+    result = otel._providers_for.__wrapped__("gateway", "local", endpoint, override, endpoint)
+    assert result == (None, None, None)
+    assert "Invalid OTLP exporter configuration for gateway" in caplog.text
+    assert "private-canary" not in caplog.text
+
+
+def test_custom_paths_and_explicit_per_signal_credentials(monkeypatch):
+    from platform_auth import otel
+
+    endpoint = "https://RECEIVER.invalid:443/base/"
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint)
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_HEADERS", "Authorization=Bearer%20fixture")
+    otel._check_exporters(endpoint, "https://receiver.invalid/custom/logs", endpoint)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_HEADERS")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_LOGS_HEADERS", "Authorization=Bearer other==")
+    otel._check_exporters("http://[::1]:4318/v1/traces", "https://other.invalid/logs", None)
 
 
 def test_valid_headers_follow_signal_override_and_common_fallback(monkeypatch):

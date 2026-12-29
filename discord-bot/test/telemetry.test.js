@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { flushTelemetry, instruments } from '../src/otel.js';
+import { flushTelemetry, instruments, logExportConfigured } from '../src/otel.js';
 import { createTelemetry, traceHeaders } from '../src/telemetry.js';
 
 const config = {
@@ -8,6 +8,58 @@ const config = {
   TELEMETRY_ENV: 'local',
   TELEMETRY_TRAFFIC: 'synthetic',
 };
+
+test('malformed OTLP settings and cross-origin header inheritance fail before export', async () => {
+  const base = {
+    ...config,
+    OTEL_EXPORTER_OTLP_ENDPOINT: 'https://receiver.invalid',
+    OTEL_EXPORTER_OTLP_HEADERS: 'Authorization=Bearer%20private-canary',
+  };
+  for (const override of [
+    { OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: 'bad endpoint' },
+    { OTEL_EXPORTER_OTLP_ENDPOINT: 'http:receiver.invalid' },
+    { OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: 'file:///private-canary' },
+    { OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: 'https://private-canary@receiver.invalid/logs' },
+    { OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: 'https://receiver.invalid:0/logs' },
+    { OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: 'https://receiver.invalid/logs?token=private-canary' },
+    { OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: 'https://receiver.invalid/logs#private-canary' },
+    {
+      OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: 'https://other.invalid/logs',
+      OTEL_EXPORTER_OTLP_LOGS_HEADERS: 'X-Tag=ok',
+    },
+    { OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: 'https://receiver.invalid:444/traces' },
+    { OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: 'http://receiver.invalid/logs' },
+    { OTEL_EXPORTER_OTLP_HEADERS: 'Bearer private-canary' },
+    { OTEL_EXPORTER_OTLP_LOGS_HEADERS: 'Authorization=private-canary%0Ainvalid' },
+    { OTEL_EXPORTER_OTLP_METRICS_HEADERS: 'Auth%0D=private-canary' },
+    { OTEL_EXPORTER_OTLP_TRACES_HEADERS: 'Authorization=private-canary;invalid' },
+    { OTEL_EXPORTER_OTLP_HEADERS: 'Authorization=private-canary%xy' },
+    { OTEL_EXPORTER_OTLP_HEADERS: 'Authorization=private-canary,Empty=' },
+  ]) {
+    const source = { ...base, ...override };
+    assert.equal(logExportConfigured(source), false);
+    assert.throws(() => instruments(source), { message: 'Invalid OTLP exporter configuration' });
+    assert.equal(await createTelemetry({ config: source }).withSpan('command', () => 7), 7);
+  }
+});
+
+test('OTLP accepts path prefixes, equivalent origins and independent per-signal headers', () => {
+  assert.equal(logExportConfigured(config), false);
+  assert.ok(
+    logExportConfigured({
+      OTEL_EXPORTER_OTLP_ENDPOINT: 'https://RECEIVER.invalid:443/base/',
+      OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: 'https://receiver.invalid/custom/logs',
+      OTEL_EXPORTER_OTLP_HEADERS: 'Authorization=Bearer%20abc%3D,X-Tag=ok',
+    }),
+  );
+  assert.ok(
+    logExportConfigured({
+      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: 'http://[::1]:4318/v1/traces',
+      OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: 'https://other.invalid/logs',
+      OTEL_EXPORTER_OTLP_LOGS_HEADERS: 'Authorization=Bearer abc==',
+    }),
+  );
+});
 
 test('recording resources and workflow receipts share the validated deployment', async () => {
   for (const value of ['a'.repeat(40), 'private-canary']) {

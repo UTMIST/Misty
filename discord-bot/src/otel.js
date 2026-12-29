@@ -38,14 +38,88 @@ export function deployment(config) {
   return /^(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{40})$/.test(id) ? id : 'unknown';
 }
 
+const headerName = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+
+function parseHeaders(raw = '') {
+  const headers = Object.create(null);
+  for (const entry of raw.split(',')) {
+    if (/[^\t -~]/.test(entry)) throw new Error();
+    if (!entry.trim()) continue;
+    const split = entry.indexOf('=');
+    const name = entry.slice(0, split).trim();
+    const value = entry.slice(split + 1).trim();
+    const decoded = decodeURIComponent(value);
+    if (
+      split < 1 ||
+      !headerName.test(name) ||
+      !headerName.test(decodeURIComponent(name)) ||
+      /[";\\\t]/.test(value) ||
+      !decoded.trim() ||
+      /[^ -~]/.test(decoded)
+    )
+      throw new Error();
+    headers[decodeURIComponent(name)] = decoded;
+  }
+  return headers;
+}
+
+function exporterOptions(config) {
+  // The SDK silently falls back to the common URL or localhost on a bad override
+  // and merges environment headers even when a programmatic URL is supplied.
+  const origins = new Set();
+  function checkUrl(value) {
+    const url = new URL(value);
+    if (
+      !/^https?:\/\/[^/?#@%\\]+(?:\/|$)/i.test(value) ||
+      /[^!-~]|[?#\\]|%(?![0-9a-fA-F]{2})/.test(value) ||
+      url.port === '0' ||
+      value.split('/')[2].endsWith(':')
+    )
+      throw new Error();
+    origins.add(url.origin);
+  }
+  try {
+    const base = config.OTEL_EXPORTER_OTLP_ENDPOINT;
+    if (base) checkUrl(base);
+    const options = {};
+    for (const signal of ['LOGS', 'TRACES', 'METRICS']) {
+      const prefix = 'OTEL_EXPORTER_OTLP_' + signal;
+      const override = config[prefix + '_ENDPOINT'];
+      if (!override && !base) continue;
+      if (override) checkUrl(override);
+      if (
+        config !== process.env &&
+        (process.env.OTEL_EXPORTER_OTLP_HEADERS || process.env[prefix + '_HEADERS'])
+      )
+        throw new Error();
+      options[signal] = {
+        url: override || base.replace(/\/$/, '') + '/v1/' + signal.toLowerCase(),
+        headers: {
+          ...parseHeaders(config.OTEL_EXPORTER_OTLP_HEADERS),
+          ...parseHeaders(config[prefix + '_HEADERS']),
+        },
+      };
+    }
+    if (origins.size > 1 && config.OTEL_EXPORTER_OTLP_HEADERS) throw new Error();
+    return options;
+  } catch {
+    throw new Error('Invalid OTLP exporter configuration');
+  }
+}
+
+export function logExportConfigured(config) {
+  try {
+    return Boolean(exporterOptions(config).LOGS);
+  } catch {
+    return false;
+  }
+}
+
 export function instruments(config) {
   const env = config.TELEMETRY_ENV;
-  const endpoint = config.OTEL_EXPORTER_OTLP_ENDPOINT;
-  const logs = config.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT || endpoint;
-  const traces = config.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT || endpoint;
-  const metrics = config.OTEL_EXPORTER_OTLP_METRICS_ENDPOINT || endpoint;
+  const { LOGS: logs, TRACES: traces, METRICS: metrics } = exporterOptions(config);
   const version = deployment(config);
-  const key = JSON.stringify([env, logs, traces, metrics, version]);
+  const key = JSON.stringify([env, logs?.url, traces?.url, metrics?.url, version]);
   if (!providers.has(key)) {
     const resource = resourceFromAttributes({
       'service.name': 'discord-bot',
@@ -53,9 +127,9 @@ export function instruments(config) {
       'service.instance.id': randomUUID(),
       'deployment.environment.name': env,
     });
-    const traceExporter = traces ? new OTLPTraceExporter() : undefined;
-    const logExporter = logs ? new OTLPLogExporter() : undefined;
-    const metricExporter = metrics ? new OTLPMetricExporter() : undefined;
+    const traceExporter = traces ? new OTLPTraceExporter(traces) : undefined;
+    const logExporter = logs ? new OTLPLogExporter(logs) : undefined;
+    const metricExporter = metrics ? new OTLPMetricExporter(metrics) : undefined;
     const provider = new BasicTracerProvider({
       resource,
       sampler: new AlwaysOnSampler(),

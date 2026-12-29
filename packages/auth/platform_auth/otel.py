@@ -10,7 +10,7 @@ from contextvars import ContextVar
 from datetime import datetime
 from functools import lru_cache
 from threading import Lock, Thread
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 import psutil
@@ -63,12 +63,39 @@ def _check_headers(signal):
         name, value = name.strip(" \t"), value.strip(" \t")
         if (
             not separator
+            or not unquote(value).strip()
+            or re.search(r"%(?![0-9a-fA-F]{2})", entry)
             or not _HEADER_NAME.fullmatch(name)
             or not _HEADER_NAME.fullmatch(unquote(name))
             or any(c in value for c in '";\\')
             or not all(v.isascii() and v.isprintable() for v in (value, unquote(value)))
         ):
             raise ValueError("Invalid OTLP header")
+
+
+def _origin(endpoint):
+    url = urlsplit(endpoint)
+    if (
+        url.scheme not in ("http", "https")
+        or not url.hostname
+        or not re.fullmatch(r"(?:[a-zA-Z0-9._-]+|\[[a-fA-F0-9:.]+\])(?::[0-9]+)?", url.netloc)
+        or url.port == 0
+        or re.search(r"[^!-~]|[?#\\]|%(?![0-9a-fA-F]{2})", endpoint)
+    ):
+        raise ValueError("Invalid OTLP endpoint")
+    return url.scheme, url.hostname, url.port or (443 if url.scheme == "https" else 80)
+
+
+def _check_exporters(traces, logs, metrics):
+    base = os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+    origins = {_origin(base)} if base else set()
+    for signal, endpoint in (("TRACES", traces), ("LOGS", logs), ("METRICS", metrics)):
+        if endpoint:
+            origins.add(_origin(endpoint))
+            _check_headers(signal)
+    # A signal-specific endpoint otherwise inherits the common credential.
+    if len(origins) > 1 and os.getenv("OTEL_EXPORTER_OTLP_HEADERS"):
+        raise ValueError("Use per-signal OTLP headers for distinct origins")
 
 
 @lru_cache
@@ -81,9 +108,7 @@ def _providers_for(service, environment, traces, logs, metrics):
         }
     )
     try:
-        for signal, endpoint in (("TRACES", traces), ("LOGS", logs), ("METRICS", metrics)):
-            if endpoint:
-                _check_headers(signal)
+        _check_exporters(traces, logs, metrics)
         with ExitStack() as setup:
             provider = TracerProvider(
                 resource=resource,

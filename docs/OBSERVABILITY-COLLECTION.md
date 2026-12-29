@@ -16,17 +16,24 @@ exception message or user identifier is registered for automatic export.
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | Collector or backend base URL, for example `http://127.0.0.1:4318`. The SDK appends the signal path. Configure an endpoint to export. |
 | `OTEL_EXPORTER_OTLP_{TRACES,LOGS,METRICS}_ENDPOINT` | Optional full URL for an individual signal. |
 | `OTEL_EXPORTER_OTLP_HEADERS` | Optional secret supplied by the OTLP backend, injected into the process environment. Use HTTPS for remote endpoints. |
+| `OTEL_EXPORTER_OTLP_{TRACES,LOGS,METRICS}_HEADERS` | Credentials for individual signals. Use these alone when sending signals to different origins. |
 | `OTEL_SDK_DISABLED` | Set to `true` to disable SDK export. Redeploy after configuration changes. |
 | `TELEMETRY_TRAFFIC` | `member` by default. Use `synthetic` for fixture traffic and `background` for workers. |
 | `TELEMETRY_TRUSTED_TRAFFIC_KEYS` | Issued internal key names permitted to forward a traffic class after authentication. |
 | `TELEMETRY_SERVICE` | Fallback service for Python work outside request context. |
 
 Supply headers as comma-separated `name=value` pairs with percent-encoded
-values. Never put credentials in an endpoint URL. Python checks the headers
-for every enabled signal before starting any exporter, including per-signal
-overrides. Invalid syntax, control characters or non-ASCII values disable
-export for that service and produce a generic configuration error. Correct
-the secret in the deployment environment and restart the process.
+values. Use absolute HTTP(S) URLs without credentials, queries or fragments.
+Both producers check all configured destinations and active credentials before
+constructing exporters. An invalid override could otherwise fall back to a
+different server. Common headers require one origin across every configured
+endpoint, including the base URL. For multiple origins, unset common headers
+and provide a separate header list per signal. Avoid mixing common and
+signal-specific values since the SDKs differ in how they merge them.
+
+Invalid destinations, malformed headers or unsafe origin combinations disable
+telemetry export for that process. The application continues serving requests.
+Correct the deployment settings and restart the process after a change.
 
 The public gateway starts a fresh trace. Other services accept a single valid
 W3C parent after internal authentication. Only an explicitly trusted issued key can
