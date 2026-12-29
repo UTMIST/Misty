@@ -141,7 +141,8 @@ test('the private start receipt and recovered post share the UTC capture referen
   // The original session and tracer are gone. A lost receipt forces a second history scan.
   const records = {
     get: async () => f.record,
-    list: async (status) => (status === 'pending' ? [f.record] : []),
+    list: async (status) =>
+      status === 'pending' ? [{ ...f.record, delivery_traffic: 'synthetic' }] : [],
     update: async () => null,
   };
   for (let attempt = 0; attempt < 2; attempt++) {

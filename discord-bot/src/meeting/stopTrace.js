@@ -1,19 +1,17 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { emitReceipt } from '../otel.js';
+import { emitReceipt, logExportConfigured } from '../otel.js';
 import { traceHeaders } from '../telemetry.js';
 
 import { events, trafficClasses } from './recordingEvent.js';
 export { isRecordingEvent } from './recordingEvent.js';
 
 function showPilotReference(config, traffic) {
-  const endpoint = config.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT || config.OTEL_EXPORTER_OTLP_ENDPOINT;
   return (
     config.RECORDING_TRACE_ENABLED === 'true' &&
     config.OTEL_SDK_DISABLED?.toLowerCase() !== 'true' &&
     traffic === 'synthetic' &&
     ['local', 'staging'].includes(config.TELEMETRY_ENV) &&
-    URL.canParse(endpoint) &&
-    ['http:', 'https:'].includes(new URL(endpoint).protocol)
+    logExportConfigured(config)
   );
 }
 

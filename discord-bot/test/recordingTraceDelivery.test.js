@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { createTelemetry } from '../src/telemetry.js';
 import { createMeetingRecordClient } from '../src/clients/meetingRecordClient.js';
@@ -147,7 +148,74 @@ test('existing recording marks without a class remain valid; arbitrary classes a
   assert.equal(isRecordingEvent({ ...old, traffic: 'private-member-id' }), false);
 });
 
-test('recording-only tracing keeps the private parent; classless recovery falls back to its source', async (t) => {
+test('mixed recovery isolates unknown origins even on a synthetic worker', async () => {
+  const rows = [];
+  const beginTrace = createStopTracer({
+    config: {
+      RECORDING_TRACE_ENABLED: 'true',
+      TELEMETRY_ENV: 'staging',
+      TELEMETRY_TRAFFIC: 'synthetic',
+      OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: 'http://localhost:4318/v1/logs',
+    },
+    write: (line) => rows.push(JSON.parse(line)),
+  });
+  const retry = randomUUID();
+  const active = randomUUID();
+  const listed = [
+    { meeting_id: randomUUID(), delivery_traffic: 'synthetic' },
+    { meeting_id: randomUUID() },
+    { meeting_id: randomUUID(), delivery_traffic: 'member' },
+    { meeting_id: randomUUID(), delivery_traffic: 'invalid' },
+    { meeting_id: retry },
+    { meeting_id: active },
+  ];
+  const started_at = '2026-10-22T23:59:59.999Z';
+  const refs = new Map();
+  let saved = false;
+  const delivery = createMeetingDelivery({
+    beginTrace,
+    records: {
+      list: async (status) => (status === 'pending' ? listed : []),
+      get: async (meeting_id) => ({
+        meeting_id,
+        started_at,
+        persistence_status: saved ? 'saved' : 'pending',
+        delivery_status: 'pending',
+      }),
+      update: async () => true,
+    },
+    post: async (record, _onAck, ref) => {
+      refs.set(record.meeting_id, ref);
+      if (record.meeting_id === active) await new Promise(setImmediate);
+      return 'receipt';
+    },
+  });
+  // A classless list can still recover a known in-process attempt.
+  const original = beginTrace(retry);
+  assert.equal(original.traffic, 'synthetic');
+  await delivery.deliver(retry, original);
+  saved = true;
+  // A poll that joins an immediate send must leave its active member trace intact.
+  const member = beginTrace(active, 'member');
+  const send = delivery
+    .deliver(active, member)
+    .then((result) => traceMeetingDelivery(member, result));
+  await Promise.all([send, delivery.poll()]);
+  assert.equal(refs.size, listed.length);
+  const expected = ['synthetic', 'background', 'member', 'background', 'synthetic', 'member'];
+  for (const [i, { meeting_id }] of listed.entries()) {
+    const traceId = beginTrace(meeting_id).traceparent.split('-')[1];
+    const marks = rows.filter((row) => row.trace_id === traceId);
+    assert.equal(marks.filter((row) => row.event_name === 'link.posted').length, 1);
+    assert.ok(marks.every((row) => row.traffic === expected[i]));
+    assert.equal(
+      refs.get(meeting_id),
+      expected[i] === 'synthetic' ? '2026-10-22-' + traceId.slice(-16) : undefined,
+    );
+  }
+});
+
+test('recording-only tracing keeps the private parent; classless recovery is background', async (t) => {
   const keys = ['TELEMETRY_ENABLED', 'TELEMETRY_TRAFFIC'];
   const prior = keys.map((key) => process.env[key]);
   t.after(() =>
@@ -201,7 +269,7 @@ test('recording-only tracing keeps the private parent; classless recovery falls 
   }).poll();
   assert.deepEqual(options, [true, true]);
   assert.equal(headers[1].traceparent.split('-')[1], original.traceparent.split('-')[1]);
-  assert.equal(headers[1]['x-misty-traffic'], 'member');
+  assert.equal(headers[1]['x-misty-traffic'], 'background');
   await createMeetingDelivery({
     records,
     post: async () => {

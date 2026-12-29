@@ -56,9 +56,10 @@ reconstruct its historical class split.
 The bot keeps the recording context through stop, reference reads and delivery
 acknowledgements. A restarted worker recreates the same trace ID from the
 recording UUID and reads the saved origin class from the authenticated catalog
-delivery list. If a legacy or expired record has no retained class, recovery uses
-the in-memory retry class when available, then its trusted local context or
-configured source class. The original class of such a record is unknown.
+delivery list. If the class is missing or invalid, recovery uses the in-memory
+retry class for that recording when available. Otherwise it marks the delivery
+as `background`, even on a synthetic worker. These background receipts stay
+out of the synthetic Lighthouse feed and the bot omits the support reference.
 Set `TELEMETRY_TRUSTED_TRAFFIC_KEYS` on both meeting and catalog to the issued
 internal callers allowed to carry the class. With shared telemetry disabled,
 recording-only tracing still sends its parent to the private stop and delivery

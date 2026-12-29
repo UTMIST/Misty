@@ -65,7 +65,8 @@ for (const scenario of [
         persistence_status: persistence,
         delivery_status: posted ? 'posted' : 'pending',
       }),
-      list: async (status) => (status === 'pending' ? [{ meeting_id: meetingId }] : []),
+      list: async (status) =>
+        status === 'pending' ? [{ meeting_id: meetingId, delivery_traffic: 'member' }] : [],
       update: async (_id, state) => {
         if (state === 'posted' && rejectReceipt) throw Error('fixture receipt unavailable');
         posted = state === 'posted';

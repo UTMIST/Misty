@@ -1,3 +1,5 @@
+import { trafficClasses } from './recordingEvent.js';
+
 // Both immediate delivery and recovery observe the same catalog states.
 export function traceMeetingDelivery(trace, delivery, reportedStatus) {
   if (!trace) return;
@@ -150,7 +152,9 @@ export function createMeetingDelivery({ records, post, beginTrace }) {
             }
             pending.set(
               record.meeting_id,
-              record.delivery_traffic ?? pending.get(record.meeting_id),
+              trafficClasses.has(record.delivery_traffic)
+                ? record.delivery_traffic
+                : pending.get(record.meeting_id),
             );
           }
         } catch {
@@ -159,7 +163,15 @@ export function createMeetingDelivery({ records, post, beginTrace }) {
         }
       }
       for (const [meetingId, traffic] of pending) {
-        const trace = beginTrace?.(meetingId, traffic);
+        // An immediate send already owns its trace and reports its outcome.
+        const active = inFlight.get(meetingId);
+        if (active) {
+          await active;
+          continue;
+        }
+        // A poll can mix recordings from different sources. Never inherit the
+        // worker's traffic class for an unknown or expired recording origin.
+        const trace = beginTrace?.(meetingId, trafficClasses.has(traffic) ? traffic : 'background');
         const result = await deliver(meetingId, trace);
         traceMeetingDelivery(trace, result);
       }

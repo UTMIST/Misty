@@ -30,6 +30,11 @@ test('only synthetic pilot recordings with configured log export offer support r
     { OTEL_EXPORTER_OTLP_ENDPOINT: '' },
     { OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: 'invalid' },
     { OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: 'file:///invalid' },
+    { OTEL_EXPORTER_OTLP_LOGS_HEADERS: 'Authorization=bad%0Avalue' },
+    {
+      OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: 'https://other.invalid/v1/logs',
+      OTEL_EXPORTER_OTLP_HEADERS: 'Authorization=Bearer%20fixture',
+    },
   ]) {
     const trace = createStopTracer({ config: { ...config, ...override } })(meetingId);
     assert.equal(trace.supportRef(startedAt), undefined);
