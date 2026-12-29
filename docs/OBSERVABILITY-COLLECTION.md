@@ -107,6 +107,7 @@ copies logs to a loopback relay. The standard backend still receives all three
 signals and the archive retains the original logs. Lighthouse accepts a smaller
 set of fields over uncompressed OTLP/HTTP JSON at `/v1/logs`. A producer SDK's
 protobuf endpoint is incompatible with that intake.
+[Architecture and delivery guarantees](OBSERVABILITY-DESIGN.md#why-lighthouse-receives-a-separate-log-stream)
 
 ### Prepare an isolated trial
 
@@ -127,7 +128,8 @@ protobuf endpoint is incompatible with that intake.
    Restrict traffic forwarding to the named internal keys for this trial.
    Never label a shared deployment's member activity synthetic.
 
-Start the relay in the Collector's private network namespace. Any process
+Run the command from a Misty checkout so it can read the shared telemetry
+contract. Start the relay in the Collector's private network namespace. Any process
 with loopback access could submit logs using this relay's authority. Keep the
 namespace restricted to trusted processes and leave port 4320 unpublished.
 Set `intake_url` to the approved full URL ending in `/v1/logs` and
@@ -152,14 +154,20 @@ Use the dated support reference from the synthetic recording confirmation or
 saved link to [find the start and follow its trace](https://github.com/UTMIST/Lighthouse/blob/main/gateway/context/lighthouse.md#find-a-recording).
 Only `capture.started` carries the reference. Later receipts join by trace ID,
 even across midnight. Check for voice loss independently of save and delivery.
-Lighthouse retains raw fields for 48 hours and recording transitions and
-workflow boundaries for seven days from source time. Staging publishes hourly
-counts only. Unknown coverage is expected without independent evidence.
+Lighthouse retains raw fields for 48 hours. Recording transitions, workflow
+boundaries and positive drop reports survive for seven days from source time.
+Staging publishes hourly counts only. Unknown coverage is expected without
+independent evidence.
 
 The relay checks the environment, traffic, service, scope, receipt schema and
 source time before sending allowlisted fields. It leaves 30 seconds of margin
 at both intake clock limits. Each request carries at most 256 records and
-512 KiB. Monitor filtered counts, relay status and Collector export failures.
+512 KiB. Monitor filtered counts, intake status, relay status and Collector
+export failures. On a POSIX host the standalone relay gives the entire batch
+18 seconds for delivery within the Collector's 20-second request timeout.
+An intake 401 indicates a rejected credential, 409 a conflicting event ID and
+422 a rejected batch. Check the token scope, clocks and traffic labels before
+resuming. The relay logs numeric statuses and keeps response bodies private.
 The Collector queues up to 64 batches in memory with one consumer. Ambiguous
 responses, throttling and temporary unavailability trigger bounded retries
 with the same event IDs for up to 60 seconds. Credentials, schema errors and
@@ -213,3 +221,27 @@ and file-export encoding. Historical JSON fixtures can still be replayed with
 `--lighthouse`, it runs code from a trusted local checkout against ephemeral
 credentials and SQLite, checks both writer encodings and evaluates a staging
 hour against an in-memory store. Neither option requires a deployed service.
+
+### Acceptance on a disposable Lighthouse installation
+
+Use a dedicated synthetic environment and enroll the hour containing the
+first start. Verify the storage and read path separately from the loopback
+fixture above. Keep all failure injection off shared infrastructure.
+
+1. Record a synthetic interruption, followed by a confirmed save and link.
+   Save the start reference and the original Collector export for comparison.
+2. With the internal Lighthouse Collector paused, check that Misty's primary
+   backend and archive still receive new observations. Confirm pending rows
+   in the intake ledger. Restart intake with its volume attached and restore
+   the internal Collector. Check that the pending count returns to zero.
+3. Query both retained tiers through the read-only gateway. For repeated
+   deliveries verify one row per scoped event ID and the same `accepted_ns`.
+   Follow the start's trace across midnight if necessary. Check that the
+   voice-loss, save and link events are separately visible.
+4. Select the latest hourly revision after the UTC hour closes. A single
+   interrupted recording with a delivered link should contribute one observed,
+   one affected and zero unknown outcomes. Coverage still needs independent
+   evidence. Confirm the daily series is unchanged.
+5. Verify that a reader removed from the access list loses access. Exercise
+   Misty and Lighthouse in separate runtimes when testing current gateway
+   code. Their MCP libraries have independent version constraints.

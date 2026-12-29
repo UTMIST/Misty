@@ -15,7 +15,7 @@ deployments in the OTLP backend. [Collection and replay](OBSERVABILITY-COLLECTIO
 | --- | --- |
 | `trace_id`, `span_id`, `parent_span_id` | Generate a trace at a Discord command, public request, or scheduled run. Each timed operation gets its own span. Omit the parent on the root. |
 | `service`, `component`, `operation` | Name the emitting service, the component that observed the work, and a stable operation such as `catalog.search`. Use route templates for HTTP. |
-| `event_id`, `event_name`, `event_time` | Give each observation a unique ID and a UTC timestamp. A span start, a domain event such as `capture.interrupted`, and a span end are distinct observations on the same span. Preserve the event ID on redelivery. |
+| `event_id`, `event_name`, `event_time` | Give each observation a unique ID and a UTC timestamp. A span start, a domain event such as `capture.voice_lost`, and a span end are distinct observations on the same span. Preserve the event ID on redelivery. |
 | `result`, `duration_ms` | On span end, record the observed outcome and locally measured elapsed time. Use bounded reason codes for failures or interruptions. |
 
 On authenticated Misty HTTP calls, inject W3C `traceparent` from the outgoing client span.
@@ -25,6 +25,59 @@ local client spans and keep Misty context inside the platform. A retry gets a si
 the same logical operation. For a recovery job with its own root, record a span link to the
 original operation when scheduling it so later confirmation can update the original attempt.
 Trace context confers no access. [W3C Trace Context](https://www.w3.org/TR/trace-context/)
+
+## Why Lighthouse receives a separate log stream
+
+The staging question is whether a recording lost voice even when Discord
+delivered its link. A delivery span alone cannot answer that question. The
+capture and recovery workers can run in different processes and on different
+days. Each reports what it observed, and the recording trace connects them.
+
+```text
+Misty SDKs ── OTLP/HTTP protobuf ──► Misty Collector
+                                       ├── logs, spans, metrics ──► primary backend
+                                       ├── original logs ─────────► private archive
+                                       └── queued log copy ───────► loopback relay
+                                                                      │
+                                                  synthetic JSON logs │ bearer
+                                                                      ▼
+                                        Lighthouse intake ──► SQLite outbox
+                                                               │
+                                        Lighthouse Collector ◄─┘
+                                                 │
+                                           typed writer ──► InfluxDB Core
+                                                               ├── hourly worker
+                                                               └── read proxy ◄── MCP
+```
+
+| Decision | Reason and cost |
+| --- | --- |
+| Fan out at the Misty Collector | The SDKs already batch off the request and audio paths. One additional log pipeline keeps the Lighthouse token out of each service and preserves the existing trace backend and replay format. A separate bounded queue absorbs short outages. The pipelines still share receiver capacity, CPU and memory. |
+| Keep a small relay on loopback | Changing the encoding to JSON alone would leave service identity on the resource and omit the recording event ID and dated reference. The [projection](../scripts/telemetry/lighthouse.py) reuses Misty's receipt validation, derives those fields and removes everything outside the intake contract. The cost is one extra supervised process with access to the original logs. |
+| Reserve identity before writing either tier | A failure can occur after one write. Lighthouse reserves the scoped event ID, content digest and first arrival together in SQLite. A retry resumes pending writes and preserves the correction deadline. Its internal Collector waits for the typed writer so the outbox can clear each tier only after storage confirms it. |
+| Separate ingestion from reading | A producer token selects one producer and environment. MCP readers use Sign in with Misty, Lighthouse's allowlist and a restricted Core proxy. The read proxy can see every installed scope and the outbox drain spans the installation. Staging therefore needs independent storage, credentials and processes. |
+
+Shared workflow receipts carry their own IDs. For recording markers the relay
+hashes the canonical receipt with the same rules as archive replay. Retries must
+preserve the original timestamp and fields. A support reference identifies a
+recording, while an event ID identifies one observation. A new attempt gets a
+fresh recording UUID. Only the start supplies the UTC date and deployment
+for the cohort. The bot can reproduce the reference after restart without
+exporting the UUID. Equal timestamps do not establish event order.
+
+The [voice-loss metric](https://github.com/UTMIST/Lighthouse/blob/main/rollups/definitions/misty.voice_loss.v1.txt)
+counts observed starts. Explicit loss wins over a later drain or successful
+delivery. With neither loss nor drain, capture is unknown. A missing start
+can leave useful incident evidence but cannot supply a denominator. The
+seven-day timeline keeps recording markers and reported drops through the
+six-day correction period after the start hour ends. Hourly revisions can
+change during that period. Staging never contributes to permanent daily counts.
+
+An SDK acknowledgment can precede any durable write. A slow export, queue
+overflow or process exit can leave events missing before SQLite sees them.
+The SDK receipts currently report zero for `dropped_before` even when a batch
+processor drops a record. Treat coverage as unknown without independent producer
+and pipeline evidence. See the [trial and rollback procedure](OBSERVABILITY-COLLECTION.md#synthetic-lighthouse-export).
 
 ## State inferred from component events
 
