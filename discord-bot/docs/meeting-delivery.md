@@ -108,14 +108,16 @@ round trip in the dev Discord server.
 The [recording operator dashboard](../../docs/RECORDING-TELEMETRY.md) shows
 recording cohorts, component timing, restricted traces and alert recovery.
 
-Enable `RECORDING_TRACE_ENABLED=true` on the bot in the selected environment
-and restart it. Filter the restricted bot logs by `schema=misty.recording.v1`.
+Configure the [OTLP logs destination](../../docs/OBSERVABILITY-COLLECTION.md),
+enable `RECORDING_TRACE_ENABLED=true` on the bot in the selected environment
+and restart it. Filter the restricted backend by `schema=misty.recording.v1`.
 Use the time of the incident to find a recording trace, then filter both the
 bot and meeting logs by that trace ID. The meeting request audit contains its
 HTTP status and duration. Bot elapsed times use the local clock for each span.
 
-From `discord-bot/`, run the following with raw bot log messages, one JSON
-object per line, from **one environment**. Use a window from recording start
+For Collector archives, follow the [OTLP replay procedure](../../docs/OBSERVABILITY-COLLECTION.md#recording-and-workflow-cohort-reports).
+For historical stdout captures, run the following from `discord-bot/` with one
+raw bot JSON message per line from **one environment**. Use a window from recording start
 through the most recent delivery retry.
 
 ```sh

@@ -46,21 +46,24 @@ export function instruments(config) {
       'service.instance.id': randomUUID(),
       'deployment.environment.name': env,
     });
+    const traceExporter = traces ? new OTLPTraceExporter() : undefined;
+    const logExporter = logs ? new OTLPLogExporter() : undefined;
+    const metricExporter = metrics ? new OTLPMetricExporter() : undefined;
     const provider = new BasicTracerProvider({
       resource,
       sampler: new AlwaysOnSampler(),
-      spanProcessors: traces ? [new BatchSpanProcessor(new OTLPTraceExporter())] : [],
+      spanProcessors: traceExporter ? [new BatchSpanProcessor(traceExporter)] : [],
     });
     const logger = new LoggerProvider({
       resource,
-      processors: logs ? [new BatchLogRecordProcessor(new OTLPLogExporter())] : [],
+      processors: logExporter ? [new BatchLogRecordProcessor(logExporter)] : [],
     });
     let meterProvider;
     let completions;
-    if (metrics) {
+    if (metricExporter) {
       meterProvider = new MeterProvider({
         resource,
-        readers: [new PeriodicExportingMetricReader({ exporter: new OTLPMetricExporter() })],
+        readers: [new PeriodicExportingMetricReader({ exporter: metricExporter })],
       });
       const meter = meterProvider.getMeter('misty');
       completions = meter.createCounter('misty.workflow.completions');
@@ -76,6 +79,9 @@ export function instruments(config) {
       provider,
       logger,
       meterProvider,
+      traceExporter,
+      logExporter,
+      metricExporter,
       completions,
       tracer: provider.getTracer('misty'),
     });
@@ -115,12 +121,22 @@ export function emitReceipt(record, config, write) {
   }
 }
 
+async function flushSignal(provider, exporter) {
+  try {
+    await provider?.forceFlush();
+  } finally {
+    // A batch already handed to the exporter can outlive the SDK processor's flush.
+    await exporter?.forceFlush();
+  }
+}
+
 export async function flushTelemetry() {
-  await Promise.all(
-    [...providers.values()].flatMap(({ provider, logger, meterProvider }) => [
-      provider.forceFlush(),
-      logger.forceFlush(),
-      meterProvider?.forceFlush(),
+  // A failed signal must not end the other signals' shared shutdown grace period.
+  await Promise.allSettled(
+    [...providers.values()].flatMap((sdk) => [
+      flushSignal(sdk.provider, sdk.traceExporter),
+      flushSignal(sdk.logger, sdk.logExporter),
+      flushSignal(sdk.meterProvider, sdk.metricExporter),
     ]),
   );
 }

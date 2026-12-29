@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { flushTelemetry, instruments } from '../src/otel.js';
 import { createTelemetry, traceHeaders } from '../src/telemetry.js';
 
 const config = {
@@ -7,6 +8,31 @@ const config = {
   TELEMETRY_ENV: 'local',
   TELEMETRY_TRAFFIC: 'synthetic',
 };
+
+test('shutdown waits for a log export in flight even if another provider fails', async (t) => {
+  const sdk = instruments({
+    ...config,
+    OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: 'http://127.0.0.1:1/v1/logs',
+  });
+  t.mock.method(sdk.provider, 'forceFlush', () => {
+    throw new Error('span flush failed');
+  });
+  let finish;
+  const pending = new Promise((resolve) => {
+    finish = resolve;
+  });
+  const inFlight = t.mock.method(sdk.logExporter, 'forceFlush', () => pending);
+  let settled = false;
+  const flush = flushTelemetry().then(() => {
+    settled = true;
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(inFlight.mock.callCount(), 1);
+  assert.equal(settled, false);
+  finish();
+  await flush;
+  assert.equal(settled, true);
+});
 
 test('commands keep independent parents across asynchronous fanout and retries', async () => {
   const rows = [];
