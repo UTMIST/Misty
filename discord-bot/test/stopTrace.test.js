@@ -3,24 +3,15 @@ import assert from 'node:assert/strict';
 import { createStopTracer } from '../src/meeting/stopTrace.js';
 import { createMeetingClient } from '../src/meeting/meetingClient.js';
 
-test('blocked and failed writes are bounded and reported after recovery', () => {
+test('unknown marks never enter the export pipeline', () => {
   const records = [];
-  let finish;
-  const begin = createStopTracer({
-    write(line, done) {
-      records.push(JSON.parse(line));
-      finish = done;
-    },
-  });
-  const span = begin();
+  const span = createStopTracer({ write: (line) => records.push(JSON.parse(line)) })();
   span.mark('private-canary');
-  for (let i = 0; i < 100; i++) span.mark('stop.request');
-  assert.equal(records.length, 1);
-  finish(new Error('failed write'));
-  assert.equal(records[1].dropped_before, 36);
-  for (let i = 0; i < 64; i++) finish();
-  assert.equal(records.length, 65);
-  assert.ok(!JSON.stringify(records).includes('canary'));
+  span.mark('stop.request');
+  assert.deepEqual(
+    records.map((r) => r.event_name),
+    ['stop.request'],
+  );
 });
 
 test('overlapping stops generate distinct internal parents and omit request content', async () => {

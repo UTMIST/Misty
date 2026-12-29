@@ -15,7 +15,7 @@ from uuid import uuid4
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 
-from platform_auth.telemetry import request_span
+from platform_auth.telemetry import flush, request_span
 
 _RESERVED_AUDIT_KEYS = frozenset(
     {
@@ -70,6 +70,18 @@ class AuditLogMiddleware(BaseHTTPMiddleware):
     def __init__(self, app, logger_name: str = "platform.audit"):
         super().__init__(app)
         self._logger = logging.getLogger(logger_name)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "lifespan":
+            return await super().__call__(scope, receive, send)
+
+        async def send_lifespan(message):
+            if message["type"] == "lifespan.shutdown.complete":
+                # Uvicorn can re-raise SIGTERM before SDK atexit hooks run.
+                flush()
+            await send(message)
+
+        await self.app(scope, receive, send_lifespan)
 
     async def dispatch(self, request: Request, call_next):
         _configure(self._logger)

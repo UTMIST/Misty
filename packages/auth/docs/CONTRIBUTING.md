@@ -6,7 +6,7 @@ Task walkthroughs for working on `platform_auth`. Assumes you've read the [READM
 
 ## Conventions you need to know first
 
-- **Pure leaf, and it must stay pure.** `platform_auth` depends only on `fastapi`, `starlette`, `argon2`, and stdlib. It **never** imports service code — not `src/`, not `contracts/`, not another package. If you need something from a service, invert it: take it as a parameter to `build_auth(...)` or as a Protocol the service satisfies.
+- **Pure leaf, and it must stay pure.** `platform_auth` uses FastAPI, Starlette and Argon2 for auth, and the OpenTelemetry SDK, OTLP HTTP exporter and psutil for telemetry. It **never** imports service code — not `src/`, not `contracts/`, not another package. If you need something from a service, invert it: take it as a parameter to `build_auth(...)` or as a Protocol the service satisfies.
 - **Protocols, not base classes.** `ApiKeyStore` and `ApiKeyRow` are `Protocol`s satisfied *structurally*. A service's DB-backed `StorageAdapter` satisfies `ApiKeyStore` without inheriting anything, and that's the point — this package must never require a service to subclass it.
 - **This package takes plain `str`.** Services hold credentials as `SecretStr` and unwrap at the call site. Don't add `SecretStr` handling here — it would drag `pydantic` into a package that deliberately doesn't depend on it. `secret_guard.reject_secret_wrapper` is duck-typed on `get_secret_value` for exactly this reason.
 - **Fail closed.** An unknown scope, a missing row, a revoked key, an inactive key — all deny. When adding a branch, the default must be denial.
@@ -100,7 +100,7 @@ The `--ignore` keeps it fast; the DB-free services simply have no such file.
 
 ## Checklist before you push
 
-- [ ] No new dependency beyond fastapi / starlette / argon2 / stdlib.
+- [ ] Check new dependencies against the shared package’s runtime and image footprint.
 - [ ] No import of any service's code.
 - [ ] New exports are in `__all__` **and** the README's export table.
 - [ ] `build_auth` signature changes are additive with behavior-preserving defaults, or all service shims are updated in the same PR.

@@ -394,16 +394,25 @@ if (process.argv[2] in scenarios) {
     ['verificationBodies', 'http.client', ['timeout', 'timeout', 'success']],
   ]) {
     test(scenario, () => {
-      const run = spawnSync(process.execPath, [fileURLToPath(import.meta.url), scenario], {
-        env: {
-          ...process.env,
-          TELEMETRY_ENV: 'local',
-          TELEMETRY_ENABLED: 'true',
-          TELEMETRY_TRAFFIC: 'synthetic',
+      const run = spawnSync(
+        process.execPath,
+        [
+          '--import',
+          new URL('../test-support/captureReceipts.js', import.meta.url).href,
+          fileURLToPath(import.meta.url),
+          scenario,
+        ],
+        {
+          env: {
+            ...process.env,
+            TELEMETRY_ENV: 'local',
+            TELEMETRY_ENABLED: 'true',
+            TELEMETRY_TRAFFIC: 'synthetic',
+          },
+          encoding: 'utf8',
+          timeout: 5000,
         },
-        encoding: 'utf8',
-        timeout: 5000,
-      });
+      );
       assert.equal(run.status, 0, run.error?.message ?? run.stderr);
       const events = run.stdout
         .trim()

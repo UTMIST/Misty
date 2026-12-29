@@ -6,6 +6,7 @@ import { startHealthServer } from './healthServer.js';
 import { wireDiscordClient } from './adapters/discord/index.js';
 import { makeMeetingPosters, meetingRequestTransport } from './adapters/discord/meetingPosts.js';
 import { startMeetingDelivery } from './meeting/meetingDelivery.js';
+import { flushTelemetry } from './otel.js';
 import { runtimeMode } from './runtimeMode.js';
 
 async function main() {
@@ -47,6 +48,21 @@ async function main() {
   await client.login(config.discordToken).catch((err) => {
     console.error('Discord login failed:', err.message);
     process.exit(1);
+  });
+}
+
+// Railway terminates the process on rollout. Give already completed SDK batches
+// a bounded opportunity to leave, then preserve the original signal exit.
+for (const signal of ['SIGTERM', 'SIGINT']) {
+  process.once(signal, () => {
+    const finish = () => process.kill(process.pid, signal);
+    const timer = setTimeout(finish, 500);
+    void flushTelemetry()
+      .catch(() => {})
+      .finally(() => {
+        clearTimeout(timer);
+        finish();
+      });
   });
 }
 

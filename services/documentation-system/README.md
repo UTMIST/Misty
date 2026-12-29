@@ -438,7 +438,8 @@ state; see the [API contract](docs/API.md#meeting-records).
 The existing connector key additionally needs `meeting-write,meeting-fetch`.
 See [deployment and recovery](docs/DEPLOYMENT.md#meeting-record-persistence).
 
-The shared telemetry pilot is opt-in through process environment variables.
+Set `TELEMETRY_ENABLED=true`, select `TELEMETRY_ENV`, and supply
+`OTEL_EXPORTER_OTLP_ENDPOINT` to export workflow telemetry.
 [Producer settings and collection runbook](../../docs/OBSERVABILITY-COLLECTION.md)
 
 ## Forwarded-email intake configuration (#457)

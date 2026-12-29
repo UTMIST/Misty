@@ -33,7 +33,7 @@ import sys
 from dataclasses import dataclass, field, replace
 
 import httpx
-from platform_auth.telemetry import internal_request
+from platform_auth.telemetry import flush_on_exit, internal_request
 
 DEFAULT_BASE_URL = "http://localhost:8001"
 
@@ -291,6 +291,7 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+@flush_on_exit()
 def main(argv: list[str] | None = None) -> int:
     """Exit 0 when everything contentless was repaired, 1 when any doc was not
     (it failed, or the fetch yielded nothing to store), 2 on a fatal error.
