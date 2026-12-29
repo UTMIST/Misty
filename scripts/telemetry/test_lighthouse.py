@@ -182,14 +182,15 @@ class LighthouseTest(unittest.TestCase):
             (mark, 2),
         ):
             cutoff = NOW - timedelta(days=days)
-            for delta in (0, 1):
+            for delta in (0, 1, 30_000, 30_001):
                 add(batch, dict(row, ts=iso(cutoff + timedelta(milliseconds=delta))))
-        add(batch, dict(START, ts=iso(NOW + timedelta(seconds=61))))
+        for delta in (61, 60, 31, 30):
+            add(batch, dict(START, ts=iso(NOW + timedelta(seconds=delta))))
         bodies, filtered = project(batch, "local", NOW)
-        self.assertEqual(filtered, 4)
+        self.assertEqual(filtered, 12)
         self.assertEqual(
             [fields(log)["event_name"] for log in logs(bodies[0])],
-            ["link.failed", "end", "admitted"],
+            ["link.failed", "end", "admitted", "capture.started"],
         )
 
     def test_split_by_count_and_exact_encoded_size(self):

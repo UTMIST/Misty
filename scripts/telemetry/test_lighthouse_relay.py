@@ -51,6 +51,8 @@ class RelayTest(unittest.TestCase):
             (200, b'{"partialSuccess":{"rejectedLogRecords":"0"}}', 200),
             (200, b'{"partialSuccess":{"rejectedLogRecords":1}}', 400),
             (200, b'{"partialSuccess":false}', 503),
+            (200, b'{"partialSuccess":{"errorMessage":0}}', 503),
+            (200, b'{"partialSuccess":false,"partialSuccess":{}}', 503),
             (200, b'{"error":"uncertain"}', 503),
             (200, b"not JSON", 503),
             (200, b" " * MAX_ACK + b"{}", 503),
@@ -64,10 +66,15 @@ class RelayTest(unittest.TestCase):
             with self.subTest(status=status, result=result):
                 client.reset_mock()
                 response.status = status
+                response.length = len(body)
                 response.read.return_value = body
                 self.assertEqual(forward(destination(URL), TOKEN, b"{}"), result)
                 client.request.assert_called_once()
                 client.close.assert_called_once()
+        response.status = 200
+        response.length = 3
+        response.read.return_value = b"{}"
+        self.assertEqual(forward(destination(URL), TOKEN, b"{}"), 503)
         client.getresponse.side_effect = TimeoutError("private-canary")
         self.assertEqual(forward(destination(URL), TOKEN, b"{}"), 503)
 

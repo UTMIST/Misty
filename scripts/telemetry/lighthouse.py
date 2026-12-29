@@ -13,6 +13,9 @@ MAX_BYTES = 512 * 1024
 PREFIX = b'{"resourceLogs":[{"scopeLogs":[{"logRecords":['
 SUFFIX = b"]}]}]}"
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+# Intake checks its own clock again at ledger reservation. Leave room for
+# transmission and clock skew so one expiring row does not reject its neighbors.
+CLOCK_MARGIN = timedelta(seconds=30)
 
 
 def _source(resource, environment):
@@ -48,7 +51,12 @@ def _project(record, source, environment, now):
     # Lighthouse keeps all Misty recording markers and span boundaries on its
     # timeline. Other shared marks expire with the raw tier.
     timeline = row["schema"] == LEGACY or name in ("start", "end")
-    if not -timedelta(seconds=60) <= now - when < timedelta(days=7 if timeline else 2):
+    age = now - when
+    if (
+        not CLOCK_MARGIN - timedelta(seconds=60)
+        <= age
+        < timedelta(days=7 if timeline else 2) - CLOCK_MARGIN
+    ):
         return None
     nanos = ((when - EPOCH) // timedelta(microseconds=1)) * 1000
     if record.time_unix_nano != nanos:

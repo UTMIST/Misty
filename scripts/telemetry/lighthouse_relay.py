@@ -19,6 +19,7 @@ from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
 )
 from pydantic import SecretStr
 
+from collect import ReadFailure, transport_object
 from lighthouse import MAX_RECORDS, project
 
 MAX_INPUT = 1024 * 1024
@@ -65,17 +66,19 @@ def forward(target, token: SecretStr, body):
         if reply.status != 200:
             # Redirects, bad credentials and ID conflicts are permanent failures.
             return 400
+        size = reply.length
         data = reply.read(MAX_ACK + 1)
-        if len(data) > MAX_ACK:
+        if len(data) > MAX_ACK or (size is not None and len(data) != size):
             return 503
-        ack = json.loads(data)
+        ack = json.loads(data, object_pairs_hook=transport_object)
         if not isinstance(ack, dict) or ack.keys() - {"partialSuccess"}:
             return 503
         partial = ack.get("partialSuccess", {})
-        if not isinstance(partial, dict) or partial.keys() - {
-            "rejectedLogRecords",
-            "errorMessage",
-        }:
+        if (
+            not isinstance(partial, dict)
+            or partial.keys() - {"rejectedLogRecords", "errorMessage"}
+            or not isinstance(partial.get("errorMessage", ""), str)
+        ):
             return 503
         rejected = partial.get("rejectedLogRecords", 0)
         if type(rejected) not in (str, int) or not re.fullmatch(
@@ -85,7 +88,7 @@ def forward(target, token: SecretStr, body):
         if int(rejected):
             return 400
         return 200
-    except (OSError, HTTPException, ValueError, RecursionError):
+    except (OSError, HTTPException, ValueError, RecursionError, ReadFailure):
         # Ambiguous delivery. The Collector retries the same scoped event IDs.
         return 503
     finally:

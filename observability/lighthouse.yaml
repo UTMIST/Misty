@@ -7,7 +7,8 @@ processors:
     send_batch_max_size: 128
 exporters:
   otlp_http/lighthouse:
-    endpoint: ${env:MISTY_LIGHTHOUSE_RELAY_URL:-http://127.0.0.1:4320}
+    # Before the relay filters them, these are still complete OTLP logs.
+    endpoint: http://127.0.0.1:4320
     encoding: proto
     compression: none
     timeout: 20s
