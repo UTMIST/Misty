@@ -107,6 +107,14 @@ rejections since the previous admission in `dropped_before`. Export retries
 reuse the original fields. A positive count identifies a gap in that source.
 It cannot identify a particular recording or the exact time of the loss.
 
+Python uses 2,048 queue slots and batches of 512 by default. Invalid or blank
+`OTEL_BLRP_MAX_QUEUE_SIZE` and `OTEL_BLRP_MAX_EXPORT_BATCH_SIZE` values use
+these defaults. The batch size cannot exceed the queue capacity. The bot uses
+the same default sizes. Its SDK log export deadline defaults to 10 seconds and
+is capped at 20 seconds, including when the OTLP timeout variables are set.
+The bot counts a missing callback after 25 seconds as unconfirmed and lets
+the next batch run before the SDK processor's 30-second deadline.
+
 When logs and metrics are both configured, inspect the following instruments
 by service instance and `traffic`. Counters restart with the process.
 

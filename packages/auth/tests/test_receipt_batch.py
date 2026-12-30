@@ -1,12 +1,47 @@
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 
+import pytest
 from opentelemetry.sdk.logs import LoggerProvider
-from opentelemetry.sdk.logs.export import LogRecordExportResult
+from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter, LogRecordExportResult
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 
 from platform_auth.receipt_batch import ReceiptBatch
+
+
+@pytest.mark.parametrize(
+    "capacity,batch",
+    [("", ""), ("oops", "1"), ("-1", "0"), ("2", "oops"), ("2", "5000"), ("9" * 30, "1")],
+)
+def test_bad_log_sizes_do_not_disable_receipts(monkeypatch, capacity, batch):
+    monkeypatch.setenv("OTEL_BLRP_MAX_QUEUE_SIZE", capacity)
+    monkeypatch.setenv("OTEL_BLRP_MAX_EXPORT_BATCH_SIZE", batch)
+    exporter = InMemoryLogRecordExporter()
+    provider = LoggerProvider(shutdown_on_exit=False)
+    try:
+        provider.add_log_record_processor(ReceiptBatch(exporter))
+        provider.get_logger("misty").emit(attributes={"traffic": "synthetic"})
+        assert provider.force_flush()
+        assert len(exporter.get_finished_logs()) == 1
+    finally:
+        provider.shutdown()
+
+
+def test_attribute_overflow_while_adding_loss_count_is_itself_a_drop(monkeypatch):
+    monkeypatch.setenv("OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT", "2")
+    exporter = InMemoryLogRecordExporter()
+    provider = LoggerProvider(shutdown_on_exit=False)
+    try:
+        provider.add_log_record_processor(ReceiptBatch(exporter))
+        logger = provider.get_logger("misty")
+        logger.emit(attributes={"traffic": "synthetic", "full": 1})
+        logger.emit(attributes={"traffic": "synthetic"})
+        assert provider.force_flush()
+        [carrier] = exporter.get_finished_logs()
+        assert carrier.log_record.attributes["dropped_before"] == 1
+    finally:
+        provider.shutdown()
 
 
 def test_overload_carries_only_confirmed_local_loss_to_the_same_traffic(monkeypatch):

@@ -1,7 +1,10 @@
 import { BatchLogRecordProcessor } from '@opentelemetry/sdk-logs';
 
 /** Reserve SDK queue slots explicitly so overflow cannot silently drop a log. */
-export function receiptBatch(exporter, { capacity = 2048, batchSize = 512 } = {}) {
+export function receiptBatch(
+  exporter,
+  { capacity = 2048, batchSize = 512, deadline = 25_000 } = {},
+) {
   const counts = new Map();
   let queued = 0;
   let closed = false;
@@ -12,9 +15,14 @@ export function receiptBatch(exporter, { capacity = 2048, batchSize = 512 } = {}
         // without occupying the queue slots that it just freed.
         queued -= records.length;
         let settled = false;
+        // Settle before the SDK's 30 s processor timeout. A timed-out
+        // processor can otherwise leave a full queue with no wakeup.
+        const timer = setTimeout(() => finish({ code: 1 }), deadline);
+        timer.unref();
         function finish(result) {
           if (settled) return;
           settled = true;
+          clearTimeout(timer);
           for (const record of records) {
             const state = counts.get(record.attributes.traffic);
             state.pending--;

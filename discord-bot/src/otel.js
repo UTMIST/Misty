@@ -147,6 +147,16 @@ export function logExportConfigured(config) {
   }
 }
 
+// Leave time for the receipt processor to account for a missing callback
+// before the SDK stops waiting for the batch.
+export function logTimeout(config) {
+  for (const raw of [config.OTEL_EXPORTER_OTLP_LOGS_TIMEOUT, config.OTEL_EXPORTER_OTLP_TIMEOUT]) {
+    const timeout = Number(raw);
+    if (Number.isFinite(timeout) && timeout > 0) return Math.min(timeout, 20_000);
+  }
+  return 10_000;
+}
+
 export function instruments(config) {
   ensureContextManager();
   const env = config.TELEMETRY_ENV;
@@ -161,7 +171,9 @@ export function instruments(config) {
       'deployment.environment.name': env,
     });
     const traceExporter = traces ? new OTLPTraceExporter(traces) : undefined;
-    const logExporter = logs ? new OTLPLogExporter(logs) : undefined;
+    const logExporter = logs
+      ? new OTLPLogExporter({ ...logs, timeoutMillis: logTimeout(config) })
+      : undefined;
     const metricExporter = metrics ? new OTLPMetricExporter(metrics) : undefined;
     const provider = new BasicTracerProvider({
       resource,

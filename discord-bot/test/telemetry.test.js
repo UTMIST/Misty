@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { trace } from '@opentelemetry/api';
-import { flushTelemetry, instruments, logExportConfigured } from '../src/otel.js';
+import { flushTelemetry, instruments, logExportConfigured, logTimeout } from '../src/otel.js';
 import { createTelemetry, traceHeaders } from '../src/telemetry.js';
 
 const config = {
@@ -80,6 +80,17 @@ test('recording resources and workflow receipts share the validated deployment',
       [expected, expected],
     );
   }
+});
+
+test('log exporter deadline leaves room for the batch processor', () => {
+  assert.equal(logTimeout({}), 10_000);
+  assert.equal(logTimeout({ OTEL_EXPORTER_OTLP_TIMEOUT: '40000' }), 20_000);
+  assert.equal(logTimeout({ OTEL_EXPORTER_OTLP_LOGS_TIMEOUT: '60000' }), 20_000);
+  assert.equal(logTimeout({ OTEL_EXPORTER_OTLP_LOGS_TIMEOUT: '-1' }), 10_000);
+  assert.equal(
+    logTimeout({ OTEL_EXPORTER_OTLP_TIMEOUT: '10000', OTEL_EXPORTER_OTLP_LOGS_TIMEOUT: '500' }),
+    500,
+  );
 });
 
 test('shutdown waits for a log export in flight even if another provider fails', async (t) => {

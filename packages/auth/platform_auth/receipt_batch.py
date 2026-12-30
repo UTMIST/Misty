@@ -1,6 +1,7 @@
 """Count receipt loss at the public SDK processor and exporter boundaries."""
 
 import os
+import sys
 from collections import Counter
 from threading import Lock
 
@@ -10,6 +11,14 @@ from opentelemetry.sdk.logs.export import (
     LogRecordExporter,
     LogRecordExportResult,
 )
+
+
+def _size(variable, default):
+    try:
+        size = int(os.getenv(variable, ""))
+    except ValueError:
+        return default
+    return size if 0 < size <= sys.maxsize else default
 
 
 class _CountedExporter(LogRecordExporter):
@@ -47,32 +56,33 @@ class ReceiptBatch(BatchLogRecordProcessor):
     """Reserve a queue slot before the SDK can silently evict a previous log."""
 
     def __init__(self, exporter):
-        self.capacity = int(os.getenv("OTEL_BLRP_MAX_QUEUE_SIZE", "2048"))
+        self.capacity = _size("OTEL_BLRP_MAX_QUEUE_SIZE", 2048)
         self.accounting = _CountedExporter(exporter)
         self.closed = False
         super().__init__(
             self.accounting,
             max_queue_size=self.capacity,
-            max_export_batch_size=int(
-                os.getenv("OTEL_BLRP_MAX_EXPORT_BATCH_SIZE") or min(self.capacity, 512)
-            ),
+            max_export_batch_size=min(self.capacity, _size("OTEL_BLRP_MAX_EXPORT_BATCH_SIZE", 512)),
         )
 
     def on_emit(self, record):
         attrs = record.log_record.attributes
-        traffic = attrs.get("traffic")
+        traffic = (attrs or {}).get("traffic")
         if traffic not in ("synthetic", "member", "background"):
             return
         ledger = self.accounting
         with ledger.lock:
             counts = ledger.counts.setdefault(traffic, Counter())
             counts["offered"] += 1
-            if self.closed or ledger.queued >= self.capacity or record.dropped_attributes:
+            if self.closed or ledger.queued >= self.capacity:
                 counts["dropped"] += 1
                 return
             # The carry belongs to this traffic class. It remains part of the
             # same immutable receipt on every retry of the underlying batch.
             attrs["dropped_before"] = counts["dropped"] - counts["reported"]
+            if record.dropped_attributes:
+                counts["dropped"] += 1
+                return
             try:
                 super().on_emit(record)
             except Exception:
