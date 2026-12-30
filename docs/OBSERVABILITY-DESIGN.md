@@ -73,11 +73,32 @@ seven-day timeline keeps recording markers and reported drops through the
 six-day correction period after the start hour ends. Hourly revisions can
 change during that period. Staging never contributes to permanent daily counts.
 
-An SDK acknowledgment can precede any durable write. A slow export, queue
-overflow or process exit can leave events missing before SQLite sees them.
-The SDK receipts currently report zero for `dropped_before` even when a batch
-processor drops a record. Treat coverage as unknown without independent producer
-and pipeline evidence. See the [trial and rollback procedure](OBSERVABILITY-COLLECTION.md#synthetic-lighthouse-export).
+### Measuring receipt loss
+
+Each producer reserves space in its SDK log queue before admission. A full
+queue rejects new receipts and preserves the older ones. Dequeuing releases
+space immediately, even if the exporter stalls. The next admitted receipt
+for the same service instance and traffic class carries the number of local
+rejections since the previous admission in `dropped_before`. Export retries
+reuse the original fields. A positive count identifies a gap in that source.
+It cannot identify a particular recording or the exact time of the loss.
+
+When logs and metrics are both configured, inspect the following instruments
+by service instance and `traffic`. Counters restart with the process.
+
+| Instrument | Meaning |
+| --- | --- |
+| `misty.receipt.offered` | Receipts with a recognized traffic class presented to the processor |
+| `misty.receipt.dropped` | Local rejections, including queue overflow |
+| `misty.receipt.pending` | Gauge of admitted receipts still queued or awaiting an export result |
+| `misty.receipt.unconfirmed` | Receipts in batches whose exporter returned failure or raised after retries |
+
+An unconfirmed batch may already have reached the receiver. It contributes
+no additional `dropped_before` count. A successful SDK export can precede
+durable storage. A crash, shutdown deadline or lost carrier can erase the final
+loss report and metrics. Missing or zero counts cannot establish coverage.
+Treat coverage as unknown without independent producer and pipeline evidence.
+See the [trial and rollback procedure](OBSERVABILITY-COLLECTION.md#synthetic-lighthouse-export).
 
 ## State inferred from component events
 

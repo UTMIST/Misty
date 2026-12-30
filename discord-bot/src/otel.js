@@ -6,7 +6,8 @@ import { createContextKey, context, ROOT_CONTEXT, trace, TraceFlags } from '@ope
 import { OTLPLogExporter } from '@opentelemetry/exporter-logs-otlp-proto';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
 import { resourceFromAttributes } from '@opentelemetry/resources';
-import { LoggerProvider, BatchLogRecordProcessor } from '@opentelemetry/sdk-logs';
+import { LoggerProvider } from '@opentelemetry/sdk-logs';
+import { receiptBatch } from './receiptBatch.js';
 import {
   BasicTracerProvider,
   BatchSpanProcessor,
@@ -135,9 +136,10 @@ export function instruments(config) {
       sampler: new AlwaysOnSampler(),
       spanProcessors: traceExporter ? [new BatchSpanProcessor(traceExporter)] : [],
     });
+    const receipts = logExporter && receiptBatch(logExporter);
     const logger = new LoggerProvider({
       resource,
-      processors: logExporter ? [new BatchLogRecordProcessor(logExporter)] : [],
+      processors: receipts ? [receipts] : [],
     });
     let meterProvider;
     let completions;
@@ -147,6 +149,7 @@ export function instruments(config) {
         readers: [new PeriodicExportingMetricReader({ exporter: metricExporter })],
       });
       const meter = meterProvider.getMeter('misty');
+      receipts?.observe(meter);
       completions = meter.createCounter('misty.workflow.completions');
       meter.createObservableCounter('process.cpu.time', { unit: 's' }).addCallback((result) => {
         const { user, system } = process.cpuUsage();
@@ -183,6 +186,8 @@ export function emitReceipt(record, config, write) {
     )
       return;
     const { trace_id: traceId, span_id: spanId, measures, ...attributes } = record;
+    // The processor sets this once, when it can confirm queue admission.
+    delete attributes.dropped_before;
     for (const [name, value] of Object.entries(measures ?? {}))
       attributes['misty.measure.' + name] = value;
     const sdk = instruments(config);

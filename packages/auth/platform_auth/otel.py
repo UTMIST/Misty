@@ -21,7 +21,6 @@ from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExp
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.metrics import Observation
 from opentelemetry.sdk.logs import LoggerProvider
-from opentelemetry.sdk.logs.export import BatchLogRecordProcessor
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
 from opentelemetry.sdk.resources import Resource
@@ -29,6 +28,8 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
 from opentelemetry.sdk.trace.sampling import ALWAYS_ON
+
+from platform_auth.receipt_batch import ReceiptBatch
 
 # Catalog recovery retains a trace ID even when its original process is gone.
 recovery_trace = ContextVar("misty_recovery_trace", default=None)
@@ -122,7 +123,8 @@ def _providers_for(service, environment, traces, logs, metrics):
             logger = LoggerProvider(resource=resource, shutdown_on_exit=False)
             setup.callback(logger.shutdown)
             if logs:
-                logger.add_log_record_processor(BatchLogRecordProcessor(OTLPLogExporter()))
+                receipts = ReceiptBatch(OTLPLogExporter())
+                logger.add_log_record_processor(receipts)
             completions = None
             if metrics:
                 reader = PeriodicExportingMetricReader(OTLPMetricExporter())
@@ -135,6 +137,8 @@ def _providers_for(service, environment, traces, logs, metrics):
                     raise
                 setup.callback(metrics_provider.shutdown)
                 meter = metrics_provider.get_meter("misty")
+                if logs:
+                    receipts.observe(meter)
                 completions = meter.create_counter("misty.workflow.completions")
                 meter.create_observable_counter(
                     "process.cpu.time",
