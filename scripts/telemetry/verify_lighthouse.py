@@ -51,72 +51,6 @@ with telemetry.span("login.start", service="gateway") as call:
 assert telemetry.flush(5)
 """
 
-# Only contract names and sanitized bodies cross the project boundary.
-# Leave delivery pending instead of contacting Core.
-LIGHTHOUSE = """
-import hashlib, json, sys, time, tempfile
-from http.client import HTTPConnection
-sys.path[:0] = ["intake", "."]
-from server import Handler, Intake, Server
-from ledger import Ledger
-from events import envelope, timeline_eligible
-from store import lines
-from rollups.metric import iso, timestamp
-from rollups.worker import Worker, state_db
-
-for name in sys.argv[1:]:
-    assert timeline_eligible({"producer": "misty", "event_name": name}), name
-assert timeline_eligible({"producer": "misty", "event_name": "admitted", "dropped_before": 1})
-
-class Fixture(Intake):
-    def __init__(self):
-        self.registry = {hashlib.sha256(b"fixture").hexdigest():
-                         {"producer": "misty", "environment": "staging"}}
-        self.ledger = Ledger(":memory:")
-    def pressure(self): return "ok"
-    def admit(self, identity, count): pass
-    def deliver(self, logs): self.ledger.reserve(logs)
-
-with Server(("127.0.0.1", 0), Handler) as server:
-    server.intake = Fixture()
-    for body in sys.stdin.buffer:
-        conn = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
-        conn.request("POST", "/v1/logs", body, {"Content-Type": "application/json",
-                                               "X-Lighthouse-Environment": "staging",
-                                               "Authorization": "Bearer fixture"})
-        server.handle_request()
-        status = conn.getresponse().status
-        assert status == 200, f"Lighthouse intake returned HTTP {status}"
-        conn.close()
-    ledger = server.intake.ledger
-    for tier in ("raw", "timeline"):
-        pending = [(ns, json.loads(data)) for _, ns, data in ledger.pending(tier)]
-        assert len(pending) == 9
-        assert len(lines(envelope(pending), tier).splitlines()) == len(pending)
-    rows = [dict(data, time=iso(ns)) for ns, data in pending]
-    assert all((r["producer"], r["environment"], r["traffic"]) ==
-               ("misty", "staging", "synthetic") for r in rows)
-    assert any(r["event_name"] == "link.send_acknowledged" for r in rows)
-    start, = (r for r in rows if r["event_name"] == "capture.started")
-
-class LocalStore:
-    def __init__(self): self.totals = []
-    def timeline(self, begin, end, scope):
-        assert scope == "producer='misty' AND environment='staging' AND traffic='synthetic'"
-        return [r for r in rows if begin <= timestamp(r["time"]) < end]
-    def read_hours(self, *args): return []
-    def write(self, tier, points):
-        assert tier == "hourly"
-        self.totals.extend(p.fields for p in points if p.tags["kind"] == "total" and p.fields["observed"])
-
-store = LocalStore()
-with tempfile.TemporaryDirectory() as folder, state_db(folder, "staging") as state:
-    Worker(store, state, "staging", "synthetic").tick(time.time_ns(), since=timestamp(start["time"]))
-total, = store.totals
-assert (total["observed"], total["affected"], total["unknown_outcome"]) == (1, 1, 0)
-assert total["coverage_complete"] is False
-"""
-
 
 def capture():
     with receive() as (endpoint, _, _, batches, _):
@@ -206,9 +140,9 @@ def verify(collector, lighthouse):
             body = self.rfile.read(int(size))
             logs = json.loads(body)["resourceLogs"][0]["scopeLogs"][0]["logRecords"]
             assert 0 < len(logs) <= 256
-            if collector and not failures:
+            if not failures:
                 failures.append(body)
-                self.send_response(503)
+                self.send_response(408)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
@@ -227,7 +161,10 @@ def verify(collector, lighthouse):
             endpoint = stack.enter_context(listen("staging", url, token))
             if collector:
                 endpoint, primary = start_collector(stack, collector, endpoint, folder)
-            for batch in batches * 2:
+            # Without a Collector, act as the upstream retrying client so CI
+            # exercises timeout translation with actual SDK payloads.
+            attempts = batches * 2 if collector else [batches[0], *batches, *batches]
+            for index, batch in enumerate(attempts):
                 with closing(
                     HTTPConnection("127.0.0.1", urlsplit(endpoint).port, timeout=8)
                 ) as client:
@@ -238,12 +175,13 @@ def verify(collector, lighthouse):
                         {"Content-Type": "application/x-protobuf"},
                     )
                     status = client.getresponse().status
-                    assert status == 200, f"Collector or relay returned HTTP {status}"
+                    expected = 503 if not collector and index == 0 else 200
+                    assert status == expected, (status, expected)
             deadline = time.monotonic() + 16
             while len(records) < 18 and time.monotonic() < deadline:
                 time.sleep(0.05)
+        assert failures and failures[0] in bodies, "Missing retry after intake HTTP 408"
         if collector:
-            assert failures and failures[0] in bodies, "Missing retry after HTTP 503"
             original = [
                 log
                 for batch in batches * 2
@@ -291,8 +229,7 @@ def verify(collector, lighthouse):
                 sys.executable,
                 "-I",
                 "-B",
-                "-c",
-                LIGHTHOUSE,
+                Path(__file__).resolve().with_name("lighthouse_fixture.py"),
                 *CONTRACT["recording_events"],
             ],
             cwd=lighthouse,

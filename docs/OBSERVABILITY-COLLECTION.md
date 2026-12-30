@@ -232,11 +232,19 @@ uv sync --frozen --all-packages --all-extras
 The wire fixtures use ephemeral loopback endpoints and synthetic service data.
 The optional binary check also verifies the Collector's real protobuf forwarding
 and file-export encoding. Historical JSON fixtures can still be replayed with
-`collect.py import`. With `--collector`, the Lighthouse check injects an HTTP
-503 and verifies retry, primary forwarding and archive replay. With
-`--lighthouse`, it runs code from a trusted local checkout against ephemeral
-credentials and SQLite, checks both writer encodings and evaluates a staging
-hour against an in-memory store. Neither option requires a deployed service.
+`collect.py import`. The Lighthouse check rejects the first delivery with HTTP
+408 and verifies that replay preserves its identity. Without a Collector the
+test client retries after checking the relay's HTTP 503. With `--collector`,
+the Collector performs that retry and the fixture checks the primary and archive.
+
+With `--lighthouse`, a clean interpreter replays the sanitized bodies into the
+trusted checkout's real intake and writer over loopback. A simulated Core
+endpoint confirms raw writes and returns an invalid HTTP 200 for timeline
+writes. The check rejects a mismatched credential scope, reopens the SQLite
+ledger, restores timeline delivery and checks first arrivals, deduplication and
+the staging worker's hourly result. This mode bypasses the internal Collector
+and uses an in-memory rollup store. Run both options together before release.
+The normal single-repository CI job needs no access to Lighthouse.
 
 ### Acceptance on a disposable Lighthouse installation
 
