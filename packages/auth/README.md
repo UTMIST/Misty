@@ -1,6 +1,18 @@
 # platform-auth
 
-Shared API-key auth (keys, scopes, audit) for UTMIST platform services. A pure leaf package: depends only on `fastapi`/`starlette`/`argon2` plus stdlib, never on any service's code. Each service wires it in via `build_auth(...)`, passing its own storage (or in-memory) key store and config.
+Shared API-key auth, audit and explicit telemetry for UTMIST platform services.
+Each service wires in `build_auth(...)` with its own key store and configuration.
+The package depends on FastAPI, Starlette and Argon2 for auth, plus the
+OpenTelemetry SDK, OTLP HTTP exporters and psutil for telemetry. It never
+imports service code.
+
+The shared audit middleware can resolve the caller after authentication, so it
+owns HTTP trace admission. The telemetry module owns private providers for each
+service process. This keeps sampling, export, receipt accounting and shutdown
+consistent across the Python services. Providers start lazily and do not
+register third-party SDKs or capture application loggers. Services instrument
+specific operations with `span` and pass context only to authenticated internal
+clients. See [tracing and receipt loss](../../docs/OBSERVABILITY-DESIGN.md#distributed-traces-and-workflow-receipts).
 
 ## Exports (`platform_auth/__init__.py`)
 

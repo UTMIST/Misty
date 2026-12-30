@@ -52,6 +52,32 @@ test('unknown marks never enter the export pipeline', () => {
   );
 });
 
+test('SDK disablement suppresses recording propagation without blocking stop', async () => {
+  const beginTrace = createStopTracer({
+    config: {
+      OTEL_SDK_DISABLED: 'true',
+      TELEMETRY_ENABLED: 'true',
+      TELEMETRY_ENV: 'local',
+      TELEMETRY_TRAFFIC: 'synthetic',
+      RECORDING_TRACE_ENABLED: 'true',
+    },
+  });
+  let headers;
+  const client = createMeetingClient({
+    baseUrl: 'http://meeting',
+    beginTrace,
+    fetchImpl: async (_url, options) => {
+      headers = options.headers;
+      return { ok: true, json: async () => ({ audio_drain: 'confirmed' }) };
+    },
+  });
+  const id = '00000000-abcd-4def-b000-000000000001';
+  const response = await client.stop(id, {}, beginTrace(id));
+  assert.equal(response.audio_drain, 'confirmed');
+  assert.ok(!('traceparent' in headers));
+  assert.ok(!('x-misty-traffic' in headers));
+});
+
 test('overlapping stops generate distinct internal parents and omit request content', async () => {
   const records = [];
   const headers = [];

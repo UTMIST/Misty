@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { trace } from '@opentelemetry/api';
 import { flushTelemetry, instruments, logExportConfigured } from '../src/otel.js';
 import { createTelemetry, traceHeaders } from '../src/telemetry.js';
 
@@ -66,7 +67,8 @@ test('recording resources and workflow receipts share the validated deployment',
     const source = { ...config, RAILWAY_DEPLOYMENT_ID: value };
     const expected = value.length === 40 ? value : 'unknown';
     const span = instruments(source).tracer.startSpan('command');
-    assert.equal(span.resource.attributes['service.version'], expected);
+    assert.equal(span.resource.attributes['deployment.id'], expected);
+    assert.equal(span.resource.attributes['service.version'], undefined);
     span.end();
     const rows = [];
     await createTelemetry({
@@ -146,6 +148,76 @@ test('a failing telemetry sink preserves the command result', async () => {
     },
   });
   assert.equal(await withSpan('command', async () => 7), 7);
+});
+
+test('unsampled trace flags reach children, logs and exemplars even when metrics fail', async (t) => {
+  const previous = process.env.OTEL_TRACES_SAMPLER;
+  t.after(() => {
+    if (previous === undefined) delete process.env.OTEL_TRACES_SAMPLER;
+    else process.env.OTEL_TRACES_SAMPLER = previous;
+  });
+  process.env.OTEL_TRACES_SAMPLER = 'always_off';
+  const source = { ...config, RAILWAY_DEPLOYMENT_ID: 'c'.repeat(40) };
+  const sdk = instruments(source);
+  const logs = [];
+  const metrics = [];
+  t.mock.method(sdk.logger.getLogger('misty'), 'emit', (row) =>
+    logs.push([row.eventName, trace.getSpanContext(row.context)]),
+  );
+  sdk.completions = {
+    add(_n, _attrs, ctx) {
+      metrics.push(trace.getSpanContext(ctx).spanId);
+      throw new Error('counter failed');
+    },
+  };
+  const { withSpan } = createTelemetry({ config: source });
+  await withSpan('command', async (root) => {
+    assert.ok(root.traceparent.endsWith('-00'));
+    assert.equal(trace.getActiveSpan().isRecording(), false);
+    await withSpan('http.client', async (child) => {
+      assert.equal(child.traceId, root.traceId);
+      assert.ok(traceHeaders().traceparent.endsWith('-00'));
+    });
+  });
+  assert.equal(logs.length, 4);
+  assert.ok(logs.every(([, ctx]) => ctx.traceFlags === 0));
+  assert.deepEqual(
+    logs.filter(([event]) => event === 'end').map(([, ctx]) => ctx.spanId),
+    metrics,
+  );
+});
+
+test('native span failures preserve the application result and independent receipts', async (t) => {
+  const rows = [];
+  const { withSpan } = createTelemetry({ config, write: (line) => rows.push(JSON.parse(line)) });
+  const sdk = instruments(config);
+  const broken = () => {
+    throw new Error('diagnostic SDK failed');
+  };
+  const start = sdk.tracer.startSpan.bind(sdk.tracer);
+  t.mock.method(sdk.tracer, 'startSpan', (...args) => {
+    const span = start(...args);
+    span.addEvent = broken;
+    span.end = broken;
+    return span;
+  });
+  assert.equal(
+    await withSpan('answer', (call) => {
+      call.mark('admitted');
+      return 7;
+    }),
+    7,
+  );
+  assert.deepEqual(
+    rows.map((row) => row.event_name),
+    ['start', 'admitted', 'end'],
+  );
+  await assert.rejects(
+    withSpan('answer', async () => {
+      throw new Error('original');
+    }),
+    /original/,
+  );
 });
 
 test('tool spans preserve the timeout from a document read', async () => {

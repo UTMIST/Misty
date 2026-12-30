@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
 import { MeterProvider, PeriodicExportingMetricReader } from '@opentelemetry/sdk-metrics';
 import { OTLPMetricExporter } from '@opentelemetry/exporter-metrics-otlp-proto';
-import { createContextKey, context, ROOT_CONTEXT, trace, TraceFlags } from '@opentelemetry/api';
+import { createContextKey, context, ROOT_CONTEXT, trace, SpanKind } from '@opentelemetry/api';
 import { OTLPLogExporter } from '@opentelemetry/exporter-logs-otlp-proto';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
 import { resourceFromAttributes } from '@opentelemetry/resources';
@@ -11,15 +11,32 @@ import { receiptBatch } from './receiptBatch.js';
 import {
   BasicTracerProvider,
   BatchSpanProcessor,
-  AlwaysOnSampler,
+  RandomIdGenerator,
 } from '@opentelemetry/sdk-trace-base';
 
 const providers = new Map();
 const callKey = createContextKey('misty.workflow');
-context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
+const recordingKey = createContextKey('misty.recording');
+let contextReady = false;
+
+function ensureContextManager() {
+  if (contextReady) return;
+  const manager = new AsyncLocalStorageContextManager();
+  if (context.setGlobalContextManager(manager)) manager.enable();
+  contextReady = true;
+}
+
+// Use the same recording identity across a restart. Ordinary operations
+// always use the SDK generator. Only synchronous root creation sees the key.
+const random = new RandomIdGenerator();
+const recordingIds = {
+  generateTraceId: () => context.active().getValue(recordingKey) ?? random.generateTraceId(),
+  generateSpanId: () => random.generateSpanId(),
+};
 
 export const currentCall = () => context.active().getValue(callKey);
 export function runInCall(call, run, native) {
+  ensureContextManager();
   const ctx = native ? trace.setSpan(context.active(), native) : parentContext(call);
   return context.with(ctx.setValue(callKey, call), run);
 }
@@ -29,9 +46,23 @@ export function parentContext(parent) {
     ? trace.setSpanContext(ROOT_CONTEXT, {
         traceId: parent.traceId,
         spanId: parent.spanId,
-        traceFlags: TraceFlags.SAMPLED,
+        traceFlags: parent.traceFlags,
       })
     : ROOT_CONTEXT;
+}
+
+export function startRecordingSpan(config, traceId, name, traffic, parent) {
+  const { tracer } = instruments(config);
+  const command = name === 'recording' && currentCall();
+  const options = {
+    kind: name === 'recording.stop' ? SpanKind.CLIENT : SpanKind.INTERNAL,
+    attributes: { 'misty.traffic': traffic },
+    links: command ? [{ context: trace.getSpanContext(parentContext(command)) }] : [],
+  };
+  if (parent) return tracer.startSpan(name, options, parentContext(parent));
+  return context.with(ROOT_CONTEXT.setValue(recordingKey, traceId), () =>
+    tracer.startSpan(name, options, ROOT_CONTEXT),
+  );
 }
 
 export function deployment(config) {
@@ -117,6 +148,7 @@ export function logExportConfigured(config) {
 }
 
 export function instruments(config) {
+  ensureContextManager();
   const env = config.TELEMETRY_ENV;
   const { LOGS: logs, TRACES: traces, METRICS: metrics } = exporterOptions(config);
   const version = deployment(config);
@@ -124,7 +156,7 @@ export function instruments(config) {
   if (!providers.has(key)) {
     const resource = resourceFromAttributes({
       'service.name': 'discord-bot',
-      'service.version': version,
+      'deployment.id': version,
       'service.instance.id': randomUUID(),
       'deployment.environment.name': env,
     });
@@ -133,7 +165,7 @@ export function instruments(config) {
     const metricExporter = metrics ? new OTLPMetricExporter(metrics) : undefined;
     const provider = new BasicTracerProvider({
       resource,
-      sampler: new AlwaysOnSampler(),
+      idGenerator: recordingIds,
       spanProcessors: traceExporter ? [new BatchSpanProcessor(traceExporter)] : [],
     });
     const receipts = logExporter && receiptBatch(logExporter);
@@ -173,7 +205,7 @@ export function instruments(config) {
   return providers.get(key);
 }
 
-export function emitReceipt(record, config, write) {
+export function emitReceipt(record, config, write, traceFlags) {
   try {
     if (config.OTEL_SDK_DISABLED?.toLowerCase() === 'true') return;
     if (write) {
@@ -191,16 +223,21 @@ export function emitReceipt(record, config, write) {
     for (const [name, value] of Object.entries(measures ?? {}))
       attributes['misty.measure.' + name] = value;
     const sdk = instruments(config);
+    const ctx = parentContext({ traceId, spanId, traceFlags });
     if (record.event_name === 'end') {
       const { operation, result, traffic } = record;
-      sdk.completions?.add(1, { operation, result, traffic });
+      try {
+        sdk.completions?.add(1, { operation, result, traffic }, ctx);
+      } catch {
+        // A failed metric must not suppress a terminal receipt.
+      }
     }
     sdk.logger.getLogger('misty').emit({
       timestamp: new Date(record.ts),
       eventName: record.event_name,
       body: record.event_name,
       attributes,
-      context: parentContext({ traceId, spanId }),
+      context: ctx,
     });
   } catch {
     // Observability must never change the outcome of a Discord action.

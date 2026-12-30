@@ -56,17 +56,8 @@ def parse_parent(value):
         and identity(parts[2], 16)
         and re.fullmatch("[0-9a-f]{2}", parts[3])
     ):
-        return parts[1], parts[2]
+        return parts[1], parts[2], int(parts[3], 16) & 1
     return None
-
-
-def deployment():
-    value = os.getenv("RAILWAY_DEPLOYMENT_ID", "")
-    return (
-        value
-        if re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{40}", value)
-        else "unknown"
-    )
 
 
 _emitter = otel.ReceiptLogger()
@@ -85,6 +76,7 @@ class Span:
         traffic=None,
         started=None,
         start_ts=None,
+        remote=False,
     ):
         self.traceparent = None
         self.service = service
@@ -93,20 +85,24 @@ class Span:
         self.measures = {}
         if operation is None:
             return
-        self.native = otel.start(
-            service,
-            operation,
-            os.environ["TELEMETRY_ENV"],
-            parent,
-            trace_id if identity(trace_id, 32) else None,
-            link,
-            int(datetime.fromisoformat(start_ts).timestamp() * 1e9) if start_ts else None,
-        )
-        ctx = self.native.get_span_context()
+        try:
+            self.native = otel.start(
+                service,
+                operation,
+                os.environ["TELEMETRY_ENV"],
+                parent,
+                trace_id if identity(trace_id, 32) else None,
+                link,
+                int(datetime.fromisoformat(start_ts).timestamp() * 1e9) if start_ts else None,
+                remote,
+            )
+            ctx = self.native.get_span_context()
+        except Exception:
+            return
         if not ctx.is_valid:
             return
         trace, sid = f"{ctx.trace_id:032x}", f"{ctx.span_id:016x}"
-        self.traceparent = f"00-{trace}-{sid}-01"
+        self.traceparent = f"00-{trace}-{sid}-{int(ctx.trace_flags.sampled):02x}"
         self.ids = {"trace_id": trace, "span_id": sid}
         if parent:
             self.ids["parent_span_id"] = parent[1]
@@ -119,7 +115,7 @@ class Span:
             operation=operation,
             environment=os.environ["TELEMETRY_ENV"],
             traffic=traffic or os.getenv("TELEMETRY_TRAFFIC", "member"),
-            deployment=deployment(),
+            deployment=otel.deployment(),
         )
         if route is not None:
             self.base["route"] = route if route in CONTRACT["routes"] else "other"
@@ -146,16 +142,6 @@ class Span:
         if not self.traceparent:
             return
         try:
-            event = dict(
-                self.base,
-                event_id=token_hex(16),
-                event_name=name,
-                result=result,
-                ts=ts or stamp(),
-                elapsed_ms=0 if name == "start" else int((time.monotonic() - self.started) * 1000),
-            )
-            if name == "end" and self.measures:
-                event["measures"] = self.measures.copy()
             if name == "end":
                 self.native.set_attributes(
                     {
@@ -176,10 +162,32 @@ class Span:
                     "save_failed",
                 }:
                     self.native.set_status(api_trace.StatusCode.ERROR)
-                self.native.end()
             elif name != "start":
                 self.native.add_event(name)
-            _emitter.offer(dict(event, process_id=_process_id, dropped_before=0))
+        except Exception:
+            pass
+        if name == "end":
+            try:
+                self.native.end()
+            except Exception:
+                pass
+        try:
+            event = dict(
+                self.base,
+                event_id=token_hex(16),
+                event_name=name,
+                result=result,
+                ts=ts or stamp(),
+                elapsed_ms=0 if name == "start" else int((time.monotonic() - self.started) * 1000),
+                process_id=_process_id,
+                dropped_before=0,
+            )
+            if name == "end" and self.measures:
+                event["measures"] = self.measures.copy()
+            with api_trace.use_span(
+                self.native, record_exception=False, set_status_on_exception=False
+            ):
+                _emitter.offer(event)
         except Exception:
             # A telemetry failure cannot change application behavior.
             pass
@@ -286,6 +294,7 @@ class RequestSpan:
                     traffic=traffic,
                     started=self.started,
                     start_ts=self.start_ts,
+                    remote=True,
                 )
             return self.call
 

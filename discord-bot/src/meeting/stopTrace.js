@@ -1,9 +1,12 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { emitReceipt, logExportConfigured } from '../otel.js';
+import { SpanStatusCode } from '@opentelemetry/api';
+import { emitReceipt, logExportConfigured, startRecordingSpan } from '../otel.js';
 import { traceHeaders } from '../telemetry.js';
 
 import { events, trafficClasses } from './recordingEvent.js';
 export { isRecordingEvent } from './recordingEvent.js';
+
+const disabled = Object.freeze({ child: () => disabled, mark() {}, supportRef() {} });
 
 function showPilotReference(config, traffic) {
   return (
@@ -17,6 +20,7 @@ function showPilotReference(config, traffic) {
 
 export function createStopTracer({ write, config = process.env } = {}) {
   return function begin(meetingId, recoveredTraffic) {
+    if (config.OTEL_SDK_DISABLED?.toLowerCase() === 'true') return disabled;
     // Recovery may run on a different bot source. Only the catalog-provided
     // bounded class, trusted command context or configured source class is used.
     const origin = trafficClasses.has(recoveredTraffic)
@@ -33,13 +37,37 @@ export function createStopTracer({ write, config = process.env } = {}) {
           .digest('hex')
           .slice(0, 32)
       : randomBytes(16).toString('hex');
-    function span(parentId) {
-      const spanId = randomBytes(8).toString('hex');
+    function span(operation, parent) {
+      let native;
+      let ids;
+      if (
+        traffic &&
+        config.TELEMETRY_ENABLED === 'true' &&
+        config.RECORDING_TRACE_ENABLED === 'true' &&
+        ['local', 'staging', 'production'].includes(config.TELEMETRY_ENV)
+      ) {
+        try {
+          native = startRecordingSpan(config, traceId, operation, traffic, parent);
+          ids = native.spanContext();
+        } catch {
+          // Keep the recording receipts usable even if diagnostics fail.
+        }
+      }
+      const spanId = ids?.spanId ?? randomBytes(8).toString('hex');
+      const traceFlags = ids?.traceFlags ?? 0;
       const start = performance.now();
       return {
-        traceparent: `00-${traceId}-${spanId}-01`,
+        traceparent: `00-${traceId}-${spanId}-0${traceFlags & 1}`,
         traffic,
-        child: () => span(spanId),
+        child: () => span('recording.stop', { traceId, spanId, traceFlags }),
+        end() {
+          try {
+            native?.end();
+          } catch {
+            // The SDK must not change the outcome of a recording.
+          }
+          native = undefined;
+        },
         // Recovery uses the catalog's original capture time, even after a UTC day change.
         supportRef(startedAt) {
           if (!recoverable || !showPilotReference(config, traffic)) return;
@@ -50,6 +78,14 @@ export function createStopTracer({ write, config = process.env } = {}) {
         },
         mark(event, at = Date.now()) {
           if (!events.has(event)) return;
+          try {
+            native?.addEvent(event, at);
+            if (/(_lost|_failed|_error|\.error|\.failed)$/.test(event)) {
+              native?.setStatus({ code: SpanStatusCode.ERROR });
+            }
+          } catch {
+            // Always attempt the independent lifecycle log.
+          }
           emitReceipt(
             {
               dropped_before: 0,
@@ -57,17 +93,18 @@ export function createStopTracer({ write, config = process.env } = {}) {
               ...(traffic && { traffic }),
               trace_id: traceId,
               span_id: spanId,
-              ...(parentId && { parent_span_id: parentId }),
+              ...(parent && { parent_span_id: parent.spanId }),
               event_name: event,
               ts: new Date(at).toISOString(),
               elapsed_ms: Math.round(performance.now() - start),
             },
             config,
             write,
+            traceFlags,
           );
         },
       };
     }
-    return span();
+    return span(recoveredTraffic === undefined ? 'recording' : 'recording.delivery');
   };
 }

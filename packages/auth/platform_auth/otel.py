@@ -27,7 +27,6 @@ from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
-from opentelemetry.sdk.trace.sampling import ALWAYS_ON
 
 from platform_auth.receipt_batch import ReceiptBatch
 
@@ -40,9 +39,16 @@ class RecordingIds(RandomIdGenerator):
         return recovery_trace.get() or super().generate_trace_id()
 
 
-def span_context(ids):
-    return trace.SpanContext(
-        int(ids[0], 16), int(ids[1], 16), True, trace.TraceFlags(trace.TraceFlags.SAMPLED)
+def span_context(ids, *, remote=True):
+    return trace.SpanContext(int(ids[0], 16), int(ids[1], 16), remote, trace.TraceFlags(ids[2]))
+
+
+def deployment():
+    value = os.getenv("RAILWAY_DEPLOYMENT_ID", "")
+    return (
+        value
+        if re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{40}", value)
+        else "unknown"
     )
 
 
@@ -106,6 +112,7 @@ def _providers_for(service, environment, traces, logs, metrics):
             "service.name": service,
             "service.instance.id": str(uuid4()),
             "deployment.environment.name": environment,
+            "deployment.id": deployment(),
         }
     )
     try:
@@ -114,7 +121,6 @@ def _providers_for(service, environment, traces, logs, metrics):
             provider = TracerProvider(
                 resource=resource,
                 id_generator=RecordingIds(),
-                sampler=ALWAYS_ON,
                 shutdown_on_exit=False,
             )
             setup.callback(provider.shutdown)
@@ -178,13 +184,15 @@ def instruments(service, environment):
         )
 
 
-def start(service, operation, environment, parent, trace_id, link, start_time):
+def start(service, operation, environment, parent, trace_id, link, start_time, remote):
     tracer, _, _ = instruments(service, environment)
     if tracer is None:
         return trace.INVALID_SPAN
     ctx = Context()
     if parent:
-        ctx = trace.set_span_in_context(trace.NonRecordingSpan(span_context(parent)), ctx)
+        ctx = trace.set_span_in_context(
+            trace.NonRecordingSpan(span_context(parent, remote=remote)), ctx
+        )
     token = recovery_trace.set(int(trace_id, 16) if trace_id else None)
     try:
         return tracer.start_span(
@@ -203,16 +211,22 @@ def start(service, operation, environment, parent, trace_id, link, start_time):
 class ReceiptLogger:
     def offer(self, event):
         _, logger, completions = instruments(event["service"], event["environment"])
-        if completions and event["event_name"] == "end":
-            completions.add(
-                1,
-                {
-                    "operation": event["operation"],
-                    "result": event["result"],
-                    "traffic": event["traffic"],
-                },
-            )
-        ids = span_context((event["trace_id"], event["span_id"]))
+        # Keep the measured span for exemplars and logs, without baggage or
+        # any unrelated task context. Either signal may fail independently.
+        ctx = trace.set_span_in_context(trace.get_current_span(), Context())
+        if completions is not None and event["event_name"] == "end":
+            try:
+                completions.add(
+                    1,
+                    {
+                        "operation": event["operation"],
+                        "result": event["result"],
+                        "traffic": event["traffic"],
+                    },
+                    context=ctx,
+                )
+            except Exception:
+                pass
         attrs = {k: v for k, v in event.items() if k not in ("trace_id", "span_id", "measures")}
         attrs.update({f"misty.measure.{k}": v for k, v in event.get("measures", {}).items()})
         logger.emit(
@@ -220,7 +234,7 @@ class ReceiptLogger:
             body=event["event_name"],
             event_name=event["event_name"],
             attributes=attrs,
-            context=trace.set_span_in_context(trace.NonRecordingSpan(ids), Context()),
+            context=ctx,
         )
 
 

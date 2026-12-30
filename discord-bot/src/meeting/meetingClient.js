@@ -221,6 +221,14 @@ export function createMeetingClient({
 
   async function stop(sessionId, { title, record } = {}, parent) {
     const span = parent?.child() ?? beginTrace?.(sessionId);
+    try {
+      return await requestStop(sessionId, title, record, span);
+    } finally {
+      span?.end?.();
+    }
+  }
+
+  async function requestStop(sessionId, title, record, span) {
     span?.mark('stop.request');
     let resp;
     try {
@@ -229,7 +237,7 @@ export function createMeetingClient({
         headers: {
           'X-API-Key': apiKey,
           'Content-Type': 'application/json',
-          ...(span && { traceparent: span.traceparent }),
+          ...(span?.traceparent && { traceparent: span.traceparent }),
           ...(span?.traffic && { 'x-misty-traffic': span.traffic }),
         },
         redirect: 'error',

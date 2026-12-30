@@ -172,8 +172,12 @@ export function createMeetingDelivery({ records, post, beginTrace }) {
         // A poll can mix recordings from different sources. Never inherit the
         // worker's traffic class for an unknown or expired recording origin.
         const trace = beginTrace?.(meetingId, trafficClasses.has(traffic) ? traffic : 'background');
-        const result = await deliver(meetingId, trace);
-        traceMeetingDelivery(trace, result);
+        try {
+          const result = await deliver(meetingId, trace);
+          traceMeetingDelivery(trace, result);
+        } finally {
+          trace?.end?.();
+        }
       }
       return { empty: listed && pending.size === 0 && awaitingRecovery.size === 0 };
     })().finally(() => (polling = null));

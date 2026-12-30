@@ -1,4 +1,6 @@
 import pytest
+from types import SimpleNamespace
+from starlette.datastructures import Headers
 from opentelemetry import trace
 from platform_auth import telemetry as t
 
@@ -18,6 +20,67 @@ def test_sdk_disabled_does_not_activate_a_workflow(monkeypatch):
     monkeypatch.setenv("OTEL_SDK_DISABLED", "true")
     with t.span("login.confirm", service="gateway"):
         assert t.trace_headers() == {}
+
+
+@pytest.mark.parametrize("sampled", [False, True])
+def test_authenticated_parent_sampling_and_signal_context(monkeypatch, sampled):
+    from platform_auth import otel
+
+    monkeypatch.setenv("TELEMETRY_ENABLED", "true")
+    monkeypatch.setenv("TELEMETRY_ENV", "local")
+    monkeypatch.setenv("TELEMETRY_TRUSTED_TRAFFIC_KEYS", "bot")
+    monkeypatch.setenv("RAILWAY_DEPLOYMENT_ID", "a" * 40)
+    monkeypatch.setenv("OTEL_TRACES_SAMPLER", "parentbased_always_on")
+    tracer, logger, _ = otel._providers_for.__wrapped__("meeting", "local", None, None, None)
+    events, counts = [], []
+
+    def add(_, attributes, context):
+        counts.append(trace.get_current_span(context).get_span_context())
+        raise RuntimeError("unavailable metric")
+
+    monkeypatch.setattr(logger, "emit", lambda **record: events.append(record))
+    monkeypatch.setattr(otel, "instruments", lambda *_: (tracer, logger, SimpleNamespace(add=add)))
+    flags = "01" if sampled else "00"
+    parent = f"00-{'a' * 32}-{'b' * 16}-{flags}"
+    request = SimpleNamespace(
+        headers=Headers({"traceparent": parent, "x-misty-traffic": "synthetic"}),
+        state=SimpleNamespace(auth_key=SimpleNamespace(name="bot", is_bootstrap=False)),
+        scope={},
+    )
+    with t.request_span(request, "meeting.audit") as root:
+        server = root.get()
+        with t.span("meeting.finalize") as app:
+            assert app.traceparent.endswith("-" + flags)
+            assert t.trace_headers()["x-misty-traffic"] == "synthetic"
+            assert app.native.is_recording() is sampled
+            if sampled:
+                assert server.native.parent.is_remote and not app.native.parent.is_remote
+                assert app.native.resource.attributes["deployment.id"] == "a" * 40
+                assert "service.version" not in app.native.resource.attributes
+        server._emit("end", "success")
+    assert [row["event_name"] for row in events] == ["start", "start", "end", "end"]
+    assert counts == [app.native.get_span_context(), server.native.get_span_context()]
+    for row, call in zip(events, (server, app, app, server), strict=True):
+        ctx = trace.get_current_span(row["context"]).get_span_context()
+        assert ctx == call.native.get_span_context()
+        assert ctx.trace_flags.sampled is sampled
+
+
+def test_failed_native_span_cannot_prevent_or_repeat_application_work(monkeypatch):
+    from platform_auth import otel
+
+    monkeypatch.setenv("TELEMETRY_ENABLED", "true")
+    monkeypatch.setenv("TELEMETRY_ENV", "local")
+
+    def broken(*args):
+        raise RuntimeError("diagnostic SDK failed")
+
+    monkeypatch.setattr(otel, "start", broken)
+    with t.span("login.start", service="gateway"):
+        assert t.trace_headers() == {}
+    with pytest.raises(ValueError, match="original"):
+        with t.span("login.confirm", service="gateway"):
+            raise ValueError("original")
 
 
 @pytest.mark.parametrize(

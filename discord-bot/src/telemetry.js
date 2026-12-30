@@ -1,4 +1,4 @@
-import { SpanKind, SpanStatusCode } from '@opentelemetry/api';
+import { SpanKind, SpanStatusCode, isSpanContextValid } from '@opentelemetry/api';
 import { randomBytes } from 'node:crypto';
 import {
   deployment,
@@ -34,17 +34,20 @@ export function createTelemetry({ config = process.env, write } = {}) {
       ![...contract.operations['discord-bot'], ...contract.operations.common].includes(operation)
     )
       return run(noop);
-    let native;
+    let native, ids;
     try {
       native = instruments(config).tracer.startSpan(
         operation,
         { kind: operation === 'http.client' ? SpanKind.CLIENT : SpanKind.INTERNAL },
         parentContext(parent),
       );
+      const ctx = native.spanContext();
+      if (isSpanContextValid(ctx)) ids = ctx;
     } catch {
       return run(noop);
     }
-    const { traceId, spanId } = native.spanContext();
+    if (!ids) return run(noop);
+    const { traceId, spanId, traceFlags } = ids;
     const started = performance.now();
     let result = 'success';
     const measures = {};
@@ -74,19 +77,25 @@ export function createTelemetry({ config = process.env, write } = {}) {
         },
         config,
         write,
+        traceFlags,
       );
     }
     const call = {
       traceId,
       spanId,
+      traceFlags,
       traffic,
-      traceparent: `00-${traceId}-${spanId}-01`,
+      traceparent: `00-${traceId}-${spanId}-0${traceFlags & 1}`,
       outcome(value) {
         if (contract.result.includes(value)) result = value;
       },
       mark(name) {
         if (contract.marks[operation]?.includes(name)) {
-          native.addEvent(name);
+          try {
+            native.addEvent(name);
+          } catch {
+            // The lifecycle log is independent of diagnostic traces.
+          }
           emit(name, 'success');
         }
       },
@@ -106,11 +115,20 @@ export function createTelemetry({ config = process.env, write } = {}) {
       if (result === 'success') result = failureOutcome(error);
       throw error;
     } finally {
-      native.setAttributes({ 'misty.result': result, 'misty.traffic': traffic });
-      for (const [name, value] of Object.entries(measures))
-        native.setAttribute('misty.measure.' + name, value);
-      if (['failed', 'timeout'].includes(result)) native.setStatus({ code: SpanStatusCode.ERROR });
-      native.end();
+      try {
+        native.setAttributes({ 'misty.result': result, 'misty.traffic': traffic });
+        for (const [name, value] of Object.entries(measures))
+          native.setAttribute('misty.measure.' + name, value);
+        if (['failed', 'timeout'].includes(result))
+          native.setStatus({ code: SpanStatusCode.ERROR });
+      } catch {
+        // Span decoration is best effort.
+      }
+      try {
+        native.end();
+      } catch {
+        // Preserve the work's result, including any original exception.
+      }
       emit('end', result);
     }
   }
@@ -121,12 +139,13 @@ export const { withSpan } = createTelemetry();
 // Bind a locally minted recording parent for one authenticated internal call.
 // Timers and recovery workers do not run inside the original Discord command.
 export function withRecordingContext(recording, run) {
-  const parsed = /^00-([a-f0-9]{32})-([a-f0-9]{16})-01$/.exec(recording?.traceparent);
+  const parsed = /^00-([a-f0-9]{32})-([a-f0-9]{16})-0([01])$/.exec(recording?.traceparent);
   if (!parsed || !['member', 'background', 'synthetic'].includes(recording.traffic)) return run();
   return runInCall(
     {
       traceId: parsed[1],
       spanId: parsed[2],
+      traceFlags: Number(parsed[3]),
       traceparent: recording.traceparent,
       traffic: recording.traffic,
     },

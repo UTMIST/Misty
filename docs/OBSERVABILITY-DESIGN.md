@@ -26,6 +26,30 @@ the same logical operation. For a recovery job with its own root, record a span 
 original operation when scheduling it so later confirmation can update the original attempt.
 Trace context confers no access. [W3C Trace Context](https://www.w3.org/TR/trace-context/)
 
+The Python auth package owns the SDK providers used by its audit middleware
+and explicit service operations. The bot owns a separate set of providers and
+uses the OpenTelemetry async context manager for concurrent calls. Keeping
+providers private limits export to the approved operations and fields. HTTP
+request context in Python resolves lazily after authentication. Bind timed
+work through the shared `span` helper. Only the version 00 trace IDs and
+sampling decision cross internal HTTP boundaries, along with a separately
+attested traffic class. Baggage and vendor state stay out of the request.
+
+Both runtimes use the SDK sampler selected by `OTEL_TRACES_SAMPLER` and
+`OTEL_TRACES_SAMPLER_ARG`. The default samples roots and follows the parent
+for children. Unsampled operations keep valid IDs and still produce lifecycle
+logs. With shared and recording telemetry enabled, the bot links a recording
+root to the initiating command and creates a client span for stop. The
+recording UUID gives the SDK the same opaque trace ID after restart. Recovery
+starts a new root within that trace without inventing a parent. Recording-only
+mode sends an unsampled parent. Recording logs remain necessary to reconstruct
+an interrupted capture whose process never ended its span.
+
+Every provider uses a random `service.instance.id` and the validated Railway
+deployment identifier in `deployment.id`. The SDKs omit `service.version`
+when the software version is unavailable. For older bot deployments the
+Lighthouse mapper reads `service.version` only when `deployment.id` is absent.
+
 ## Why Lighthouse receives a separate log stream
 
 The staging question is whether a recording lost voice even when Discord

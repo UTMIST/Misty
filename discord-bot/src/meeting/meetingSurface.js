@@ -30,6 +30,7 @@ export function createMeetingSurface({
     const trace = beginTrace?.();
     trace?.mark(save ? 'record.saved_requested' : 'record.pdf_requested');
     trace?.mark(outcome);
+    trace?.end?.();
   }
 
   if (!meetingClient) {
@@ -67,7 +68,10 @@ export function createMeetingSurface({
     try {
       result = await startCapture(request, sessionId, trace);
     } finally {
-      if (result?.status !== 'recording') trace?.mark('capture.start_failed');
+      if (result?.status !== 'recording') {
+        trace?.mark('capture.start_failed');
+        trace?.end?.();
+      }
     }
     return result;
   }
@@ -456,6 +460,7 @@ export function createMeetingSurface({
       // Close regardless of outcome so a failed recorder.stop()/finalize
       // never leaves the WS connected to the meeting service.
       await closeStream();
+      trace?.end?.();
     }
   }
 
