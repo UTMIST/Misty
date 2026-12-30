@@ -194,11 +194,9 @@ def verify(work, endpoint, receipts, spans, batches, metrics):
     try:
         now = datetime.now(timezone.utc)
         observed = [receipt(item) for item in receipts]
-        assert {
-            "process.cpu.time",
-            "process.memory.usage",
-            "misty.workflow.completions",
-        } <= {m.name for m in metrics}
+        from otlp_fixture import collector_json, verify_process_metrics
+
+        verify_process_metrics(metrics)
         assert spans and observed, (
             f"Shutdown exported {len(spans)} spans and {len(observed)} receipts"
         )
@@ -213,8 +211,6 @@ def verify(work, endpoint, receipts, spans, batches, metrics):
         ]
         archive = work / "receipts.jsonl"
         # Collector file exporter uses the OTLP JSON mapping with hex IDs.
-        from otlp_fixture import collector_json
-
         archive.write_text("".join(collector_json(batch) + "\n" for batch in batches))
         assert replay_archive(db, archive, "local", now)["added"] == len(observed)
         assert replay_archive(db, archive, "local", now)["duplicate"] == len(observed)

@@ -200,7 +200,7 @@ export function instruments(config) {
         result.observe((user + system) / 1e6);
       });
       meter
-        .createObservableGauge('process.memory.usage', { unit: 'By' })
+        .createObservableUpDownCounter('process.memory.usage', { unit: 'By' })
         .addCallback((result) => result.observe(process.memoryUsage.rss()));
     }
     providers.set(key, {

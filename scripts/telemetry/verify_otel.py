@@ -13,7 +13,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from import_otlp import replay
-from otlp_fixture import collector_json, receive
+from otlp_fixture import collector_json, receive, verify_process_metrics
 from project import build
 from store import connect
 
@@ -99,11 +99,7 @@ def verify(folder, collector=None):
             check=True,
             timeout=20,
         )
-    assert {m.name for m in metrics} >= {
-        "process.cpu.time",
-        "process.memory.usage",
-        "misty.workflow.completions",
-    }
+    verify_process_metrics(metrics)
     answer, delivery = sorted(spans, key=lambda s: s.name)
     assert answer.name == "answer" and delivery.name == "answer.delivery"
     assert (

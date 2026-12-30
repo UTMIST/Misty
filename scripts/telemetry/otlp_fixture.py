@@ -84,6 +84,23 @@ def receive(*, hold_metric_ack=None):
             thread.join()
 
 
+def verify_process_metrics(metrics):
+    assert {m.name for m in metrics} >= {
+        "process.cpu.time",
+        "process.memory.usage",
+        "misty.workflow.completions",
+        "misty.receipt.offered",
+        "misty.receipt.dropped",
+        "misty.receipt.pending",
+        "misty.receipt.unconfirmed",
+    }
+    for metric in metrics:
+        if metric.name == "process.memory.usage":
+            assert metric.unit == "By" and metric.HasField("sum")
+            assert not metric.sum.is_monotonic and metric.sum.data_points
+            assert all(p.as_int > 0 or p.as_double > 0 for p in metric.sum.data_points)
+
+
 def collector_json(batch):
     import json
 

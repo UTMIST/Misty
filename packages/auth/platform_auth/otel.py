@@ -152,7 +152,7 @@ def _providers_for(service, environment, traces, logs, metrics):
                     callbacks=[lambda _: [Observation(time.process_time())]],
                 )
                 process = psutil.Process()
-                meter.create_observable_gauge(
+                meter.create_observable_up_down_counter(
                     "process.memory.usage",
                     unit="By",
                     callbacks=[lambda _: [Observation(process.memory_info().rss)]],
