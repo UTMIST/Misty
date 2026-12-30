@@ -26,7 +26,12 @@ def _source(resource, environment):
             item
             for item in resource.attributes
             if item.key
-            in {"service.name", "deployment.environment.name", "service.version"}
+            in {
+                "service.name",
+                "deployment.environment.name",
+                "deployment.id",
+                "service.version",
+            }
         )
     except ValueError:
         return None
@@ -70,7 +75,10 @@ def _project(record, source, environment, now):
             row, sort_keys=True, separators=(",", ":"), allow_nan=False
         )
         event_id = hashlib.sha256(payload.encode()).hexdigest()
-        deployment = source.get("service.version", "unknown")
+        # Historical bot archives stored the Railway deployment in service.version.
+        deployment = source.get(
+            "deployment.id", source.get("service.version", "unknown")
+        )
         if not isinstance(deployment, str) or not re.fullmatch(
             "unknown|" + UUID + "|[0-9a-f]{40}", deployment
         ):

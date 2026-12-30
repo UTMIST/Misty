@@ -65,6 +65,22 @@ def fields(log):
 
 
 class LighthouseTest(unittest.TestCase):
+    def test_deployment_id_takes_precedence_without_changing_replay_identity(self):
+        historical = ExportLogsServiceRequest()
+        add(historical, START)
+        current = ExportLogsServiceRequest()
+        add(current, START, version="v1.0.0")
+        attr(current.resource_logs[0].resource, "deployment.id", VERSION)
+        self.assertEqual(
+            project(current, "local", NOW), project(historical, "local", NOW)
+        )
+        damaged = ExportLogsServiceRequest()
+        add(damaged, START)
+        attr(damaged.resource_logs[0].resource, "deployment.id", "invalid-deployment")
+        self.assertEqual(project(damaged, "local", NOW), ([], 1))
+        attr(current.resource_logs[0].resource, "deployment.id", VERSION)
+        self.assertEqual(project(current, "local", NOW), ([], 1))
+
     def test_fixture_replays_across_midnight_and_batch_boundaries(self):
         batch = ExportLogsServiceRequest()
         for service, row in reversed(FIXTURE):
