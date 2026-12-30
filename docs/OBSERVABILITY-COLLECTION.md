@@ -177,10 +177,12 @@ within the Collector's 20-second request timeout.
 The Lighthouse copy has one consumer and an 8 MiB in-memory queue measured
 in serialized bytes. The Collector batches up to 128 records and splits at
 1 MiB before export. Neither limit bounds total process memory. The Collector
-retries ambiguous responses and HTTP 429, 502, 503 or 504 with the same IDs
-for up to 60 seconds per request. The relay passes through numeric
-`Retry-After` delays. Filtered records and intake partial rejections count
-toward OTLP partial success and do not trigger retries.
+retries ambiguous responses and HTTP 408, 429, 502, 503 or 504 with the same
+IDs for up to 60 seconds per request. The relay maps 408 to 503 for older
+Collectors and passes through numeric `Retry-After` delays. An oversized
+request returns 413. An intake acknowledgment larger than 4 KiB returns
+400. Both are permanent failures. Filtered records and intake partial
+rejections count toward OTLP partial success and do not trigger retries.
 
 An intake 401 indicates a rejected credential, 403 a scope mismatch, 409 a
 conflicting event ID and 422 a rejected batch. Check the token, environment,

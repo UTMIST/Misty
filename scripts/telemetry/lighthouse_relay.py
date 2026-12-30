@@ -30,7 +30,7 @@ MAX_INPUT = 1024 * 1024
 MAX_ACK = 4096
 DELIVERY_SECONDS = 18  # Leave time for the Collector's 20-second HTTP deadline.
 ENVIRONMENTS = ("local", "staging")
-RETRYABLE = (429, 502, 503, 504)
+RETRYABLE = (408, 429, 502, 503, 504)
 
 
 class Delivery(NamedTuple):
@@ -99,12 +99,13 @@ def acknowledgement(reply, body):
         len(sizes) != 1
         or not re.fullmatch("[0-9]{1,10}", sizes[0])
         or size != int(sizes[0])
-        or size > MAX_ACK
         or "Transfer-Encoding" in reply.headers
     ):
         return Delivery(503)
     data = reply.read(MAX_ACK + 1)
-    if len(data) > MAX_ACK or (size is not None and len(data) != size):
+    if len(data) > MAX_ACK:
+        return Delivery(400)
+    if size is not None and len(data) != size:
         return Delivery(503)
     ack = json.loads(data.decode("utf-8"), object_pairs_hook=transport_object)
     if not isinstance(ack, dict) or ack.keys() - {"partialSuccess"}:
@@ -146,11 +147,20 @@ def forward(target, token: SecretStr, body, environment):
         reply = client.getresponse()
         if reply.status != 200:
             print(f"Lighthouse intake status={reply.status}", file=sys.stderr)
+        # An oversized OTLP response is permanent. Reserve 413 for oversized
+        # requests so the Collector never splits a batch to fix an ACK.
+        if reply.length is not None and reply.length > MAX_ACK:
+            return Delivery(400)
         if reply.status in RETRYABLE:
             delay = reply.getheader("Retry-After", "")
             if not re.fullmatch("[0-9]{1,9}", delay):
                 delay = None
-            return Delivery(reply.status, retry_after=delay)
+            # Older Collector versions do not retry HTTP 408.
+            return Delivery(
+                503 if reply.status == 408 else reply.status, retry_after=delay
+            )
+        if reply.status == 413:
+            return Delivery(413)
         if reply.status != 200:
             # Redirects, bad credentials and ID conflicts are permanent failures.
             return Delivery(400)

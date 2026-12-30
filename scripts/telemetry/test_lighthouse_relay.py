@@ -129,11 +129,14 @@ class RelayTest(unittest.TestCase):
             (200, b'{"partialSuccess":false,"partialSuccess":{}}', 503),
             (200, b'{"error":"uncertain"}', 503),
             (200, b"not JSON", 503),
-            (200, b" " * MAX_ACK + b"{}", 503),
+            (200, b" " * (MAX_ACK - 2) + b"{}", 200),
+            (200, b" " * (MAX_ACK - 1) + b"{}", 400),
             (307, b"", 400),
             (401, b"", 400),
             (403, b"", 400),
+            (408, b"", 503),
             (409, b"", 400),
+            (413, b"", 413),
             (422, b"", 400),
             (429, b"", 429),
             (500, b"", 400),
@@ -160,6 +163,10 @@ class RelayTest(unittest.TestCase):
                 self.assertEqual(headers["X-Lighthouse-Environment"], "local")
                 client.close.assert_called_once()
         response.status = 200
+        response.length = None
+        response.read.return_value = b" " * (MAX_ACK - 1) + b"{}"
+        self.assertEqual(forward(destination(URL), TOKEN, BODY, "local"), Delivery(400))
+        response.read.assert_called_once_with(MAX_ACK + 1)
         response.length = 3
         response.read.return_value = b"{}"
         self.assertEqual(forward(destination(URL), TOKEN, BODY, "local"), Delivery(503))
@@ -170,6 +177,7 @@ class RelayTest(unittest.TestCase):
     def test_retry_hints_partial_success_and_ack_media(self, connection):
         response = connection.return_value.getresponse.return_value
         response.status = 429
+        response.length = 0
         for hint, expected in (("17", "17"), ("1, 2", None), ("canary", None)):
             set_headers(response, **{"Retry-After": hint})
             with redirect_stderr(StringIO()):
