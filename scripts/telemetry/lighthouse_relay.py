@@ -26,6 +26,7 @@ from lighthouse import MAX_RECORDS, project
 MAX_INPUT = 1024 * 1024
 MAX_ACK = 4096
 DELIVERY_SECONDS = 18  # Leave time for the Collector's 20-second HTTP deadline.
+ENVIRONMENTS = ("local", "staging")
 
 
 def destination(url):
@@ -69,7 +70,7 @@ def delivery_budget():
         signal.signal(signal.SIGALRM, previous)
 
 
-def forward(target, token: SecretStr, body):
+def forward(target, token: SecretStr, body, environment):
     # A fixed origin and path. Never follow redirects, use proxy variables, or
     # pass through inbound headers. http.client supplies one exact Content-Length.
     connection = HTTPSConnection if target.scheme == "https" else HTTPConnection
@@ -82,6 +83,7 @@ def forward(target, token: SecretStr, body):
             headers={
                 "Content-Type": "application/json",
                 "Authorization": "Bearer " + token.get_secret_value(),
+                "X-Lighthouse-Environment": environment,
             },
         )
         reply = client.getresponse()
@@ -123,7 +125,7 @@ def forward(target, token: SecretStr, body):
 
 class Relay(HTTPServer):
     def __init__(self, environment, url, token: SecretStr, port):
-        if environment not in ("local", "staging"):
+        if environment not in ENVIRONMENTS:
             raise ValueError("expected local or staging")
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", token.get_secret_value()):
             raise ValueError("invalid producer credential")
@@ -204,7 +206,12 @@ class Handler(BaseHTTPRequestHandler):
         try:
             with delivery_budget():
                 for body in bodies:
-                    status = forward(self.server.target, self.server.token, body)
+                    status = forward(
+                        self.server.target,
+                        self.server.token,
+                        body,
+                        self.server.environment,
+                    )
                     if status != 200:
                         break
         except TimeoutError:
@@ -227,7 +234,7 @@ def listen(environment, url, token, port=0):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--environment", required=True, choices=("local", "staging"))
+    parser.add_argument("--environment", required=True, choices=ENVIRONMENTS)
     parser.add_argument("--url", required=True)
     parser.add_argument("--token-file", required=True, type=Path)
     parser.add_argument("--port", type=int, default=4320)

@@ -82,6 +82,7 @@ with Server(("127.0.0.1", 0), Handler) as server:
     for body in sys.stdin.buffer:
         conn = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
         conn.request("POST", "/v1/logs", body, {"Content-Type": "application/json",
+                                               "X-Lighthouse-Environment": "staging",
                                                "Authorization": "Bearer fixture"})
         server.handle_request()
         status = conn.getresponse().status
@@ -196,6 +197,7 @@ def verify(collector, lighthouse):
             assert self.headers.get_content_type() == "application/json"
             assert self.headers.get("Content-Encoding", "identity") == "identity"
             assert "Transfer-Encoding" not in self.headers
+            assert self.headers.get_all("X-Lighthouse-Environment") == ["staging"]
             assert self.headers.get_all("Authorization") == [
                 "Bearer " + token.get_secret_value()
             ]

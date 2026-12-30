@@ -68,13 +68,13 @@ class RelayTest(unittest.TestCase):
         original = signal.getsignal(signal.SIGALRM)
         reply.read.side_effect = slow_read
         with delivery_budget():
-            self.assertEqual(forward(destination(URL), TOKEN, b"{}"), 503)
+            self.assertEqual(forward(destination(URL), TOKEN, b"{}", "local"), 503)
         self.assertEqual(signal.getsignal(signal.SIGALRM), original)
         client.close.assert_called_once()
         reply.read.side_effect = None
         reply.read.return_value = b"{}"
         with delivery_budget():
-            self.assertEqual(forward(destination(URL), TOKEN, b"{}"), 200)
+            self.assertEqual(forward(destination(URL), TOKEN, b"{}", "local"), 200)
 
     @patch("lighthouse_relay.HTTPSConnection")
     def test_retries_are_owned_by_collector_and_redirects_never_followed(
@@ -94,6 +94,7 @@ class RelayTest(unittest.TestCase):
             (200, b" " * MAX_ACK + b"{}", 503),
             (307, b"", 400),
             (401, b"", 400),
+            (403, b"", 400),
             (409, b"", 400),
             (422, b"", 400),
             (429, b"", 503),
@@ -105,19 +106,23 @@ class RelayTest(unittest.TestCase):
                 response.length = len(body)
                 response.read.return_value = body
                 with redirect_stderr(StringIO()) as diagnostic:
-                    self.assertEqual(forward(destination(URL), TOKEN, b"{}"), result)
+                    self.assertEqual(
+                        forward(destination(URL), TOKEN, b"{}", "local"), result
+                    )
                 if status != 200:
                     self.assertEqual(
                         diagnostic.getvalue(), f"Lighthouse intake status={status}\n"
                     )
                 client.request.assert_called_once()
+                headers = client.request.call_args.kwargs["headers"]
+                self.assertEqual(headers["X-Lighthouse-Environment"], "local")
                 client.close.assert_called_once()
         response.status = 200
         response.length = 3
         response.read.return_value = b"{}"
-        self.assertEqual(forward(destination(URL), TOKEN, b"{}"), 503)
+        self.assertEqual(forward(destination(URL), TOKEN, b"{}", "local"), 503)
         client.getresponse.side_effect = TimeoutError("private-canary")
-        self.assertEqual(forward(destination(URL), TOKEN, b"{}"), 503)
+        self.assertEqual(forward(destination(URL), TOKEN, b"{}", "local"), 503)
 
     @patch("lighthouse_relay.forward")
     def test_bad_input_and_ambiguous_delivery(self, send):
@@ -161,12 +166,15 @@ class RelayTest(unittest.TestCase):
             send.assert_not_called()
             send.side_effect = [503, 200]
             self.assertEqual(submit(body), (503, b"", "5"))
-            status, data, _ = submit(body)
+            status, data, _ = submit(
+                body, extra={"X-Lighthouse-Environment": "production"}
+            )
             self.assertEqual(status, 200)
             result = ExportLogsServiceResponse.FromString(data)
             self.assertEqual(result.partial_success.rejected_log_records, 1)
             first, retry = send.call_args_list
             self.assertEqual(first, retry)
+            self.assertEqual(retry.args[3], "local")
             self.assertNotIn(b"member", retry.args[2])
         self.assertIn("filtered=1", errors.getvalue())
         self.assertNotIn(TOKEN.get_secret_value(), errors.getvalue())

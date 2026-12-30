@@ -114,9 +114,12 @@ protobuf endpoint is incompatible with that intake.
 1. Use a dedicated local or staging installation. Follow the
    [Lighthouse staging runbook](https://github.com/UTMIST/Lighthouse/blob/main/rollups/README.md#synthetic-staging)
    to enroll the hourly worker and issue a bearer for `misty/staging`. Use
-   `misty/local` for a local intake test without staging rollups. Intake
-   derives the producer and environment from the credential alone. Verify its
-   scope before mounting the token as a private, read-only file for the relay.
+   `misty/local` for a local intake test without staging rollups. Deploy
+   Lighthouse's environment check first. Older versions ignore the relay's
+   `X-Lighthouse-Environment` header. Intake derives the producer and environment
+   from the credential and requires the header to match. The relay sets it
+   from `--environment` and ignores incoming headers. Use a matching Misty
+   token mounted as a private, read-only file.
    Keep it out of SDK headers, the Collector configuration and command arguments.
 2. Confirm an approved private HTTPS route to intake. Plain HTTP is accepted
    only on IP loopback. The MCP read gateway and its sign-in credentials serve
