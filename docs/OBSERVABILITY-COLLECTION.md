@@ -144,10 +144,14 @@ uv run --frozen --package platform-auth python scripts/telemetry/lighthouse_rela
 ```
 
 In a second process, use the archive and primary backend settings from
-[the cohort setup](#recording-and-workflow-cohort-reports). Run one Collector
-with both files. Keep the producers pointed at its private receiver.
+[the cohort setup](#recording-and-workflow-cohort-reports). Validate and run
+one Collector Contrib with both files. Its exporter must support byte-sized
+queue batches, as in v0.160.0. Limit this private receiver to trusted Misty
+producers. A single record larger than 1 MiB cannot be split and can cause the
+Collector to discard adjacent records before the relay can filter them.
 
 ```sh
+otelcol-contrib validate --config observability/collector.yaml --config observability/lighthouse.yaml
 otelcol-contrib --config observability/collector.yaml --config observability/lighthouse.yaml
 ```
 
@@ -167,15 +171,22 @@ source time before sending allowlisted fields. It leaves 30 seconds of margin
 at both intake clock limits. Each request carries at most 256 records and
 512 KiB. Monitor filtered counts, intake status, relay status and Collector
 export failures. On a POSIX host the standalone relay gives the entire batch
-18 seconds for delivery within the Collector's 20-second request timeout.
-An intake 401 indicates a rejected credential, 409 a conflicting event ID and
-422 a rejected batch. Check the token scope, clocks and traffic labels before
-resuming. The relay logs numeric statuses and keeps response bodies private.
-The Collector queues up to 64 batches in memory with one consumer. Ambiguous
-responses, throttling and temporary unavailability trigger bounded retries
-with the same event IDs for up to 60 seconds. Credentials, schema errors and
-identity conflicts require investigation. A permanent rejection can lose a
-whole batch. Queues can overflow and restarts can lose pending records.
+18 seconds for delivery, including alternate addresses and response reads,
+within the Collector's 20-second request timeout.
+
+The Lighthouse copy has one consumer and an 8 MiB in-memory queue measured
+in serialized bytes. The Collector batches up to 128 records and splits at
+1 MiB before export. Neither limit bounds total process memory. The Collector
+retries ambiguous responses and HTTP 429, 502, 503 or 504 with the same IDs
+for up to 60 seconds per request. The relay passes through numeric
+`Retry-After` delays. Filtered records and intake partial rejections count
+toward OTLP partial success and do not trigger retries.
+
+An intake 401 indicates a rejected credential, 403 a scope mismatch, 409 a
+conflicting event ID and 422 a rejected batch. Check the token, environment,
+clocks and traffic labels before resuming. The relay logs numeric statuses
+and keeps response bodies private. A permanent rejection can lose a whole
+batch. Queues can overflow and restarts can lose pending records.
 Neither a zero reported drop count nor a successful replay proves continuity.
 
 To disable the copy, restart the Collector with only `collector.yaml`, stop

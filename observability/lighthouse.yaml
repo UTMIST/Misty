@@ -14,8 +14,15 @@ exporters:
     timeout: 20s
     sending_queue:
       enabled: true
-      queue_size: 64
+      sizer: bytes
+      queue_size: 8388608
       num_consumers: 1
+      # Enforce the relay's wire limit after the record-count cap. Do not
+      # merge small batches here or they can exceed the relay's count cap.
+      batch:
+        sizer: bytes
+        min_size: 1
+        max_size: 1048576
     retry_on_failure:
       enabled: true
       initial_interval: 2s

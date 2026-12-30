@@ -75,7 +75,7 @@ class Fixture(Intake):
         self.ledger = Ledger(":memory:")
     def pressure(self): return "ok"
     def admit(self, identity, count): pass
-    def deliver(self, keys): pass
+    def deliver(self, logs): self.ledger.reserve(logs)
 
 with Server(("127.0.0.1", 0), Handler) as server:
     server.intake = Fixture()

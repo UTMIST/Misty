@@ -11,9 +11,12 @@ import re
 import signal
 import sys
 from threading import Thread, current_thread, main_thread
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 from google.protobuf.message import DecodeError
+from google.rpc import code_pb2
+from google.rpc.status_pb2 import Status
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
     ExportLogsServiceRequest,
     ExportLogsServiceResponse,
@@ -27,18 +30,29 @@ MAX_INPUT = 1024 * 1024
 MAX_ACK = 4096
 DELIVERY_SECONDS = 18  # Leave time for the Collector's 20-second HTTP deadline.
 ENVIRONMENTS = ("local", "staging")
+RETRYABLE = (429, 502, 503, 504)
+
+
+class Delivery(NamedTuple):
+    status: int
+    rejected: int = 0
+    retry_after: str | None = None
+
+
+class DeliveryExpired(Exception):
+    """Must escape socket.create_connection, which retries OSError per address."""
 
 
 def destination(url):
     target = urlsplit(url)
     if (
         not target.hostname
-        or target.username is not None
+        or not re.fullmatch(
+            r"(?:[a-zA-Z0-9._-]+|\[[a-fA-F0-9:.]+\])(?::[0-9]+)?", target.netloc
+        )
         or target.path != "/v1/logs"
-        or target.query
-        or target.fragment
         or target.port == 0
-        or any(c.isspace() for c in url)
+        or re.search(r"[^!-~]|[?#]", url)
         or not (
             target.scheme == "https"
             or (target.scheme == "http" and target.hostname in ("127.0.0.1", "::1"))
@@ -59,7 +73,7 @@ def delivery_budget():
         return
 
     def expired(signum, frame):
-        raise TimeoutError
+        raise DeliveryExpired
 
     previous = signal.signal(signal.SIGALRM, expired)
     try:
@@ -68,6 +82,49 @@ def delivery_budget():
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
+
+
+def acknowledgement(reply, body):
+    # A proxy's generic 200 page cannot confirm storage. Only consume a small,
+    # uncompressed OTLP/JSON response, with exactly one media type.
+    if (
+        len(reply.headers.get_all("Content-Type", [])) != 1
+        or reply.headers.get_content_type() != "application/json"
+        or reply.getheader("Content-Encoding", "identity").lower() != "identity"
+    ):
+        return Delivery(503)
+    size = reply.length
+    sizes = reply.headers.get_all("Content-Length", [])
+    if sizes and (
+        len(sizes) != 1
+        or not re.fullmatch("[0-9]{1,10}", sizes[0])
+        or size != int(sizes[0])
+        or size > MAX_ACK
+        or "Transfer-Encoding" in reply.headers
+    ):
+        return Delivery(503)
+    data = reply.read(MAX_ACK + 1)
+    if len(data) > MAX_ACK or (size is not None and len(data) != size):
+        return Delivery(503)
+    ack = json.loads(data.decode("utf-8"), object_pairs_hook=transport_object)
+    if not isinstance(ack, dict) or ack.keys() - {"partialSuccess"}:
+        return Delivery(503)
+    partial = ack.get("partialSuccess", {})
+    if (
+        not isinstance(partial, dict)
+        or partial.keys() - {"rejectedLogRecords", "errorMessage"}
+        or not isinstance(partial.get("errorMessage", ""), str)
+    ):
+        return Delivery(503)
+    rejected = partial.get("rejectedLogRecords", 0)
+    if type(rejected) not in (str, int) or not re.fullmatch("[0-9]+", str(rejected)):
+        return Delivery(503)
+    rejected = int(rejected)
+    if rejected:
+        logs = json.loads(body)["resourceLogs"][0]["scopeLogs"][0]["logRecords"]
+        if rejected > len(logs):
+            return Delivery(503)
+    return Delivery(200, rejected)
 
 
 def forward(target, token: SecretStr, body, environment):
@@ -89,36 +146,18 @@ def forward(target, token: SecretStr, body, environment):
         reply = client.getresponse()
         if reply.status != 200:
             print(f"Lighthouse intake status={reply.status}", file=sys.stderr)
-        if reply.status in (429, 502, 503, 504):
-            return 503
+        if reply.status in RETRYABLE:
+            delay = reply.getheader("Retry-After", "")
+            if not re.fullmatch("[0-9]{1,9}", delay):
+                delay = None
+            return Delivery(reply.status, retry_after=delay)
         if reply.status != 200:
             # Redirects, bad credentials and ID conflicts are permanent failures.
-            return 400
-        size = reply.length
-        data = reply.read(MAX_ACK + 1)
-        if len(data) > MAX_ACK or (size is not None and len(data) != size):
-            return 503
-        ack = json.loads(data, object_pairs_hook=transport_object)
-        if not isinstance(ack, dict) or ack.keys() - {"partialSuccess"}:
-            return 503
-        partial = ack.get("partialSuccess", {})
-        if (
-            not isinstance(partial, dict)
-            or partial.keys() - {"rejectedLogRecords", "errorMessage"}
-            or not isinstance(partial.get("errorMessage", ""), str)
-        ):
-            return 503
-        rejected = partial.get("rejectedLogRecords", 0)
-        if type(rejected) not in (str, int) or not re.fullmatch(
-            "[0-9]+", str(rejected)
-        ):
-            return 503
-        if int(rejected):
-            return 400
-        return 200
+            return Delivery(400)
+        return acknowledgement(reply, body)
     except (OSError, HTTPException, ValueError, RecursionError, ReadFailure):
         # Ambiguous delivery. The Collector retries the same scoped event IDs.
-        return 503
+        return Delivery(503)
     finally:
         client.close()
 
@@ -147,23 +186,34 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
-    def reply(self, status, filtered=0):
+    def reply(self, status, filtered=0, retry_after=None):
         if status != 200 or filtered:
             print(
                 f"Lighthouse relay status={status} filtered={filtered}", file=sys.stderr
             )
-        result = ExportLogsServiceResponse()
-        if filtered:
+        if status != 200:
+            code = {
+                404: code_pb2.NOT_FOUND,
+                413: code_pb2.RESOURCE_EXHAUSTED,
+                429: code_pb2.RESOURCE_EXHAUSTED,
+                502: code_pb2.UNAVAILABLE,
+                503: code_pb2.UNAVAILABLE,
+                504: code_pb2.DEADLINE_EXCEEDED,
+            }.get(status, code_pb2.INVALID_ARGUMENT)
+            result = Status(code=code, message=self.responses[status][0])
+        else:
+            result = ExportLogsServiceResponse()
+        if status == 200 and filtered:
             result.partial_success.rejected_log_records = filtered
             result.partial_success.error_message = (
-                "Filtered by synthetic receipt policy"
+                "Receipt filtered by relay or rejected by intake"
             )
         body = result.SerializeToString()
         self.send_response(status)
         self.send_header("Content-Type", "application/x-protobuf")
         self.send_header("Content-Length", str(len(body)))
-        if status == 503:
-            self.send_header("Retry-After", "5")
+        if retry_after is not None:
+            self.send_header("Retry-After", retry_after)
         self.end_headers()
         self.wfile.write(body)
 
@@ -171,8 +221,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/v1/logs":
             return self.reply(404)
         if (
-            self.headers.get_content_type() != "application/x-protobuf"
-            or self.headers.get("Content-Encoding", "identity") != "identity"
+            len(self.headers.get_all("Content-Type", [])) != 1
+            or self.headers.get_content_type() != "application/x-protobuf"
+            or self.headers.get_all("Content-Encoding", ["identity"]) != ["identity"]
         ):
             return self.reply(415)
         sizes = self.headers.get_all("Content-Length", [])
@@ -202,21 +253,24 @@ class Handler(BaseHTTPRequestHandler):
         bodies, filtered = project(
             batch, self.server.environment, datetime.now(timezone.utc)
         )
-        status = 200
+        delivery = Delivery(200)
         try:
             with delivery_budget():
                 for body in bodies:
-                    status = forward(
+                    delivery = forward(
                         self.server.target,
                         self.server.token,
                         body,
                         self.server.environment,
                     )
-                    if status != 200:
+                    if delivery.status != 200:
                         break
-        except TimeoutError:
-            status = 503
-        self.reply(status, filtered if status == 200 else 0)
+                    filtered += delivery.rejected
+        except DeliveryExpired:
+            return self.reply(503)
+        if delivery.status != 200:
+            return self.reply(delivery.status, retry_after=delivery.retry_after)
+        self.reply(200, filtered)
 
 
 @contextmanager
