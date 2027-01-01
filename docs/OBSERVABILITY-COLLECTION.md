@@ -242,9 +242,28 @@ trusted checkout's real intake and writer over loopback. A simulated Core
 endpoint confirms raw writes and returns an invalid HTTP 200 for timeline
 writes. The check rejects a mismatched credential scope, reopens the SQLite
 ledger, restores timeline delivery and checks first arrivals, deduplication and
-the staging worker's hourly result. This mode bypasses the internal Collector
-and uses an in-memory rollup store. Run both options together before release.
-The normal single-repository CI job needs no access to Lighthouse.
+the staging worker's hourly result. It removes only the trace-linked voice
+loss, verifies that a restarted worker refuses the incomplete history, then
+restores the event and retries. This requires a Lighthouse checkout with
+rollup evidence checks. The normal single-repository CI job needs no access
+to Lighthouse.
+
+To also exercise the internal Collector and native storage API, supply
+trusted local binaries matching the two repositories' pinned versions.
+
+```sh
+.venv/bin/python scripts/telemetry/verify_lighthouse.py \
+  --collector /path/to/misty/otelcol-contrib --lighthouse ../Lighthouse \
+  --native /path/to/lighthouse/otelcol-contrib /path/to/influxdb3
+```
+
+The native pass replays the same sanitized relay batches through Lighthouse
+on loopback. It starts an in-memory Core node and the Lighthouse Collector
+with a temporary configuration. It checks both outboxes with an invalid
+writer token, reopens the ledger with delivery restored, then verifies the
+original acceptance times, support-reference lookup and repeated staging
+rollup using SQL. All credentials and state are temporary. This test skips
+Compose, deployed network routes and MCP sign-in.
 
 ### Acceptance on a disposable Lighthouse installation
 

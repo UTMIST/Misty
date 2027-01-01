@@ -117,7 +117,7 @@ def start_collector(stack, binary, relay, folder):
     raise RuntimeError("Collector did not start")
 
 
-def verify(collector, lighthouse):
+def verify(collector, lighthouse, native=None):
     reference, batches = capture()
     token = SecretStr(secrets.token_urlsafe())
     bodies, records, failures = [], [], []
@@ -224,26 +224,51 @@ def verify(collector, lighthouse):
     assert end["component"] == "gateway" and end["operation"] == "login.start"
     assert end["outcome"] == "accepted" and login == events["start"][1] != trace
     if lighthouse:
+        fixture = Path(__file__).resolve().with_name("lighthouse_fixture.py")
+        payload = b"\n".join(bodies)
         subprocess.run(
             [
                 sys.executable,
                 "-I",
                 "-B",
-                Path(__file__).resolve().with_name("lighthouse_fixture.py"),
+                fixture,
                 *CONTRACT["recording_events"],
             ],
             cwd=lighthouse,
             env={},
-            input=b"\n".join(bodies),
+            input=payload,
             check=True,
             timeout=15,
         )
+        if native:
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    fixture.with_name("lighthouse_native.py"),
+                    *(path.resolve(strict=True) for path in native),
+                ],
+                cwd=lighthouse,
+                env={},
+                input=payload,
+                check=True,
+            )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--collector", type=Path, help="Local otelcol-contrib binary")
     parser.add_argument("--lighthouse", type=Path, help="Trusted Lighthouse checkout")
+    parser.add_argument(
+        "--native",
+        type=Path,
+        nargs=2,
+        metavar=("LIGHTHOUSE_COLLECTOR", "INFLUXDB3"),
+        help="Also replay through these trusted local binaries on loopback",
+    )
     args = parser.parse_args()
-    verify(args.collector, args.lighthouse)
+    if args.native and not (args.lighthouse and args.collector):
+        parser.error("--native requires --lighthouse and --collector")
+    verify(args.collector, args.lighthouse, args.native)
     print("Verified synthetic recording and gateway receipts through the local relay.")
