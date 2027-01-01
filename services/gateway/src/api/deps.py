@@ -56,7 +56,7 @@ async def lifespan(app: FastAPI):
             await run_in_threadpool(app.state.verification.close)
             app.state.verification = None
         if app.state.documents is not None:
-            await run_in_threadpool(app.state.documents.close)
+            await app.state.documents.aclose()
             app.state.documents = None
 
 
@@ -87,14 +87,18 @@ def get_verification(request: Request) -> VerificationClient:
 
 
 def get_documents(request: Request) -> DocumentsClient:
-    # Same lazy, once-per-lifespan pool as get_directory. The doc_ key is
+    return documents_for(request.app)
+
+
+def documents_for(app) -> DocumentsClient:
+    # Same lazy, once-per-lifespan pool as directory_for. The doc_ key is
     # unwrapped only here, where it becomes the outbound header.
     from src.documents.http_client import HttpDocumentsClient
 
-    with request.app.state.documents_lock:
-        if request.app.state.documents is None:
+    with app.state.documents_lock:
+        if app.state.documents is None:
             settings = get_settings()
-            request.app.state.documents = HttpDocumentsClient(
+            app.state.documents = HttpDocumentsClient(
                 settings.doc_base_url, settings.doc_api_key.get_secret_value()
             )
-        return request.app.state.documents
+        return app.state.documents

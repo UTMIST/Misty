@@ -127,13 +127,43 @@ otherwise), as a plain route so the audit log and edge limit apply. The
 transport is stateless with JSON responses, and `GET` answers `405` because
 there is never a server-initiated stream. The SDK's localhost Host check is off
 because auth is by bearer token. Bearer tokens are checked against the session
-store, below.
+store, below, and then the directory: `src/mcp_server/members.py` wraps the
+provider's `load_access_token` in a `/mcp`-only `TokenVerifier` that confirms
+the person is still an active member (cached 60 seconds). The check is not in
+`load_access_token` itself because `/revoke` loads access tokens too and must
+still find a former member's session to end it. A former member gets `401` and
+their session is deleted; a directory outage raises an `AuthenticationError`
+that the middleware's `on_error` turns into `503`, so an outage never sends
+agents back through sign-in. `AuthContextMiddleware` then makes the verified
+token available to tools.
+
+`src/mcp_server/tools.py` registers the tools on each lifespan's server. A tool
+takes the person only from the verified token, holds one of the member's
+concurrency slots for the call, charges the per-member limits
+(`src/mcp_server/limits.py`, process-local like the `/v1` quotas), and runs
+under a 20-second deadline. The slot comes first and every budget is checked
+before any is spent, so a refused call counts against nothing: an agent
+retrying a refused search can't use up the calls it needs for `get_document`.
+It builds its response from explicit models (`extra="forbid"`), which are also the advertised output schemas: the SDK validates every successful
+result against them, so an upstream field can't slip through. The tool returns
+a `CallToolResult` itself so the text copy of the payload is compact and the
+32 KiB cap is measured on the whole serialized result.
+
+Cancellation: the SDK neither watches for disconnects on a JSON response nor can
+a stateless server match `notifications/cancelled` (a separate request with no
+session) to a call. So `_handle` runs each `POST` behind the SDK's own body-size
+limit and a watcher that cancels the request when the client disconnects, and
+then answers `499` for the logs. Cancellation reaches the documents client,
+which is async (`httpx.AsyncClient`) so that cancelling closes the upstream
+request rather than leaving a thread waiting.
 
 `src/documents/http_client.py` calls documentation-system's `POST /search` and
 `GET /docs/{id}` as the member (`X-On-Behalf-Of`), with a `doc_` key scoped only
 `docs:read` and `act-as-user`. Only documentation-system's own `doc not found`
 404 means "not visible"; other failures, including any other 404, raise
 `DocumentsUnavailable`. Bad search input raises `ValueError` before any call.
+`GET /docs/{id}` still returns inactive and purged documents, so the tool hides
+them as `not_found`.
 
 ## MCP sign-in and sessions
 
@@ -180,7 +210,7 @@ requests prune expired requests, expired sessions and unredeemed codes.
 Sessions bind the environment (`misty:<GATEWAY_ENV>`), so a session row copied
 into another environment's database authenticates nothing there. The resource
 is `GATEWAY_PUBLIC_URL` + `/mcp`, from configuration rather than the `Host`
-header. Per-member authorization on tool calls is #442.
+header. Membership is rechecked on every `/mcp` call (above) as well as on refresh.
 
 ## Future compute-platform access
 
