@@ -147,6 +147,27 @@ def exercise(directory, bodies, intake, core):
     assert total["coverage_complete"] is False
     assert "service_days" not in backend.tables
 
+    # The producer includes a reference only on capture.started. A valid
+    # drain cannot disprove a previous loss if that trace-only event vanishes.
+    (loss,) = (r for r in rows if r["event_name"] == "capture.voice_lost")
+    assert loss["trace_id"] == start["trace_id"] and "support_ref" not in loss
+    backend.events = [r for r in rows if r is not loss]
+    with state_db(directory, "staging") as state:
+        worker = Worker(backend, state, "staging", "synthetic")
+        try:
+            worker.tick(time.time_ns())
+        except RuntimeError as error:
+            assert "missing retained timeline evidence" in str(error)
+        else:
+            raise AssertionError("Lost outcome accepted after a worker restart")
+        backend.events = rows
+        worker.tick(time.time_ns())
+    assert [
+        row
+        for row in backend.tables["workload_hours"].values()
+        if row["kind"] == "total" and row["observed"]
+    ] == [total]
+
 
 if __name__ == "__main__":
     assert Path(store.__file__).resolve() == Path.cwd() / "intake/store.py"
