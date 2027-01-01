@@ -100,6 +100,24 @@ class FixedWindowCounter:
         self._hits[identity] = (1, now)
         return 1 <= self._limit
 
+    def allows(self, identity: str, now: float | None = None) -> bool:
+        """Whether `identity`'s next hit would be within the limit. Records nothing."""
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            entry = self._hits.get(identity)
+            if entry is None or now - entry[1] >= self._window:
+                return 1 <= self._limit
+            return entry[0] + 1 <= self._limit
+
+    def remaining_s(self, identity: str, now: float | None = None) -> float:
+        """Seconds until `identity`'s current window ends; 0 if it has none."""
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            entry = self._hits.get(identity)
+            if entry is None:
+                return 0.0
+            return max(0.0, entry[1] + self._window - now)
+
     def clear(self) -> None:
         with self._lock:
             self._hits.clear()

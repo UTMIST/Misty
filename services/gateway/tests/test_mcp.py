@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from uuid import UUID
 
@@ -10,7 +11,7 @@ from pydantic import SecretStr
 from contracts.documents import DocumentsClient, DocumentsUnavailable
 from fake_documents import FakeDocumentsClient
 from src.api.app import create_app
-from src.api.deps import get_documents, get_storage
+from src.api.deps import get_directory, get_documents, get_storage
 from src.storage.in_memory import InMemoryStorageAdapter
 from mcp_sessions import issue_tokens
 from src.config import DEFAULT_DEV_API_KEY, Settings, get_settings, verify_production_secrets
@@ -33,9 +34,17 @@ INITIALIZE = {
 MCP_HEADERS = {"Accept": "application/json, text/event-stream"}
 
 
+class AnyMember:
+    """A directory that lists every person as an active member."""
+
+    def get_person(self, person_id):
+        return {"id": person_id, "active": True, "primary_email": "member@example.test"}
+
+
 @pytest.fixture
 def mcp_app(monkeypatch):
     store = InMemoryStorageAdapter()
+    directory = AnyMember()
 
     def build(enabled: bool):
         monkeypatch.setitem(Settings.model_config, "env_file", None)
@@ -44,6 +53,7 @@ def mcp_app(monkeypatch):
         get_settings.cache_clear()
         app = create_app()
         app.dependency_overrides[get_storage] = lambda: store
+        app.dependency_overrides[get_directory] = lambda: directory
         return app
 
     build.store = store
@@ -81,7 +91,7 @@ def test_mcp_rejects_requests_without_a_live_token(mcp_app, headers):
 
 def test_mcp_transport_serves_once_a_token_verifies(mcp_app):
     # A real session token proves the mounted SDK transport answers the MCP
-    # handshake, and lists no tools yet (#442 adds them).
+    # handshake and lists the member tools (schemas: test_mcp_tools.py).
     app = mcp_app(True)
     access, _, _ = issue_tokens(mcp_app.store)
     headers = {**MCP_HEADERS, "Authorization": f"Bearer {access}"}
@@ -95,7 +105,8 @@ def test_mcp_transport_serves_once_a_token_verifies(mcp_app):
             headers={**headers, "MCP-Protocol-Version": "2025-11-25"},
         )
         assert tools.status_code == 200
-        assert tools.json()["result"]["tools"] == []
+        names = {tool["name"] for tool in tools.json()["result"]["tools"]}
+        assert names == {"search_documents", "get_document", "whoami"}
         bad = client.post(
             "/mcp", json=INITIALIZE, headers={**MCP_HEADERS, "Authorization": "Bearer nope"}
         )
@@ -274,7 +285,7 @@ def _client(handler):
         seen.append(request)
         return handler(request)
 
-    http = httpx.Client(transport=httpx.MockTransport(record))
+    http = httpx.AsyncClient(transport=httpx.MockTransport(record))
     return HttpDocumentsClient("http://docs.test/", "doc_synthetic", client=http), seen
 
 
@@ -282,7 +293,7 @@ def test_search_asserts_the_person_and_sends_only_query_and_k():
     docs, seen = _client(
         lambda r: httpx.Response(200, json={"results": [{"doc_id": str(DOC), "text": "x"}]})
     )
-    assert docs.search(PERSON, "CPSIF", k=2) == [{"doc_id": str(DOC), "text": "x"}]
+    assert asyncio.run(docs.search(PERSON, "CPSIF", k=2)) == [{"doc_id": str(DOC), "text": "x"}]
     (request,) = seen
     assert (request.method, str(request.url)) == ("POST", "http://docs.test/search")
     assert request.headers["X-API-Key"] == "doc_synthetic"
@@ -292,7 +303,7 @@ def test_search_asserts_the_person_and_sends_only_query_and_k():
 
 def test_get_doc_asserts_the_person():
     docs, seen = _client(lambda r: httpx.Response(200, json={"id": str(DOC), "title": "t"}))
-    assert docs.get_doc(PERSON, DOC) == {"id": str(DOC), "title": "t"}
+    assert asyncio.run(docs.get_doc(PERSON, DOC)) == {"id": str(DOC), "title": "t"}
     (request,) = seen
     assert (request.method, str(request.url)) == ("GET", f"http://docs.test/docs/{DOC}")
     assert request.headers["X-On-Behalf-Of"] == str(PERSON)
@@ -300,7 +311,7 @@ def test_get_doc_asserts_the_person():
 
 def test_get_doc_not_found_or_not_visible_is_none():
     docs, _ = _client(lambda r: httpx.Response(404, json={"detail": "doc not found"}))
-    assert docs.get_doc(PERSON, DOC) is None
+    assert asyncio.run(docs.get_doc(PERSON, DOC)) is None
 
 
 @pytest.mark.parametrize(
@@ -316,7 +327,7 @@ def test_a_404_from_anything_else_is_unavailable_not_invisible(response):
     # A wrong DOC_BASE_URL must fail loudly, not quietly hide every doc.
     docs, _ = _client(lambda r: response)
     with pytest.raises(DocumentsUnavailable):
-        docs.get_doc(PERSON, DOC)
+        asyncio.run(docs.get_doc(PERSON, DOC))
 
 
 @pytest.mark.parametrize(
@@ -337,16 +348,16 @@ def test_search_input_documentation_system_would_reject_never_leaves(query, k):
     # A 422 upstream would surface as "unavailable"; bad input is the caller's error.
     docs, seen = _client(lambda r: httpx.Response(200, json={"results": []}))
     with pytest.raises(ValueError):
-        docs.search(PERSON, query, k=k)
+        asyncio.run(docs.search(PERSON, query, k=k))
     assert seen == []
     with pytest.raises(ValueError):
-        FakeDocumentsClient().search(PERSON, query, k=k)
+        asyncio.run(FakeDocumentsClient().search(PERSON, query, k=k))
 
 
 def test_search_accepts_the_limits():
     docs, seen = _client(lambda r: httpx.Response(200, json={"results": []}))
-    assert docs.search(PERSON, "a" * 2000, k=50) == []
-    assert docs.search(PERSON, "q", k=1) == []
+    assert asyncio.run(docs.search(PERSON, "a" * 2000, k=50)) == []
+    assert asyncio.run(docs.search(PERSON, "q", k=1)) == []
     assert len(seen) == 2
 
 
@@ -355,13 +366,13 @@ def test_client_timeout_is_about_fifteen_seconds():
     try:
         assert docs._client.timeout == httpx.Timeout(15.0)
     finally:
-        docs.close()
+        asyncio.run(docs.aclose())
 
 
 def test_malformed_person_never_reaches_the_header():
     docs, seen = _client(lambda r: httpx.Response(200, json={"results": []}))
     with pytest.raises(ValueError):
-        docs.search("not-a-uuid\r\nX-Other: 1", "q")
+        asyncio.run(docs.search("not-a-uuid\r\nX-Other: 1", "q"))
     assert seen == []
 
 
@@ -369,10 +380,10 @@ def test_malformed_person_never_reaches_the_header():
 def test_upstream_errors_are_unavailable(status):
     docs, _ = _client(lambda r: httpx.Response(status, json={"detail": "upstream detail"}))
     with pytest.raises(DocumentsUnavailable) as search_error:
-        docs.search(PERSON, "q")
+        asyncio.run(docs.search(PERSON, "q"))
     assert "upstream detail" not in str(search_error.value)
     with pytest.raises(DocumentsUnavailable):
-        docs.get_doc(PERSON, DOC)
+        asyncio.run(docs.get_doc(PERSON, DOC))
 
 
 @pytest.mark.parametrize(
@@ -390,7 +401,7 @@ def test_upstream_errors_are_unavailable(status):
 def test_malformed_search_response_is_unavailable(body):
     docs, _ = _client(lambda r: httpx.Response(200, content=body))
     with pytest.raises(DocumentsUnavailable):
-        docs.search(PERSON, "q")
+        asyncio.run(docs.search(PERSON, "q"))
 
 
 @pytest.mark.parametrize(
@@ -408,7 +419,7 @@ def test_malformed_search_response_is_unavailable(body):
 def test_malformed_doc_response_is_unavailable(body):
     docs, _ = _client(lambda r: httpx.Response(200, content=body))
     with pytest.raises(DocumentsUnavailable):
-        docs.get_doc(PERSON, DOC)
+        asyncio.run(docs.get_doc(PERSON, DOC))
 
 
 def test_transport_failure_hides_the_url():
@@ -417,7 +428,7 @@ def test_transport_failure_hides_the_url():
 
     docs, _ = _client(fail)
     with pytest.raises(DocumentsUnavailable) as error:
-        docs.search(PERSON, "q")
+        asyncio.run(docs.search(PERSON, "q"))
     assert "docs.test" not in str(error.value)
     assert error.value.__cause__ is None
 
@@ -437,8 +448,8 @@ def test_documents_pool_is_lazy_shared_and_closed_per_lifespan(monkeypatch, mcp_
     app = mcp_app(False)
 
     @app.get("/documents-probe")
-    def probe(documents: DocumentsClient = Depends(get_documents)):
-        return {"results": documents.search(PERSON, "q")}
+    async def probe(documents: DocumentsClient = Depends(get_documents)):
+        return {"results": await documents.search(PERSON, "q")}
 
     for run in range(2):
         with TestClient(app) as client:
@@ -454,10 +465,10 @@ def test_fake_only_returns_what_the_person_may_see():
     fake = FakeDocumentsClient(
         [{"id": str(DOC), "title": "Notes", "text": "CPSIF notes", "visible_to": [str(PERSON)]}]
     )
-    assert [r["doc_id"] for r in fake.search(PERSON, "cpsif")] == [str(DOC)]
-    assert fake.search(OTHER, "cpsif") == []
-    assert fake.get_doc(PERSON, DOC)["title"] == "Notes"
-    assert "visible_to" not in fake.get_doc(PERSON, DOC)
-    assert fake.get_doc(OTHER, DOC) is None
+    assert [r["doc_id"] for r in asyncio.run(fake.search(PERSON, "cpsif"))] == [str(DOC)]
+    assert asyncio.run(fake.search(OTHER, "cpsif")) == []
+    assert asyncio.run(fake.get_doc(PERSON, DOC))["title"] == "Notes"
+    assert "visible_to" not in asyncio.run(fake.get_doc(PERSON, DOC))
+    assert asyncio.run(fake.get_doc(OTHER, DOC)) is None
     with pytest.raises(DocumentsUnavailable):
-        FakeDocumentsClient(down=True).search(PERSON, "q")
+        asyncio.run(FakeDocumentsClient(down=True).search(PERSON, "q"))

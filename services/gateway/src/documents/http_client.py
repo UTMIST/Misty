@@ -29,23 +29,27 @@ class HttpDocumentsClient:
     detail. A query or k that documentation-system would reject raises
     ValueError before any request. The gateway never retries on its own.
 
-    Holds one pooled httpx.Client for its whole lifetime, like
-    HttpDirectoryClient. src/api/deps.py owns one instance per app lifespan.
+    Async, unlike HttpDirectoryClient, so a cancelled tool call (the agent
+    closed the connection) closes the upstream request instead of leaving a
+    thread waiting on it. Holds one pooled httpx.AsyncClient for its whole
+    lifetime; src/api/deps.py owns one instance per app lifespan.
     """
 
-    def __init__(self, base_url: str, api_key: str, client: httpx.Client | None = None) -> None:
+    def __init__(
+        self, base_url: str, api_key: str, client: httpx.AsyncClient | None = None
+    ) -> None:
         self._base_url = base_url.rstrip("/")
-        self._client = client or httpx.Client(timeout=_TIMEOUT)
+        self._client = client or httpx.AsyncClient(timeout=_TIMEOUT)
         self._client.headers["X-API-Key"] = api_key
 
-    def close(self) -> None:
-        self._client.close()
+    async def aclose(self) -> None:
+        await self._client.aclose()
 
-    def _send(self, method: str, path: str, person_id: UUID, **kwargs) -> httpx.Response:
+    async def _send(self, method: str, path: str, person_id: UUID, **kwargs) -> httpx.Response:
         # str(UUID(...)) so only a well-formed UUID can reach the header.
         headers = {"X-On-Behalf-Of": str(UUID(str(person_id)))}
         try:
-            return self._client.request(
+            return await self._client.request(
                 method, f"{self._base_url}{path}", headers=headers, **kwargs
             )
         except httpx.HTTPError:
@@ -66,14 +70,14 @@ class HttpDocumentsClient:
         except ValueError:
             return False
 
-    def search(self, person_id: UUID, query: str, k: int = 10) -> list[dict]:
+    async def search(self, person_id: UUID, query: str, k: int = 10) -> list[dict]:
         if not isinstance(query, str) or not query.strip() or len(query) > MAX_QUERY_CHARS:
             raise ValueError(f"query must be nonblank and at most {MAX_QUERY_CHARS} characters")
         if "\x00" in query:
             raise ValueError("query must not contain NUL characters")
         if type(k) is not int or not 1 <= k <= MAX_K:
             raise ValueError(f"k must be an integer from 1 to {MAX_K}")
-        resp = self._send("POST", "/search", person_id, json={"query": query, "k": k})
+        resp = await self._send("POST", "/search", person_id, json={"query": query, "k": k})
         if not (200 <= resp.status_code < 300):
             raise DocumentsUnavailable(f"documentation-system search returned {resp.status_code}")
         body = self._json(resp)
@@ -84,9 +88,9 @@ class HttpDocumentsClient:
             raise DocumentsUnavailable("invalid documentation-system search response")
         return results
 
-    def get_doc(self, person_id: UUID, doc_id: UUID) -> dict | None:
+    async def get_doc(self, person_id: UUID, doc_id: UUID) -> dict | None:
         doc_id = UUID(str(doc_id))
-        resp = self._send("GET", f"/docs/{doc_id}", person_id)
+        resp = await self._send("GET", f"/docs/{doc_id}", person_id)
         if resp.status_code == 404:
             if self._not_found(resp):
                 return None

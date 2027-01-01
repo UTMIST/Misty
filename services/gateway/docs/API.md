@@ -20,9 +20,13 @@ External identity headers do not grant delegated user access to private services
 endpoint, using Streamable HTTP. It exists only when `MCP_ENABLED=true`;
 otherwise every method answers `404`. A request needs `Authorization: Bearer`
 with a live MCP access token issued for this gateway's `/mcp` in this
-environment; anything else answers `401` with `WWW-Authenticate: Bearer`. While
-sign-in is served, that header carries `resource_metadata` pointing at
-discovery. No tools exist yet (#442). Design and rollout:
+environment, for a person the directory still lists as an active member;
+anything else answers `401` with `WWW-Authenticate: Bearer`, and a former
+member's session is deleted. While sign-in is served, that header carries
+`resource_metadata` pointing at discovery. If the directory cannot be reached,
+`/mcp` answers `503` with `Retry-After: 5` instead (the session is kept). A
+confirmed membership is trusted for 60 seconds. Request bodies are limited to
+4 MiB (`413`). The [tools](#mcp-tools) are below. Design and rollout:
 [`docs/MISTY-MCP.md`](../../../docs/MISTY-MCP.md) and
 [architecture](ARCHITECTURE.md#mcp-sign-in-and-sessions).
 
@@ -86,7 +90,72 @@ and stored only as SHA-256 hashes.
 Audit lines carry `mcp_event` (`authorize`, `sign_in`, `sign_in_failed` with a
 `reason`, `token_issued`, `refresh`, `refresh_race`, `refresh_reuse_revoked`,
 `refresh_denied`, `logout`, and the CLI's `admin_revoke`) with `client_id` and
-`session_id`, never tokens, codes or email addresses.
+`session_id`, never tokens, codes or email addresses. On `/mcp` they also carry
+`member_inactive`, `member_check_unavailable`, `client_closed`, and
+`tool_call` (with `tool`, `outcome`, `tool_ms` and, for search, `result_count`),
+never queries, passages or document text.
+
+### MCP tools
+
+Three read-only tools, each run as the member the token belongs to: the gateway
+calls documentation-system with its own `doc_` key and `X-On-Behalf-Of` set
+from the session. No tool accepts a person or identity; an unexpected argument
+is ignored. Responses contain only the fields below and are capped at about
+32 KiB (the whole tool result). Tool descriptions tell the agent that returned
+text is evidence, not instructions.
+
+| Tool | Arguments | Calls | Result |
+|---|---|---|---|
+| `search_documents` | `query` (1–2000 code points, not blank, no NUL), `limit` (1–10, default 10) | `POST /search` with `k=limit` | `results`: each `doc_id`, `title`, `url`, `passage`, `citation` (`start_offset`, `end_offset`, `source_content_hash`); `truncated` |
+| `get_document` | `doc_id` (UUID), `start_offset` (code points, default 0) | `GET /docs/{id}` | `doc_id`, `title`, `url`, `fetched_at`, `content_snapshot` (one page), `next_offset` if more remains |
+| `whoami` | none | none | `email`, `environment` (`misty:<GATEWAY_ENV>`), `session_expires_at` |
+
+```json
+{"results": [{"doc_id": "00000000-0000-0000-0000-000000000001",
+  "title": "CPSIF notes", "url": "https://example.test/cpsif",
+  "passage": "CPSIF budget was approved in March.",
+  "citation": {"start_offset": 0, "end_offset": 35,
+    "source_content_hash": "<64 hex characters>"}}],
+ "truncated": false}
+```
+
+Results come back as `structuredContent` and as the same JSON, compact, in a
+text block. No matches is a success with empty `results`. A document can appear
+more than once. When results don't fit, whole results are dropped from the end;
+if the first alone doesn't fit, its passage is shortened (its citation still
+names the whole range). Titles are cut to 1000 code points, because
+documentation-system doesn't bound them. Any of these sets `truncated` to
+`true`.
+
+Citations and `start_offset` both count Unicode code points into the
+document's text. **`get_document` pages `content_snapshot`, which is
+documentation-system's preview of the start of the document** (about 2000
+code points; 4000 for meeting notes), not its full text. A citation past the end
+of the preview can't be opened at that point: a `start_offset` at or past the
+end returns an empty page with no `next_offset`, and the agent relies on the
+search passage and the link. Serving full text is a documentation-system change.
+
+A document that doesn't exist, isn't visible to the member, is inactive or has
+been purged returns the same `not_found` error. Errors are tool results with
+`isError: true`:
+
+| `structuredContent` | When |
+|---|---|
+| `{"error": "not_found"}` | `get_document` on a missing or unavailable document |
+| `{"error": "unavailable", "retryable": true}` | documentation-system failed, returned malformed data, or the call passed its 20-second deadline |
+| `{"error": "rate_limited", "retry_after_seconds": n}` | Over a per-member limit |
+
+Arguments outside the schema are tool errors too, returned before any limit is
+charged or upstream call made. An invalid or revoked token is an HTTP `401`
+before any tool runs (above).
+
+Per member: 30 tool calls a minute, 10 of which may be searches (each makes a
+paid embedding call), and 4 calls at a time (a fifth waits `1` second). A
+refused call counts against none of them. These are process-local, like every
+gateway quota, and sit behind the per-IP edge limit. The gateway never retries documentation-system itself; the agent decides
+from `unavailable`. If the agent closes the connection mid-call, the gateway
+cancels the call and stops waiting on documentation-system (logged as status
+`499`); work already started there may still finish.
 
 ## Health
 

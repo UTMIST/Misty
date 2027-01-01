@@ -650,7 +650,8 @@ def test_tokens_from_another_environment_are_refused(env):
     assert refresh(env.client, refresh_token).json()["error"] == "invalid_grant"
     access, _, _ = issue_tokens(env.store, resource="https://other.example/mcp")
     assert mcp_status(env.client, access) == 401
-    access, _, _ = issue_tokens(env.store, resource=RESOURCE)
+    # A member the directory knows, since /mcp also checks membership.
+    access, _, _ = issue_tokens(env.store, PERSON_ID, resource=RESOURCE)
     assert mcp_status(env.client, access) == 200
 
 

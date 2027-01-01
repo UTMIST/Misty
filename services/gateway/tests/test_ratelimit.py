@@ -263,3 +263,23 @@ def test_429_is_still_audited(capsys):
     statuses = [e.get("status") for e in entries]
     assert 429 in statuses
     assert 200 in statuses
+
+
+def test_remaining_s_reports_the_rest_of_the_window():
+    counter = FixedWindowCounter(limit=1, window_s=60.0)
+    assert counter.remaining_s("a", now=0.0) == 0.0  # no window yet
+    counter.hit("a", now=100.0)
+    assert counter.remaining_s("a", now=130.0) == 30.0
+    assert counter.remaining_s("a", now=170.0) == 0.0
+    assert counter.remaining_s("b", now=130.0) == 0.0
+
+
+def test_allows_checks_without_recording():
+    counter = FixedWindowCounter(limit=2, window_s=60.0)
+    assert counter.allows("a", now=0.0)
+    assert len(counter) == 0  # nothing recorded
+    counter.hit("a", now=0.0)
+    counter.hit("a", now=1.0)
+    assert not counter.allows("a", now=59.0)
+    assert counter.allows("a", now=60.0)  # the window has ended
+    assert counter.hit("a", now=59.0) is False  # allows() changed nothing
