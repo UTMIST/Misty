@@ -17,6 +17,8 @@ import {
 import { DirectoryUnavailable } from '../src/clients/directoryClient.js';
 import record from '../src/commands/record.js';
 import { createMeetingSurface } from '../src/meeting/meetingSurface.js';
+import { createStopTracer } from '../src/meeting/stopTrace.js';
+import { instruments } from '../src/otel.js';
 
 // A minimal fake discord.js interaction that tracks the response lifecycle the
 // way the real one does: deferReply() flips `deferred`, reply() flips `replied`.
@@ -364,6 +366,77 @@ function fakeRecordInteraction({ subcommand, voiceChannel = null, calls, guildId
 // The real `record` command in the registry so the adapter reads its per-
 // subcommand auth (start='linked', status/stop='public') straight from metadata.
 const recordCommands = new Map([['record', record]]);
+
+test('/record links its native recording root to the slash command that started it', async (t) => {
+  const config = {
+    TELEMETRY_ENABLED: 'true',
+    TELEMETRY_ENV: 'staging',
+    TELEMETRY_TRAFFIC: 'synthetic',
+    RECORDING_TRACE_ENABLED: 'true',
+    OTEL_SDK_DISABLED: 'false',
+    OTEL_TRACES_SAMPLER: 'always_on',
+    OTEL_EXPORTER_OTLP_ENDPOINT: '',
+    OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: '',
+    OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: '',
+    OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: '',
+  };
+  const prior = Object.fromEntries(Object.keys(config).map((key) => [key, process.env[key]]));
+  Object.assign(process.env, config);
+  t.after(() => {
+    for (const [key, value] of Object.entries(prior)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  const native = [];
+  const { tracer } = instruments(process.env);
+  const startSpan = tracer.startSpan.bind(tracer);
+  t.mock.method(tracer, 'startSpan', (...args) => {
+    const span = startSpan(...args);
+    native.push(span);
+    return span;
+  });
+  const client = fakeClient();
+  const directory = { getPersonByDiscordId: async () => ({ active: true }) };
+  const meetingSurface = createMeetingSurface({
+    beginTrace: createStopTracer(),
+    meetingClient: {
+      openStream: () => ({ endAudio() {}, close() {} }),
+      stop: async () => ({ pdf_b64: 'Zml4dHVyZQ==' }),
+    },
+    makeRecorder: () => ({ async start() {}, async stop() {} }),
+    poster: async () => ({ status: 'posted' }),
+  });
+  wireDiscordClient(client, {
+    commands: recordCommands,
+    appContext: { directory, meetingSurface },
+  });
+  const emit = (subcommand) =>
+    client.emit(fakeRecordInteraction({ subcommand, voiceChannel: { id: 'vc1' }, calls: [] }));
+  await emit('start');
+  const [command, recording] = native;
+  assert.deepEqual(
+    native.map((span) => span.name),
+    ['command', 'recording'],
+  );
+  assert.ok(command.ended);
+  assert.equal(recording.ended, false);
+  assert.equal(recording.parentSpanContext, undefined);
+  assert.notEqual(recording.spanContext().traceId, command.spanContext().traceId);
+  assert.equal(recording.links.length, 1);
+  assert.equal(recording.links[0].context.traceId, command.spanContext().traceId);
+  assert.equal(recording.links[0].context.spanId, command.spanContext().spanId);
+  await emit('stop');
+  assert.equal(native[2].name, 'command');
+  assert.ok(native.every((span) => span.ended));
+
+  directory.getPersonByDiscordId = async () => null;
+  await emit('start');
+  const [denied, rejected] = native.slice(3);
+  assert.equal(denied.attributes['misty.result'], 'denied');
+  assert.equal(rejected.links[0].context.spanId, denied.spanContext().spanId);
+  assert.ok(denied.ended && rejected.ended);
+});
 
 for (const save of [null, false, true]) {
   test(`/record start preserves the save option (${save})`, async () => {
