@@ -95,11 +95,13 @@ def acknowledgement(reply, body):
         return Delivery(503)
     size = reply.length
     sizes = reply.headers.get_all("Content-Length", [])
+    transfer = reply.headers.get_all("Transfer-Encoding", [])
+    if transfer and (sizes or len(transfer) != 1 or transfer[0].lower() != "chunked"):
+        return Delivery(503)
     if sizes and (
         len(sizes) != 1
         or not re.fullmatch("[0-9]{1,10}", sizes[0])
         or size != int(sizes[0])
-        or "Transfer-Encoding" in reply.headers
     ):
         return Delivery(503)
     data = reply.read(MAX_ACK + 1)

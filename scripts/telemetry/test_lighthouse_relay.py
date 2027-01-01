@@ -3,13 +3,13 @@
 from contextlib import redirect_stderr
 from datetime import datetime, timezone
 from email.message import Message
-from http.client import HTTPConnection
-from io import StringIO
+from http.client import HTTPConnection, HTTPResponse
+from io import BytesIO, StringIO
 import signal
 import socket
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
 from google.rpc import code_pb2
@@ -26,6 +26,7 @@ from lighthouse_relay import (
     Delivery,
     DeliveryExpired,
     Relay,
+    acknowledgement,
     delivery_budget,
     destination,
     forward,
@@ -48,6 +49,28 @@ def set_headers(reply, media="application/json", **headers):
 
 
 class RelayTest(unittest.TestCase):
+    def test_acknowledgement_requires_unambiguous_transfer_encoding(self):
+        # http.client will accept unrecognized encodings as close-delimited.
+        # Exercise the headers as parsed from the wire, including duplicates.
+        chunked = b"2\r\n{}\r\n0\r\n\r\n"
+        for encodings, body, status in (
+            ([], b"{}", 200),
+            (["Chunked"], chunked, 200),
+            (["unknown"], b"{}", 503),
+            (["identity", "chunked"], b"{}", 503),
+            (["chunked", "chunked"], chunked, 503),
+            (["gzip, chunked"], b"{}", 503),
+        ):
+            with self.subTest(encodings=encodings):
+                wire = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                for value in encodings:
+                    wire += f"Transfer-Encoding: {value}\r\n".encode()
+                sock = Mock(spec=socket.socket)
+                sock.makefile.return_value = BytesIO(wire + b"\r\n" + body)
+                with HTTPResponse(sock) as reply:
+                    reply.begin()
+                    self.assertEqual(acknowledgement(reply, BODY), Delivery(status))
+
     def test_fixed_destination_and_no_live_mode(self):
         for url in (
             "http://sink.invalid/v1/logs",
