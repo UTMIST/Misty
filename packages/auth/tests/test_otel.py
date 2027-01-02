@@ -36,6 +36,8 @@ def receipt_sdk(monkeypatch):
     monkeypatch.setenv("TELEMETRY_ENV", "staging")
     monkeypatch.setenv("TELEMETRY_TRAFFIC", "synthetic")
     monkeypatch.setenv("OTEL_TRACES_SAMPLER", "always_on")
+    monkeypatch.delenv("OTEL_ATTRIBUTE_COUNT_LIMIT", raising=False)
+    monkeypatch.delenv("OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT", raising=False)
     monkeypatch.delenv("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT", raising=False)
     monkeypatch.delenv("OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT", raising=False)
     monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
@@ -76,6 +78,32 @@ def test_short_sdk_limits_preserve_complete_receipts(monkeypatch, receipt_sdk, v
         assert attrs["schema"] == "misty.telemetry.v1"
         assert t.identity(attrs["event_id"], 32)
         assert row.log_record.trace_id == int(call.ids["trace_id"], 16)
+
+
+@pytest.mark.parametrize(
+    "variable", ["OTEL_ATTRIBUTE_COUNT_LIMIT", "OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT"]
+)
+@pytest.mark.parametrize("limit", ["0", "5", "13", "16"])
+def test_low_sdk_counts_preserve_related_receipts(monkeypatch, receipt_sdk, variable, limit):
+    logs, _ = receipt_sdk
+    monkeypatch.setenv(variable, limit)
+    with t.span("meeting.stop", service="meeting") as root:
+        with t.span("meeting.finalize") as child:
+            for name in t.CONTRACT["measures"]["meeting.finalize"]:
+                child.measure(name, 1)
+
+    assert t.flush(2)
+    rows = [row.log_record for row in logs.get_finished_logs()]
+    assert [row.event_name for row in rows] == ["start", "start", "end", "end"]
+    for row, call in zip(rows, (root, child, child, root), strict=True):
+        assert row.trace_id == int(root.ids["trace_id"], 16)
+        assert row.span_id == int(call.ids["span_id"], 16)
+        assert row.attributes.get("parent_span_id") == call.ids.get("parent_span_id")
+        assert t.identity(row.attributes["event_id"], 32)
+        assert row.attributes["traffic"] == "synthetic"
+        assert row.attributes["dropped_before"] == 0
+    for name in t.CONTRACT["measures"]["meeting.finalize"]:
+        assert rows[2].attributes[f"misty.measure.{name}"] == 1
 
 
 @pytest.mark.parametrize("failure", ["process", "memory_info"])

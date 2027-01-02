@@ -99,6 +99,14 @@ change during that period. Staging never contributes to permanent daily counts.
 
 ### Measuring receipt loss
 
+The Python receipt logger keeps the SDK default of 128 attributes per record.
+The receipt contract limits the allowed fields and their values. This private
+logger ignores `OTEL_ATTRIBUTE_COUNT_LIMIT`, `OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT`,
+`OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` and `OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT`.
+A low count can remove the traffic label before queue accounting or discard
+child receipts with extra fields. Shortened identifiers break correlation and
+archive replay. Other loggers and spans retain their own limits.
+
 Each producer reserves space in its SDK log queue before admission. A full
 queue rejects new receipts and preserves the older ones. Dequeuing releases
 space immediately, even if the exporter stalls. The next admitted receipt

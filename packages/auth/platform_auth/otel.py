@@ -136,13 +136,15 @@ def _providers_for(service, environment, traces, logs, metrics):
             setup.callback(provider.shutdown)
             if traces:
                 provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
-            # The receipt contract bounds its own values. SDK truncation silently
-            # changes identifiers and can make a receipt fail validation.
+            # The receipt contract bounds its fields and values. Keep the SDK's
+            # default count so a lower ambient limit cannot remove traffic before
+            # queue accounting or drop a child receipt with extra fields.
             logger = LoggerProvider(
                 resource=resource,
                 shutdown_on_exit=False,
                 log_record_limits=LogRecordLimits(
-                    max_log_record_attribute_length=LogRecordLimits.UNSET
+                    max_log_record_attributes=128,
+                    max_log_record_attribute_length=LogRecordLimits.UNSET,
                 ),
             )
             setup.callback(logger.shutdown)
