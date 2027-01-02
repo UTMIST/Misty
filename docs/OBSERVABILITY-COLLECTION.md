@@ -198,6 +198,13 @@ and keeps response bodies private. A permanent rejection can lose a whole
 batch. Queues can overflow and restarts can lose pending records.
 Neither a zero reported drop count nor a successful replay proves continuity.
 
+Coordinate synthetic runs with Lighthouse's cold backup schedule. Intake
+can be offline longer than the 60-second retry budget. Pause the synthetic
+driver and let the Collector queue and Lighthouse outbox drain before a
+planned stop. Resume after verifying intake and a new end-to-end receipt.
+If the retry budget was exhausted, record the affected interval as a gap.
+Replaying a local archive into Misty reports does not resend it to Lighthouse.
+
 To disable the copy, restart the Collector with only `collector.yaml`, stop
 the relay, then revoke the scoped token and stop the staging worker as described
 in the Lighthouse runbook. Confirm normal backend and archive delivery.
