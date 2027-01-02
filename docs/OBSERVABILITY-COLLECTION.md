@@ -237,16 +237,17 @@ and file-export encoding. Historical JSON fixtures can still be replayed with
 test client retries after checking the relay's HTTP 503. With `--collector`,
 the Collector performs that retry and the fixture checks the primary and archive.
 
-With `--lighthouse`, a clean interpreter replays the sanitized bodies into the
-trusted checkout's real intake and writer over loopback. A simulated Core
+With `--lighthouse`, Misty passes the sanitized bodies on standard input to
+`pilot/misty_ingest.py` in a trusted [Lighthouse checkout](https://github.com/UTMIST/Lighthouse).
+The script runs in an isolated interpreter and exercises the checkout's
+real intake and writer over loopback. A simulated Core
 endpoint confirms raw writes and returns an invalid HTTP 200 for timeline
 writes. The check rejects a mismatched credential scope, reopens the SQLite
 ledger, restores timeline delivery and checks first arrivals, deduplication and
 the staging worker's hourly result. It removes only the trace-linked voice
 loss, verifies that a restarted worker refuses the incomplete history, then
-restores the event and retries. This requires a Lighthouse checkout with
-rollup evidence checks. The normal single-repository CI job needs no access
-to Lighthouse.
+restores the event and retries. The normal single-repository CI job needs
+no access to Lighthouse.
 
 To also exercise the internal Collector and native storage API, supply
 trusted local binaries matching the two repositories' pinned versions.
@@ -257,13 +258,14 @@ trusted local binaries matching the two repositories' pinned versions.
   --native /path/to/lighthouse/otelcol-contrib /path/to/influxdb3
 ```
 
-The native pass replays the same sanitized relay batches through Lighthouse
+Lighthouse's `pilot/misty_native.py` replays the same sanitized relay batches
 on loopback. It starts an in-memory Core node and the Lighthouse Collector
 with a temporary configuration. It checks both outboxes with an invalid
-writer token, reopens the ledger with delivery restored, then verifies the
-original acceptance times, support-reference lookup and repeated staging
-rollup using SQL. All credentials and state are temporary. This test skips
-Compose, deployed network routes and MCP sign-in.
+writer token, reopens the ledger with delivery restored, and verifies the
+failed batch's IDs and first acceptance times in both tiers before replay.
+After replay it checks deduplication, support-reference lookup and repeated
+staging rollups using SQL. All credentials and state are temporary. This test
+skips Compose, deployed network routes and MCP sign-in.
 
 ### Acceptance on a disposable Lighthouse installation
 

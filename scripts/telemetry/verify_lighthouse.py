@@ -224,7 +224,7 @@ def verify(collector, lighthouse, native=None):
     assert end["component"] == "gateway" and end["operation"] == "login.start"
     assert end["outcome"] == "accepted" and login == events["start"][1] != trace
     if lighthouse:
-        fixture = Path(__file__).resolve().with_name("lighthouse_fixture.py")
+        fixture = lighthouse.resolve() / "pilot" / "misty_ingest.py"
         payload = b"\n".join(bodies)
         subprocess.run(
             [
@@ -246,7 +246,7 @@ def verify(collector, lighthouse, native=None):
                     sys.executable,
                     "-I",
                     "-B",
-                    fixture.with_name("lighthouse_native.py"),
+                    fixture.with_name("misty_native.py"),
                     *(path.resolve(strict=True) for path in native),
                 ],
                 cwd=lighthouse,
@@ -270,5 +270,14 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.native and not (args.lighthouse and args.collector):
         parser.error("--native requires --lighthouse and --collector")
+    if args.lighthouse:
+        pilots = ["misty_ingest.py"]
+        if args.native:
+            pilots.append("misty_native.py")
+        for name in pilots:
+            if not (args.lighthouse / "pilot" / name).is_file():
+                parser.error(
+                    f"--lighthouse requires a checkout containing pilot/{name}"
+                )
     verify(args.collector, args.lighthouse, args.native)
     print("Verified synthetic recording and gateway receipts through the local relay.")
