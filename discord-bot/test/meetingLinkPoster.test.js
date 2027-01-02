@@ -14,6 +14,9 @@ import {
   meetingRequestTransport,
 } from '../src/adapters/discord/meetingPosts.js';
 import { createMeetingDelivery, traceMeetingDelivery } from '../src/meeting/meetingDelivery.js';
+import { createMeetingSurface } from '../src/meeting/meetingSurface.js';
+import { createStopTracer, isRecordingEvent } from '../src/meeting/stopTrace.js';
+import { runRecordAction } from '../src/adapters/discord/recording.js';
 import { createRecordingProjection } from '../src/meeting/recordingProjection.js';
 import { meetingRecordNotice } from '../src/messages/meeting.js';
 
@@ -96,6 +99,66 @@ function setup(overrides = {}) {
   };
   return { record, client, channel, messages, sends, edits, destinations, permissions };
 }
+
+test('the private start receipt and recovered post share the UTC capture reference', async () => {
+  const f = setup({ started_at: '2026-10-23T01:59:59.999+02:00' });
+  const rows = [];
+  const tracer = () =>
+    createStopTracer({
+      config: {
+        RECORDING_TRACE_ENABLED: 'true',
+        TELEMETRY_ENV: 'staging',
+        TELEMETRY_TRAFFIC: 'synthetic',
+        OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: 'http://localhost:4318/v1/logs',
+      },
+      write: (line) => rows.push(JSON.parse(line)),
+    });
+  const meetingSurface = createMeetingSurface({
+    genId: () => f.record.meeting_id,
+    now: () => Date.parse(f.record.started_at),
+    meetingClient: { openStream: () => ({}) },
+    makeRecorder: () => ({ start: async () => {} }),
+    beginTrace: tracer(),
+  });
+  const reply = await runRecordAction(
+    {
+      subcommand: 'start',
+      guildId: '1',
+      textChannel: f.channel,
+      voiceChannel: { id: '3' },
+      allowPublicReply: true,
+    },
+    { meetingSurface },
+    { auth: 'public' },
+  );
+  const capture = rows.find((row) => row.event_name === 'capture.started');
+  assert.equal(capture.ts, '2026-10-22T23:59:59.999Z');
+  const reference = '2026-10-22-' + capture.trace_id.slice(-16);
+  assert.ok(reply.ephemeral && reply.content.includes(reference));
+  assert.ok(!reply.content.includes(capture.trace_id));
+  assert.ok(!reply.publicContent.includes(reference));
+
+  // The original session and tracer are gone. A lost receipt forces a second history scan.
+  const records = {
+    get: async () => f.record,
+    list: async (status) =>
+      status === 'pending' ? [{ ...f.record, delivery_traffic: 'synthetic' }] : [],
+    update: async () => null,
+  };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await createMeetingDelivery({
+      records,
+      post: makeMeetingLinkPoster(f.client),
+      beginTrace: tracer(),
+    }).poll();
+  }
+  assert.equal(f.sends.length, 1);
+  assert.equal(f.edits.length, 0);
+  assert.ok(f.sends[0].content.includes(reference));
+  assert.ok(f.sends[0].content.endsWith(`Meeting ID: \`${f.record.meeting_id}\``));
+  assert.ok(rows.every(isRecordingEvent));
+  assert.ok(!JSON.stringify(rows).includes(f.record.meeting_id));
+});
 
 test('untrusted empty history cannot authorize a send in a channel or thread', async () => {
   for (const thread of [false, true]) {
@@ -283,6 +346,7 @@ test('saved link identifies title/time/requester without leaking content or gran
   assert.match(payload.content, /minutes and the full transcript/);
   assert.ok(payload.content.includes(f.record.doc_url));
   assert.match(payload.content, /own Drive access/);
+  assert.doesNotMatch(payload.content, /Support reference/);
   assert.doesNotMatch(payload.content, /PRIVATE/);
   assert.deepEqual(payload.allowedMentions, { parse: [], users: ['4'] });
   assert.equal(payload.flags, MessageFlags.SuppressEmbeds);

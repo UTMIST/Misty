@@ -1,10 +1,15 @@
-import { pdfDeliveryNotices, unconfirmedStopNotice } from '../../messages/meeting.js';
+import {
+  pdfDeliveryNotices,
+  recordingSupportNote,
+  unconfirmedStopNotice,
+} from '../../messages/meeting.js';
 import { MessageFlags } from 'discord.js';
 import { authMessages } from '../../messages/auth.js';
 import { renderRecordingAnnouncement } from '../../messages/helperActions.js';
 import { resolvePrincipal } from '../../auth/principal.js';
 import { authorize } from '../../auth/policy.js';
 import { DirectoryUnavailable } from '../../clients/directoryClient.js';
+import { withSpan } from '../../telemetry.js';
 import { humansIn } from './voice.js';
 import { safeReply } from './interactions.js';
 
@@ -112,24 +117,30 @@ function wrongChannelStopMessage(request, active) {
 
 export async function handleRecordInteraction(interaction, appContext, recordCommand, botId) {
   await interaction.deferReply({ flags: MessageFlags.Ephemeral }).catch(() => {});
-  const payload = await runRecordAction(
-    {
-      guildId: interaction.guildId,
-      requesterId: interaction.user?.id,
-      voiceChannel: interaction.member?.voice?.channel,
-      textChannel: interaction.channel,
-      subcommand: interaction.options.getSubcommand(false),
-      name: interaction.options.getString?.('name') ?? null,
-      save: interaction.options.getBoolean?.('save') ?? true,
-    },
-    appContext,
-    recordCommand,
-    botId ?? interaction.client?.user?.id,
+  const request = {
+    guildId: interaction.guildId,
+    requesterId: interaction.user?.id,
+    voiceChannel: interaction.member?.voice?.channel,
+    textChannel: interaction.channel,
+    subcommand: interaction.options.getSubcommand(false),
+    name: interaction.options.getString?.('name') ?? null,
+    save: interaction.options.getBoolean?.('save') ?? true,
+  };
+  // Slash recordings bypass dispatch(). Keep this span local to the slash
+  // entry so helper actions retain their own context.
+  const payload = await withSpan('command', (span) =>
+    runRecordAction(
+      request,
+      appContext,
+      recordCommand,
+      botId ?? interaction.client?.user?.id,
+      span,
+    ),
   );
   return safeReply(interaction, payload);
 }
 
-export async function runRecordAction(request, appContext, recordCommand, botId) {
+export async function runRecordAction(request, appContext, recordCommand, botId, span) {
   const subcommand = request.subcommand;
   const noteStartRejected = (outcome) => {
     if (subcommand === 'start')
@@ -145,6 +156,7 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
   };
 
   if (!request.guildId) {
+    span?.outcome('invalid_request');
     noteStartRejected();
     await reply('/record can only be used in a server channel.');
     return payload;
@@ -168,6 +180,7 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
     try {
       principal = await resolvePrincipal(appContext.directory, request.requesterId);
     } catch (e) {
+      span?.outcome(e instanceof DirectoryUnavailable ? 'directory_unavailable' : 'failed');
       noteStartRejected('capture.start_failed');
       if (e instanceof DirectoryUnavailable) {
         await reply(authMessages.unavailable().content);
@@ -180,6 +193,7 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
     }
     const decision = authorize(policy, principal);
     if (!decision.ok) {
+      span?.outcome('denied');
       noteStartRejected();
       await reply(authMessages.denied(decision.reason).content);
       return payload;
@@ -189,6 +203,7 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
   if (subcommand === 'start') {
     const voiceChannel = request.voiceChannel;
     if (!voiceChannel) {
+      span?.outcome('invalid_request');
       noteStartRejected();
       await reply(
         'Join a voice channel first. Misty joins the voice channel you are in when recording starts.',
@@ -198,6 +213,7 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
 
     const active = activeRecording(appContext.meetingSurface, request.guildId);
     if (active) {
+      span?.outcome('denied');
       noteStartRejected();
       await reply(
         appContext.meetingSurface.status?.(request.guildId)?.status === 'starting'
@@ -220,10 +236,16 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
         save: request.save ?? true,
       });
     } catch (e) {
+      span?.outcome('failed');
       if (request.propagateErrors) throw new Error('Recording start failed');
       console.error('meetingSurface.start failed:', e.message);
       await reply("Couldn't start recording — the meeting service may be unavailable.");
       return payload;
+    }
+    if (result.status !== 'recording') {
+      span?.outcome(
+        ['already-recording', 'stopping'].includes(result.status) ? 'denied' : 'failed',
+      );
     }
     if (result.status === 'already-recording') {
       const activeAfterRace = activeRecording(appContext.meetingSurface, request.guildId);
@@ -250,7 +272,8 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
       const recordingChannel =
         activeRecording(appContext.meetingSurface, request.guildId)?.voiceChannel ?? voiceChannel;
       await reply(
-        `🔴 Misty is now recording in ${describeVoiceChannel(recordingChannel)}. ${autoStopMessage(recordingChannel)}`,
+        `🔴 Misty is now recording in ${describeVoiceChannel(recordingChannel)}. ${autoStopMessage(recordingChannel)}` +
+          recordingSupportNote(result.supportRef),
         renderRecordingAnnouncement('start'),
       );
     } else await reply("Couldn't start recording — the recording state is unavailable.");
@@ -293,6 +316,7 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
     const wrongChannel =
       active && !sameVoiceChannel(currentVoiceChannel(request), active.voiceChannel);
     if (wrongChannel && humansIn(active.voiceChannel, resolvedBotId) > 0) {
+      span?.outcome('denied');
       await reply(wrongChannelStopMessage(request, active));
       return payload;
     }
@@ -301,6 +325,7 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
     try {
       result = await appContext.meetingSurface.stop(request.guildId);
     } catch (e) {
+      span?.outcome('failed');
       if (request.propagateErrors) throw new Error('Recording stop failed');
       console.error('meetingSurface.stop failed:', e.message);
       await reply("Couldn't stop recording — please try again.");
@@ -316,6 +341,7 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
         active ? 'The recording already ended — nothing to stop.' : noRecordingMessage(request),
       );
     } else if (result.status === 'error') {
+      span?.outcome('failed');
       await reply(unconfirmedStopNotice(active?.sessionId));
     } else if (result.status === 'start-interrupted') {
       await reply('Recording stopped before capture began.');
@@ -336,6 +362,7 @@ export async function runRecordAction(request, appContext, recordCommand, botId)
     return payload;
   }
 
+  span?.outcome('invalid_request');
   await reply('Unknown /record subcommand.');
   return payload;
 }

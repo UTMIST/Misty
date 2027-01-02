@@ -1,12 +1,34 @@
 # platform-auth
 
-Shared API-key auth (keys, scopes, audit) for UTMIST platform services. A pure leaf package: depends only on `fastapi`/`starlette`/`argon2` plus stdlib, never on any service's code. Each service wires it in via `build_auth(...)`, passing its own storage (or in-memory) key store and config.
+Shared API-key auth, audit and explicit telemetry for UTMIST platform services.
+Each service wires in `build_auth(...)` with its own key store and configuration.
+The package depends on FastAPI, Starlette and Argon2 for auth, plus the
+OpenTelemetry SDK, OTLP HTTP exporters and psutil for telemetry. It never
+imports service code.
+
+The shared audit middleware can resolve the caller after authentication, so it
+owns HTTP trace admission. The telemetry module owns private providers for each
+service process. This keeps sampling, export, receipt accounting and shutdown
+consistent across the Python services. Providers start lazily and do not
+register third-party SDKs or capture application loggers. Services instrument
+specific operations with `span` and pass context only to authenticated internal
+clients. See [tracing and receipt loss](../../docs/OBSERVABILITY-DESIGN.md#distributed-traces-and-workflow-receipts).
+
+The private receipt logger keeps the SDK default of 128 attributes and
+preserves complete values for the fields allowed by the receipt contract.
+This protects traffic labels, identifiers and route templates when a deployment
+sets lower [attribute limits](../../docs/OBSERVABILITY-DESIGN.md#measuring-receipt-loss).
+Other loggers and spans keep their own limits.
+
+The SDK samples resident memory (`process.memory.usage`) during metric
+collection. If the process cannot read its memory usage, it skips that sample
+and tries again on the next collection. Spans, logs and other metrics continue.
 
 ## Exports (`platform_auth/__init__.py`)
 
 | Name | From | What it is |
 |------|------|------------|
-| `span`, `trace_headers`, `internal_request`, `flush` | `telemetry.py` | Opt-in bounded operational spans and W3C context for authenticated internal dependencies. External SDKs receive no headers. |
+| `span`, `trace_headers`, `internal_request`, `flush`, `flush_on_exit` | `telemetry.py` | Opt-in bounded operational spans and W3C context for authenticated internal dependencies. External SDKs receive no headers. |
 | `build_auth` | `factory.py` | Builds a service's `require_api_key` / `require_scope` / `get_actor` / `get_on_behalf_actor` FastAPI dependencies from its key store + config. |
 | `AuthDeps` | `factory.py` | Dataclass bundling the four dependencies `build_auth` returns. |
 | `AuditLogMiddleware` | `audit.py` | One structured JSON audit line per request to stdout, keyed off `request.state.auth_key`. |

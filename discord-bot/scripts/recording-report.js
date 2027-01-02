@@ -2,7 +2,7 @@
 // and the single recording span and stop attempt owned by the bot surface.
 import { createRecordingProjection } from '../src/meeting/recordingProjection.js';
 import { stdin } from 'node:process';
-import { isRecordingEvent } from '../src/meeting/stopTrace.js';
+import { isRecordingEvent } from '../src/meeting/recordingEvent.js';
 
 const traceId = process.argv[2];
 if (traceId !== '--grouped' && !/^[0-9a-f]{32}$/.test(traceId ?? '')) {

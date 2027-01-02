@@ -1,19 +1,21 @@
 """Content-free operational spans shared by internal services and the log reader."""
 
 import asyncio
-import atexit
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
-from queue import Full, Queue
 import re
 from secrets import token_hex
-import sys
-from threading import Lock, Thread
+from threading import Lock
 import time
+
+from opentelemetry import trace as api_trace
+
+from platform_auth import otel
+from platform_auth.otel import flush as flush
 
 CONTRACT = json.loads(Path(__file__).with_name("telemetry_contract.json").read_text())
 ENVIRONMENTS = {"local", "staging", "production"}
@@ -28,6 +30,7 @@ def stamp():
 def enabled():
     return (
         os.getenv("TELEMETRY_ENABLED") == "true"
+        and os.getenv("OTEL_SDK_DISABLED", "").lower() != "true"
         and os.getenv("TELEMETRY_ENV") in ENVIRONMENTS
         and os.getenv("TELEMETRY_TRAFFIC", "member") in TRAFFIC
     )
@@ -53,74 +56,12 @@ def parse_parent(value):
         and identity(parts[2], 16)
         and re.fullmatch("[0-9a-f]{2}", parts[3])
     ):
-        return parts[1], parts[2]
+        return parts[1], parts[2], int(parts[3], 16) & 1
     return None
 
 
-def deployment():
-    value = os.getenv("RAILWAY_DEPLOYMENT_ID", "")
-    return (
-        value
-        if re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{40}", value)
-        else "unknown"
-    )
-
-
-def stdout_write(event):
-    sys.stdout.write(json.dumps(event, separators=(",", ":")) + "\n")
-    sys.stdout.flush()
-
-
-class Emitter:
-    """Only the worker touches stdout. Lost writes are counted on the next receipt."""
-
-    def __init__(self, write=stdout_write, capacity=256):
-        self.q = Queue(capacity)
-        self.write = write
-        self.lock = Lock()
-        self.dropped = 0
-        self.process_id = token_hex(8)
-        self.process_started_at = stamp()
-        self.offered = 0
-        self.worker = None
-
-    def offer(self, event):
-        with self.lock:
-            self.offered += 1
-            event = dict(event, sequence=self.offered, process_started_at=self.process_started_at)
-            if self.worker is None:
-                self.worker = Thread(target=self._run, name="misty-telemetry", daemon=True)
-                self.worker.start()
-            try:
-                self.q.put_nowait(event)
-            except Full:
-                self.dropped += 1
-
-    def _run(self):
-        while True:
-            event = self.q.get()
-            with self.lock:
-                lost = self.dropped
-                self.dropped = 0
-            try:
-                self.write(dict(event, dropped_before=lost, process_id=self.process_id))
-            except Exception:
-                with self.lock:
-                    self.dropped += lost + 1
-            finally:
-                self.q.task_done()
-
-
-_emitter = Emitter()
-
-
-def flush(timeout=0.5):
-    """Bound normal CLI shutdown even if the sink stalls forever."""
-    with _emitter.q.all_tasks_done:
-        return _emitter.q.all_tasks_done.wait_for(lambda: _emitter.q.unfinished_tasks == 0, timeout)
-
-
-atexit.register(flush)
+_emitter = otel.ReceiptLogger()
+_process_id = token_hex(8)
 
 
 class Span:
@@ -135,6 +76,7 @@ class Span:
         traffic=None,
         started=None,
         start_ts=None,
+        remote=False,
     ):
         self.traceparent = None
         self.service = service
@@ -143,9 +85,24 @@ class Span:
         self.measures = {}
         if operation is None:
             return
-        trace = parent[0] if parent else trace_id if identity(trace_id, 32) else token_hex(16)
-        sid = token_hex(8)
-        self.traceparent = f"00-{trace}-{sid}-01"
+        try:
+            self.native = otel.start(
+                service,
+                operation,
+                os.environ["TELEMETRY_ENV"],
+                parent,
+                trace_id if identity(trace_id, 32) else None,
+                link,
+                int(datetime.fromisoformat(start_ts).timestamp() * 1e9) if start_ts else None,
+                remote,
+            )
+            ctx = self.native.get_span_context()
+        except Exception:
+            return
+        if not ctx.is_valid:
+            return
+        trace, sid = f"{ctx.trace_id:032x}", f"{ctx.span_id:016x}"
+        self.traceparent = f"00-{trace}-{sid}-{int(ctx.trace_flags.sampled):02x}"
         self.ids = {"trace_id": trace, "span_id": sid}
         if parent:
             self.ids["parent_span_id"] = parent[1]
@@ -158,7 +115,7 @@ class Span:
             operation=operation,
             environment=os.environ["TELEMETRY_ENV"],
             traffic=traffic or os.getenv("TELEMETRY_TRAFFIC", "member"),
-            deployment=deployment(),
+            deployment=otel.deployment(),
         )
         if route is not None:
             self.base["route"] = route if route in CONTRACT["routes"] else "other"
@@ -185,6 +142,36 @@ class Span:
         if not self.traceparent:
             return
         try:
+            if name == "end":
+                self.native.set_attributes(
+                    {
+                        "misty.result": result,
+                        "misty.traffic": self.base["traffic"],
+                        **({"http.route": self.base["route"]} if "route" in self.base else {}),
+                        **{f"misty.measure.{k}": v for k, v in self.measures.items()},
+                    }
+                )
+                if result in {
+                    "failed",
+                    "timeout",
+                    "timed_out",
+                    "internal_error",
+                    "storage_unavailable",
+                    "directory_unavailable",
+                    "embedding_error",
+                    "save_failed",
+                }:
+                    self.native.set_status(api_trace.StatusCode.ERROR)
+            elif name != "start":
+                self.native.add_event(name)
+        except Exception:
+            pass
+        if name == "end":
+            try:
+                self.native.end()
+            except Exception:
+                pass
+        try:
             event = dict(
                 self.base,
                 event_id=token_hex(16),
@@ -192,13 +179,27 @@ class Span:
                 result=result,
                 ts=ts or stamp(),
                 elapsed_ms=0 if name == "start" else int((time.monotonic() - self.started) * 1000),
+                process_id=_process_id,
+                dropped_before=0,
             )
             if name == "end" and self.measures:
                 event["measures"] = self.measures.copy()
-            _emitter.offer(event)
+            with api_trace.use_span(
+                self.native, record_exception=False, set_status_on_exception=False
+            ):
+                _emitter.offer(event)
         except Exception:
             # A telemetry failure cannot change application behavior.
             pass
+
+
+@contextmanager
+def flush_on_exit():
+    """Give a one-shot job its bounded final export before interpreter shutdown."""
+    try:
+        yield
+    finally:
+        flush()
 
 
 def active_span():
@@ -239,11 +240,15 @@ def span(operation, *, service=None, parent=None, trace_id=None, link=None, traf
         incoming,
         trace_id,
         parse_parent(link),
-        traffic=traffic or (current and current.base["traffic"]),
+        traffic=traffic or (current and current.traceparent and current.base["traffic"]),
     )
+    if not call.traceparent:
+        yield call
+        return
     token = _context.set(call)
     try:
-        yield call
+        with api_trace.use_span(call.native, record_exception=False, set_status_on_exception=False):
+            yield call
     except BaseException as exc:
         if call.result == "success":
             call.outcome("cancelled" if isinstance(exc, asyncio.CancelledError) else "failed")
@@ -289,6 +294,7 @@ class RequestSpan:
                     traffic=traffic,
                     started=self.started,
                     start_ts=self.start_ts,
+                    remote=True,
                 )
             return self.call
 

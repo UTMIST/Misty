@@ -1,0 +1,36 @@
+# Optional second --config after collector.yaml. Keep the SDK archive and
+# primary exporter unchanged. The relay owns the scoped Lighthouse credential.
+processors:
+  batch/lighthouse:
+    timeout: 1s
+    send_batch_size: 128
+    send_batch_max_size: 128
+exporters:
+  otlp_http/lighthouse:
+    # Before the relay filters them, these are still complete OTLP logs.
+    endpoint: http://127.0.0.1:4320
+    encoding: proto
+    compression: none
+    timeout: 20s
+    sending_queue:
+      enabled: true
+      sizer: bytes
+      queue_size: 8388608
+      num_consumers: 1
+      # Enforce the relay's wire limit after the record-count cap. Do not
+      # merge small batches here or they can exceed the relay's count cap.
+      batch:
+        sizer: bytes
+        min_size: 1
+        max_size: 1048576
+    retry_on_failure:
+      enabled: true
+      initial_interval: 2s
+      max_interval: 10s
+      max_elapsed_time: 60s
+service:
+  pipelines:
+    logs/lighthouse:
+      receivers: [otlp]
+      processors: [batch/lighthouse]
+      exporters: [otlp_http/lighthouse]

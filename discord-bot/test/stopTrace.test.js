@@ -1,26 +1,123 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createStopTracer } from '../src/meeting/stopTrace.js';
+import { INVALID_SPAN_CONTEXT, trace } from '@opentelemetry/api';
+import { createStopTracer, isRecordingEvent } from '../src/meeting/stopTrace.js';
 import { createMeetingClient } from '../src/meeting/meetingClient.js';
+import { instruments } from '../src/otel.js';
 
-test('blocked and failed writes are bounded and reported after recovery', () => {
-  const records = [];
-  let finish;
-  const begin = createStopTracer({
-    write(line, done) {
-      records.push(JSON.parse(line));
-      finish = done;
+test('invalid or unrelated SDK contexts cannot break recording and stop receipts', async (t) => {
+  const config = {
+    RECORDING_TRACE_ENABLED: 'true',
+    TELEMETRY_ENABLED: 'true',
+    TELEMETRY_ENV: 'staging',
+    TELEMETRY_TRAFFIC: 'synthetic',
+  };
+  const rows = [];
+  const begin = createStopTracer({ config, write: (line) => rows.push(JSON.parse(line)) });
+  const meetingId = '00000000-abcd-4def-b000-000000000001';
+  const wrong = { traceId: 'f'.repeat(32), spanId: 'e'.repeat(16), traceFlags: 1 };
+  let context = INVALID_SPAN_CONTEXT;
+  t.mock.method(instruments(config).tracer, 'startSpan', () => trace.wrapSpanContext(context));
+  let parent;
+  const client = createMeetingClient({
+    baseUrl: 'http://meeting',
+    fetchImpl: async (_url, options) => {
+      parent = options.headers.traceparent;
+      return { ok: true, json: async () => ({ audio_drain: 'confirmed' }) };
     },
   });
-  const span = begin();
+  const root = begin(meetingId);
+  root.mark('capture.started');
+  context = wrong;
+  await client.stop(meetingId, {}, root);
+  root.end();
+  assert.equal(rows.length, 4);
+  assert.ok(rows.every(isRecordingEvent));
+  const [start, stop] = rows;
+  assert.notEqual(stop.span_id, wrong.spanId);
+  assert.equal(stop.parent_span_id, start.span_id);
+  assert.equal(parent, `00-${start.trace_id}-${stop.span_id}-00`);
+
+  // A valid unsampled span still supplies a usable identity.
+  context = { ...wrong, traceId: start.trace_id, traceFlags: 0 };
+  const recovery = begin(meetingId, 'synthetic');
+  assert.equal(recovery.traceparent, `00-${start.trace_id}-${context.spanId}-00`);
+  recovery.end();
+});
+
+test('only synthetic pilot recordings with configured log export offer support references', () => {
+  const config = {
+    RECORDING_TRACE_ENABLED: 'true',
+    TELEMETRY_ENV: 'local',
+    TELEMETRY_TRAFFIC: 'synthetic',
+    OTEL_EXPORTER_OTLP_ENDPOINT: 'http://localhost:4318',
+  };
+  const meetingId = '00000000-abcd-4def-b000-000000000001';
+  const startedAt = Date.parse('2026-10-22T18:00:00Z');
+  const begin = createStopTracer({ config });
+  assert.match(begin(meetingId).supportRef(startedAt), /^2026-10-22-[a-f0-9]{16}$/);
+  assert.equal(begin('legacy-id').supportRef(startedAt), undefined);
+  assert.equal(begin(meetingId).supportRef(NaN), undefined);
+  // A synthetic worker can recover non-pilot records from the same catalog.
+  assert.equal(begin(meetingId, 'member').supportRef(startedAt), undefined);
+  assert.equal(begin(meetingId, 'background').supportRef(startedAt), undefined);
+  for (const override of [
+    { RECORDING_TRACE_ENABLED: 'false' },
+    { OTEL_SDK_DISABLED: 'TRUE' },
+    { TELEMETRY_ENV: 'production' },
+    { TELEMETRY_ENV: 'invalid' },
+    { TELEMETRY_TRAFFIC: 'member' },
+    { TELEMETRY_TRAFFIC: 'background' },
+    { TELEMETRY_TRAFFIC: 'invalid' },
+    { OTEL_EXPORTER_OTLP_ENDPOINT: '' },
+    { OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: 'invalid' },
+    { OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: 'file:///invalid' },
+    { OTEL_EXPORTER_OTLP_LOGS_HEADERS: 'Authorization=bad%0Avalue' },
+    {
+      OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: 'https://other.invalid/v1/logs',
+      OTEL_EXPORTER_OTLP_HEADERS: 'Authorization=Bearer%20fixture',
+    },
+  ]) {
+    const trace = createStopTracer({ config: { ...config, ...override } })(meetingId);
+    assert.equal(trace.supportRef(startedAt), undefined);
+  }
+});
+
+test('unknown marks never enter the export pipeline', () => {
+  const records = [];
+  const span = createStopTracer({ write: (line) => records.push(JSON.parse(line)) })();
   span.mark('private-canary');
-  for (let i = 0; i < 100; i++) span.mark('stop.request');
-  assert.equal(records.length, 1);
-  finish(new Error('failed write'));
-  assert.equal(records[1].dropped_before, 36);
-  for (let i = 0; i < 64; i++) finish();
-  assert.equal(records.length, 65);
-  assert.ok(!JSON.stringify(records).includes('canary'));
+  span.mark('stop.request');
+  assert.deepEqual(
+    records.map((r) => r.event_name),
+    ['stop.request'],
+  );
+});
+
+test('SDK disablement suppresses recording propagation without blocking stop', async () => {
+  const beginTrace = createStopTracer({
+    config: {
+      OTEL_SDK_DISABLED: 'true',
+      TELEMETRY_ENABLED: 'true',
+      TELEMETRY_ENV: 'local',
+      TELEMETRY_TRAFFIC: 'synthetic',
+      RECORDING_TRACE_ENABLED: 'true',
+    },
+  });
+  let headers;
+  const client = createMeetingClient({
+    baseUrl: 'http://meeting',
+    beginTrace,
+    fetchImpl: async (_url, options) => {
+      headers = options.headers;
+      return { ok: true, json: async () => ({ audio_drain: 'confirmed' }) };
+    },
+  });
+  const id = '00000000-abcd-4def-b000-000000000001';
+  const response = await client.stop(id, {}, beginTrace(id));
+  assert.equal(response.audio_drain, 'confirmed');
+  assert.ok(!('traceparent' in headers));
+  assert.ok(!('x-misty-traffic' in headers));
 });
 
 test('overlapping stops generate distinct internal parents and omit request content', async () => {

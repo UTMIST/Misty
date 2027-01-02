@@ -1,237 +1,308 @@
-# Collecting the telemetry pilot
+# Misty OpenTelemetry
 
-William owns the pilot. The collector reads one Railway service in one environment
-per invocation. It writes allowlisted operational events, source health and hourly
-component totals to SQLite on a private volume. Staging enablement, a spend limit
-and an overhead budget require a separate decision.
+Misty uses the Python and JavaScript OpenTelemetry SDKs. They batch native spans,
+correlated workflow and recording log records, and process metrics and export them
+via OTLP/HTTP protobuf. The bot, HTTP services and background jobs instrument their
+own operations. No application logger, HTTP body, audio, authorization header,
+exception message or user identifier is registered for automatic export.
 
 ## Producer configuration
 
-Set process environment variables on participating services. The bot's dedicated
-recording marks use their existing recording tracer. The shared Node and Python
-spans have these controls.
-
-| Variable | Meaning |
+| Setting | Behavior |
 | --- | --- |
-| `TELEMETRY_ENABLED` | Exactly `true` enables shared spans. Default off. |
-| `TELEMETRY_ENV` | Required when enabled. Choose `local`, `staging` or `production`. |
-| `TELEMETRY_TRAFFIC` | `member` by default. Use `synthetic` for a dedicated test source and `background` for workers. |
-| `TELEMETRY_TRUSTED_TRAFFIC_KEYS` | Optional comma-separated attested internal key names that may set traffic on this Python service. Use separate issued keys for jobs and user-facing callers. Default empty. |
-| `TELEMETRY_SERVICE` | Canonical service name for Python work outside an HTTP request when the caller does not specify a service. |
-| `RAILWAY_DEPLOYMENT_ID` | Deployment UUID supplied by Railway. Unavailable or invalid values become `unknown`. |
+| `TELEMETRY_ENABLED` | Set to `true` to instrument shared calls. Default off. |
+| `RECORDING_TRACE_ENABLED` | Bot-only switch for capture, stop, save and delivery receipts. These can run independently of shared spans. |
+| `TELEMETRY_ENV` | Set explicitly to `local`, `staging` or `production` on each participating process, including the recording bot. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | Collector or backend base URL, for example `http://127.0.0.1:4318`. The SDK appends the signal path. Configure an endpoint to export. |
+| `OTEL_EXPORTER_OTLP_{TRACES,LOGS,METRICS}_ENDPOINT` | Optional full URL for an individual signal. |
+| `OTEL_EXPORTER_OTLP_HEADERS` | Optional secret supplied by the OTLP backend, injected into the process environment. Use HTTPS for remote endpoints. |
+| `OTEL_EXPORTER_OTLP_{TRACES,LOGS,METRICS}_HEADERS` | Credentials for individual signals. Use these alone when sending signals to different origins. |
+| `OTEL_SDK_DISABLED` | Set to `true` to disable SDK export. Redeploy after configuration changes. |
+| `TELEMETRY_TRAFFIC` | `member` by default. Use `synthetic` for fixture traffic and `background` for workers. |
+| `TELEMETRY_TRUSTED_TRAFFIC_KEYS` | Issued internal key names permitted to forward a traffic class after authentication. |
+| `TELEMETRY_SERVICE` | Fallback service for Python work outside request context. |
 
-Python requests accept one valid W3C version-00 parent after internal authentication.
-For mixed internal HTTP traffic, configure the destination's trusted key names.
-A valid parent plus one `x-misty-traffic` header from a listed issued key sets
-the request class. Bootstrap keys, repeated headers and public callers cannot
-change it. Otherwise the service uses its configured default. The public gateway
-starts a fresh trace. The route label comes from FastAPI's
-matched template and must exist in the contract. Unmatched routes share `other`.
-Private HTTP clients create child spans per request and disable redirect following
-for traced requests. Public provider SDKs receive their ordinary provider headers.
-Use an explicit trace ID plus a link to a persisted span for detached work.
+Supply headers as comma-separated `name=value` pairs with percent-encoded
+values. Use absolute HTTP(S) URLs without credentials, queries or fragments.
+Both producers check all configured destinations and active credentials before
+constructing exporters. An invalid override could otherwise fall back to a
+different server. Common headers require one origin across every configured
+endpoint, including the base URL. For multiple origins, unset common headers
+and provide a separate header list per signal. Avoid mixing common and
+signal-specific values since the SDKs differ in how they merge them.
 
-## Reader and access
+Invalid destinations, malformed headers or unsafe origin combinations disable
+telemetry export for that process. The application continues serving requests.
+Correct the deployment settings and restart the process after a change.
 
-Give the collector an OAuth bearer with `project:viewer` consent for the single
-intended Railway project. Inject it through the secret environment variable
-`RAILWAY_VIEWER_TOKEN`. The operator supplies or rotates this access token.
-The reader sends one GraphQL query to the fixed Railway Public API origin, rejects
-redirects and checks environment and service UUIDs on returned rows. It reads
-environment logs across deployments. [Railway scopes](https://docs.railway.com/integrations/oauth/scopes-and-user-consent) ·
-[Railway environment logs](https://docs.railway.com/integrations/api/manage-environments) ·
-[Environment log filters](https://docs.railway.com/observability/logs#environment-logs)
+The public gateway starts a fresh trace. Other services accept a single valid
+W3C parent after internal authentication. Only an explicitly trusted issued key can
+forward traffic class. Retries get sibling spans. Persisted recording context lets
+recovery link to the original trace. The database and Discord own delivery state.
+An OTLP acknowledgment concerns only the telemetry batch. On graceful ASGI shutdown or catalog job exit, Python producers give all
+three signals a shared 500 ms deadline to flush independently. A slow or
+unavailable receiver can leave its last batch missing. Standalone Python
+producers should call `flush()` before exiting.
 
-Choose a distinct persistent DB and mode-0700 directory per environment. The file
-is mode 0600. Limit the OS account, volume access and detailed trace views to
-developers and admins. Publish aggregate output through the scoped dashboard.
-Run under the volume owner. Do not place unfiltered Railway dumps on the volume.
+## Run locally
 
-```sh
-mkdir -m 700 /path/to/private-pilot
-python3 scripts/telemetry/collect.py railway \
-  --db /path/to/private-pilot/events.sqlite --environment staging \
-  --environment-id "$PILOT_ENVIRONMENT_UUID" --service meeting \
-  --service-id "$PILOT_MEETING_UUID" --traffic synthetic
-```
+From the repository root, start the disposable Grafana stack with
+`docker compose -f observability/compose.yaml up -d`. Open
+`http://127.0.0.1:3000/d/misty-workflows`. Both published ports bind to loopback.
+Set the three producer settings above for your local process and point it at port
+4318. Select the matching environment and traffic in Grafana. Stop the stack with
+`docker compose -f observability/compose.yaml down -v` after the exercise.
 
-Schedule one poll per physical Railway service UUID at least once a minute.
-For the catalog API, discovery cron and refresh cron, use the same
-`--service documentation-system` and a different `--service-id` for each.
-All three use the same environment database. Each UUID has its own first
-window, checkpoint, failures and loss counters. A UUID is bound to one
-logical service. A live Discord bot UUID also binds its legacy recording traffic
-fallback class from `--traffic` for older marks that omit it. File imports have
-a separate status row per logical service and leave every live cursor untouched.
+The workflow dashboard exposes answer delivery, catalog search completeness,
+discovery and refresh summaries, gateway login outcomes, recording receipts,
+and dependency failures. Expand a Loki record to inspect its allowlisted measures
+and follow its trace in Tempo. Process CPU is measured in cores and resident
+memory in bytes. These series cover the whole process across traffic classes.
+The Collector scrape and export failure panels describe the collection pipeline.
+Missing activity, an empty result panel or a successful scrape cannot establish
+delivery or complete source coverage.
 
-Opening an older database assigns its existing history to the Railway UUID
-previously bound to that logical service. Unbound history stays with file
-imports. Older stores shared one checkpoint across imports and polls, so that
-history cannot identify which input last moved it. New physical feeds begin
-at their own first window.
+## Recording and workflow cohort reports
 
-A poll
-covers up to 60 seconds, ending five seconds behind wall time, with five seconds
-of overlap. Poll more frequently to catch up after downtime. The first poll starts
-one window before its target end. The store pins that starting position before
-reading so that restarting or reducing the window retries the same unread time. Supply an explicit historical `--until` to
-choose an earlier starting location. Supply `--available-since` from the
-provider's actual retention window. If coverage expired, the reader advances from
-the earliest available time and records the gap. Without a supplied provider floor,
-the reader can only detect expiration at its own retention floor.
-
-On saturation, reduce `--window-seconds` and then `--overlap-seconds` until the
-reader can certify a full page. A window with 200 or more source lines, a response
-over 8 MiB, a timed-out request, invalid provider tags, repeated transport field names or a damaged transport file
-preserves the last committed checkpoint, observations and summary. The reader
-also treats HTTP partial responses, truncated chunks and a body shorter than
-its declared length as failed reads, even when the received JSON parses. Errors update
-the source health independently. Overlapping live polls commit their receipts in short
-SQLite transactions after Railway responds. A late read can add evidence while
-preserving a newer checkpoint and observation time. A successful prune records the
-earliest retained timestamp. A delayed poll counts receipts that aged out during
-its read as expired, and its coverage begins at the retained boundary. A failed page remains visible
-until a successful read covers its endpoint, even when overlapping polls finish
-out of order. A row with a telemetry schema
-and malformed attributes counts as rejected and makes its read window partial.
-A Railway row missing its selected message or attribute fields fails the whole poll and retains the previous checkpoint.
-A schema-bearing message supplied as an object or attributes supplied as an object
-instead of a key/value list also count as rejected. Duplicate JSON fields in a
-telemetry message make the window partial. A
-truncated message with a recognizable Misty schema can be recovered from valid
-structured attributes on the same row. When both representations carry a
-schema, the structured fields can be a subset of the message. A conflicting
-field rejects the observation and marks the read window partial.
-Extremely dense windows require a provider-side
-export with an independently verified bounded window or a reader upgrade. A hard
-process crash can lose the undelivered emitter tail. A successful empty poll
-confirms the reader covered that source window. It cannot certify an idle producer
-was running. Late provider receipts beyond the overlap require a replay import.
-If an older collector rejected a terminal observation that differed only in its
-parent span, replay the retained source log after upgrading and rebuild the
-snapshot to expose the disputed relationship. The call still counts once.
+For the existing aggregate reports and restricted recording investigation, run
+the optional Collector Contrib relay. Its file exporter writes the same OTLP
+receipts it forwards to the backend. Use one private directory and relay per
+environment. The default listener is loopback. Limit access to the service
+network and authenticate exporters before exposing any remote receiver.
 
 ```sh
-python3 scripts/telemetry/collect.py status --environment staging --db /path/to/private-pilot/events.sqlite
-python3 scripts/telemetry/collect.py summary --environment staging --db /path/to/private-pilot/events.sqlite
-python3 scripts/telemetry/collect.py prune --environment staging --db /path/to/private-pilot/events.sqlite
+umask 077
+export MISTY_OTLP_ARCHIVE=$(mktemp -d)
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
+otelcol-contrib --config observability/collector.yaml
 ```
 
-Run prune independently at least daily, including when polling is disabled.
-Raw events and aggregates expire at 29 days to allow a daily cleanup before the
-30-day maximum. Pruning recomputes the oldest partial hour from retained observations.
-Use the same expiry schedule for snapshots and backups. Monitor the cleanup job
-outside this DB. Delete or expire the volume on retirement. Manual copies and
-provider log retention have separate controls. If the collector host is offline
-long enough to miss expiry, remove expired storage before returning it to use.
-
-## Event contract and measurements
-
-The JSON allowlist and reader validator define the wire contract. Each Node and
-Python shared span produces `start` and `end` with the schema
-`misty.telemetry.v1`. IDs are opaque nonzero lowercase hex. A parent identifies
-a caller in the same trace. A link carries both trace and span IDs. UTC `ts` is
-the producer's wall time. `received_at` is the Railway receipt timestamp.
-`elapsed_ms` comes from a monotonic clock. A new process has a fresh
-`process_id`. Shared emitters also report process start, offered sequence and
-drops since the preceding successful write. Every field, result, operation,
-numeric measure and route must be recognized. Independent recording marks use
-`misty.recording.v1` from the selected bot source. The reader honors the recording's
-origin traffic class when the mark includes it. For older marks without a class, the reader uses the
-trusted physical source's `--traffic` value. Historical mixed traffic on a
-classless source cannot be separated.
-[Wire labels](../packages/auth/platform_auth/telemetry_contract.json) ·
-[Record validation and store schema](../scripts/telemetry/store.py)
-
-The pilot emits all eligible observations. Required workflow marks and terminal
-component spans stay unsampled. Missing terminal evidence gives an unknown
-outcome. Partial trees remain visible. Process sequence gaps and reported drops
-are evidence of loss. The live collector checks for missing numbers between two
-accepted observations from the same physical feed, process ID and boot across all
-traffic classes. A lone sequence number establishes an initial boundary. Processes
-that omit sequence numbers supply no sequence-gap evidence. Unresolved gaps mark
-the interval between their neighboring Railway receipt times as partial.
-A live overlap can narrow or close a gap in either arrival order. File imports
-cannot close a live gap. The raw status field `sequence_gaps` counts unresolved
-ranges for that feed. The workflow health view flags retained gaps on the source row. Historical
-coverage reflects a repair after the next snapshot. With the recording alert
-evaluator installed, a gap intersecting the latest poll breaches collection health.
-Older stores begin tracking sequences with their first live poll after upgrade,
-including duplicate receipts from an overlap. Upgrading a collector that did
-not track sequences retires its old clean-window certifications. Events,
-checkpoints and recorded partial windows survive. New live reads can certify
-the intervals they cover. The collector expires gap evidence
-and idle process boundaries with the raw retention window.
-
-A replay uses the immutable event ID (or an exact recording
-payload digest). If a classless recording mark replays under a different source
-traffic class, the collector keeps the first classification, rejects the replay,
-and marks the affected live read window partial. To correct a mistaken import,
-rebuild from retained receipts with the verified source class.
-The first shared event binds its span to one service,
-traffic class, and operation. Later receipts with a different value are
-rejected. To repair a store that already contains mixed spans from an older
-collector, reimport the original receipts into a new private database while
-they remain within retention.
-
-The hourly summary counts each span once at its earliest
-retained end. Conflicting results count as one unknown. Matching results with
-different elapsed times keep their result and supply no latency sample.
-`latency_count` counts timed spans. Divide `total_ms` by `latency_count` for
-mean latency. When `latency_count` is zero, `total_ms` and `max_ms` are zero
-and the latency is unknown. A real zero-duration observation has a positive
-sample count. Conflicting catalog measure payloads leave the job’s counts
-unknown while preserving any agreed result.
-
-| Signal and source | Owner | Unit and denominator | Allowed dimensions | Expected freshness |
-| --- | --- | --- | --- | --- |
-| Recording outcomes from bot capture, drain, save, PDF and Doc-link marks | Bot maintainer | Attempts per distinct started recording. Count pre-capture denial separately. | Environment, traffic, mode, outcome | Next poll and projection. Recovery can revise the same attempt. |
-| Component throughput and errors from shared span ends | Service maintainer | Completed calls per hour, errors per observed completed call. Each retry has its own span. | Environment, traffic, service, operation, bounded result | Next poll, target 1 minute |
-| Component duration from shared span ends | Service maintainer | Monotonic milliseconds per completed call. Stored totals and maxima admit an arithmetic mean. | Same component dimensions. Restricted detail also holds route and deployment. | Next poll |
-| Finalization discard reasons from meeting.finalize end | Meeting maintainer | Observed handler counters per finalized session. Preserve each reason's original frame/message/finalization unit. | Environment, traffic, fixed reason | Next poll after stop |
-| Answer, search and login lifecycle from workflow spans | Workflow maintainer | Distinct observed admissions/ends per workflow, downstream attempts per span | Environment, traffic, operation, bounded result/mark | Next poll |
-| Discovery and refresh from runner spans | Catalog maintainer | Run outcomes per ended run, attempted and failed item counts per run | Environment, traffic, runner, bounded measure | Next poll after run |
-| Freshness from catalog.freshness end | Catalog maintainer | Current or unknown eligible items per dimension divided by eligible count | Environment, traffic, content/index/access | After completed inventory |
-| Reader coverage from sources table | William | Seconds since covered time per service, cumulative gap/reject/drop counters | Environment, service, fixed status | Check after each poll. Over 180 seconds old or more than 60 seconds ahead of the reader clock is stale. |
-
-`events` contains private attempt detail. `summaries` counts shared span ends
-once. It stores hours in UTC and has no trace IDs. `sources.checkpoint` and
-`last_success` are the latest committed coverage times. `observed_at` is the last
-poll attempt. The CLI marks a checkpoint stale when it is over 180 seconds old
-or more than 60 seconds ahead of the reader clock. An unseen source is unknown.
-A failed read retains that feed’s last success. A smaller successful retry advances the checkpoint while a failure
-beyond that checkpoint stays visible. A successful retry through the failed
-end clears the error.
-`status` and the workflow health page list every participating feed, including
-dependencies outside the default workflow list. File imports
-have an empty `source_id` in CLI output. Successful Railway windows record
-their exact read bounds. Windows containing dropped or rejected observations
-carry a partial-coverage flag. File imports and pre-upgrade checkpoints do
-not certify complete historical windows.
-
-## Offline replay
-
-Run from the repository root. The fixture contains the expected trees and
-outcomes for six recordings, including retries, a cancelled finalizer, interrupted
-audio, delayed confirmation and a restart with no final span end. The generator
-returns duplicates and puts ends before starts. Select an anchor one minute in
-the past so all events fall inside the import window.
+Point the **producers** at port 4319 when using the relay. The relay forwards
+to port 4318. Copy a completed export or use a rotated JSONL file. Import each
+retained file into a fresh environment-specific database. Replaying the same file
+is idempotent. The importer rolls back the file on an incomplete final line,
+conflicting receipt identity, reported attribute loss or a mismatch between
+the receipt timestamp and the OTLP event time. Misty emits milliseconds.
+Replay and the Lighthouse relay accept up to microsecond precision, including
+zero padding. They reject finer precision in the time or UTC offset to avoid
+silent truncation. The Collector can observe the event later. Receipts
+arriving late can revise an older cohort.
 
 ```sh
-pilot_dir=$(mktemp -d)
-anchor=$(python3 -c 'from datetime import datetime,timedelta,timezone; print((datetime.now(timezone.utc)-timedelta(minutes=1)).isoformat())')
-for service in discord-bot meeting documentation-system; do
-  python3 scripts/telemetry/recording_fixture.py --anchor "$anchor" --service "$service" > "$pilot_dir/$service.jsonl"
-  python3 scripts/telemetry/collect.py import --db "$pilot_dir/events.sqlite" \
-    --environment local --service "$service" --traffic synthetic --input "$pilot_dir/$service.jsonl"
-done
-python3 scripts/telemetry/collect.py summary --environment local --db "$pilot_dir/events.sqlite"
-python3 -m unittest discover -s scripts/telemetry -p test_collect.py
+uv run --frozen --package platform-auth python scripts/telemetry/import_otlp.py \
+  --environment local --db "$MISTY_OTLP_ARCHIVE/raw.sqlite" "$MISTY_OTLP_ARCHIVE/receipts.jsonl"
+python3 scripts/telemetry/project.py --environment local \
+  --db "$MISTY_OTLP_ARCHIVE/raw.sqlite" --snapshot "$MISTY_OTLP_ARCHIVE/workflows.sqlite"
 ```
 
-Import treats each input file as a trusted, complete transport window through its
-target end. An explicit `--until` includes receipts at that instant, down to
-microseconds. Railway polls use the millisecond boundaries sent to its API.
-Unknown application logs are ignored in memory. Unsupported schemas or malformed
-recognized events increment rejects. Keep local replays on a separate volume.
-[Example and expected outcomes](../scripts/telemetry/fixtures/recording-v1.json)
+The reports preserve partial answers, contradictory or stale catalog summaries,
+recovery links, and the distinction between a Discord send and a catalog
+acknowledgment. OTLP push delivery cannot certify an entire wall-clock interval.
+Archive replay never advances historical poll watermarks. Missing terminal spans
+stay unresolved, including after abrupt process death or SDK queue loss.
+The legacy source-coverage alert therefore stays unverified on archive inputs.
+Use the backend's Collector health, refused/dropped batches and independent
+service readiness monitors to investigate collection outages.
+[Recording investigation and role-scoped reports](RECORDING-TELEMETRY.md)
+
+## Synthetic Lighthouse export
+
+The optional [Collector configuration](../observability/lighthouse.yaml)
+copies logs to a loopback relay. The standard backend still receives all three
+signals and the archive retains the original logs. Lighthouse accepts a smaller
+set of fields over uncompressed OTLP/HTTP JSON at `/v1/logs`. A producer SDK's
+protobuf endpoint is incompatible with that intake.
+[Architecture and delivery guarantees](OBSERVABILITY-DESIGN.md#why-lighthouse-receives-a-separate-log-stream)
+
+### Prepare an isolated trial
+
+1. Use a dedicated local or staging installation. Follow the
+   [Lighthouse staging runbook](https://github.com/UTMIST/Lighthouse/blob/main/rollups/README.md#synthetic-staging)
+   to enroll the hourly worker and issue a bearer for `misty/staging`. Use
+   `misty/local` for a local intake test without staging rollups. Deploy
+   Lighthouse's environment check first. Older versions ignore the relay's
+   `X-Lighthouse-Environment` header. Intake derives the producer and environment
+   from the credential and requires the header to match. The relay sets it
+   from `--environment` and ignores incoming headers. Use a matching Misty
+   token mounted as a private, read-only file.
+   Keep it out of SDK headers, the Collector configuration and command arguments.
+2. Confirm an approved private HTTPS route to intake. Plain HTTP is accepted
+   only on IP loopback. The MCP read gateway and its sign-in credentials serve
+   a separate purpose. A host's loopback listener is unreachable from Railway
+   without a private route.
+3. Run only synthetic workloads on the participating processes. Set
+   `TELEMETRY_ENV=staging`, `TELEMETRY_TRAFFIC=synthetic` and
+   `TELEMETRY_ENABLED=true`, plus `RECORDING_TRACE_ENABLED=true` on the bot.
+   Restrict traffic forwarding to the named internal keys for this trial.
+   Never label a shared deployment's member activity synthetic.
+
+Run the command from a Misty checkout so it can read the shared telemetry
+contract. Start the relay in the Collector's private network namespace. Any process
+with loopback access could submit logs using this relay's authority. Keep the
+namespace restricted to trusted processes and leave port 4320 unpublished.
+Set `intake_url` to the approved full URL ending in `/v1/logs` and
+`token_file` to the mounted token path.
+
+```sh
+uv run --frozen --package platform-auth python scripts/telemetry/lighthouse_relay.py \
+  --environment staging --url "$intake_url" --token-file "$token_file"
+```
+
+In a second process, use the archive and primary backend settings from
+[the cohort setup](#recording-and-workflow-cohort-reports). Validate and run
+one Collector Contrib with both files. Its exporter must support byte-sized
+queue batches, as in v0.160.0. Limit this private receiver to trusted Misty
+producers. A single record larger than 1 MiB cannot be split and can cause the
+Collector to discard adjacent records before the relay can filter them.
+
+```sh
+otelcol-contrib validate --config observability/collector.yaml --config observability/lighthouse.yaml
+otelcol-contrib --config observability/collector.yaml --config observability/lighthouse.yaml
+```
+
+### Verify and disable
+
+Use the dated support reference from the synthetic recording confirmation or
+saved link to [find the start and follow its trace](https://github.com/UTMIST/Lighthouse/blob/main/gateway/context/lighthouse.md#find-a-recording).
+Only `capture.started` carries the reference. Later receipts join by trace ID,
+even across midnight. Check for voice loss independently of save and delivery.
+Lighthouse retains raw fields for 48 hours. Recording transitions, workflow
+boundaries and positive drop reports survive for seven days from source time.
+Staging publishes hourly counts only. Unknown coverage is expected without
+independent evidence.
+
+The relay checks the environment, traffic, service, scope, receipt schema and
+source time before sending allowlisted fields. It leaves 30 seconds of margin
+at both intake clock limits. Each request carries at most 256 records and
+512 KiB. Monitor filtered counts, intake status, relay status and Collector
+export failures. On a POSIX host the standalone relay gives the entire batch
+18 seconds for delivery, including alternate addresses and response reads,
+within the Collector's 20-second request timeout.
+
+The Lighthouse copy has one consumer and an 8 MiB in-memory queue measured
+in serialized bytes. The Collector batches up to 128 records and splits at
+1 MiB before export. Neither limit bounds total process memory. The Collector
+retries ambiguous responses and HTTP 408, 429, 502, 503 or 504 with the same
+IDs for up to 60 seconds per request. The relay maps 408 to 503 for older
+Collectors and passes through numeric `Retry-After` delays. The relay ignores
+error bodies, so even a large proxy error page preserves retry behavior.
+An oversized request returns 413. An HTTP 200 intake acknowledgment larger
+than 4 KiB returns 400. Both are permanent failures. Filtered records and
+intake partial rejections count toward OTLP partial success and do not
+trigger retries.
+
+An intake 401 indicates a rejected credential, 403 a scope mismatch, 409 a
+conflicting event ID and 422 a rejected batch. Check the token, environment,
+clocks and traffic labels before resuming. The relay logs numeric statuses
+and keeps response bodies private. A permanent rejection can lose a whole
+batch. Queues can overflow and restarts can lose pending records.
+Neither a zero reported drop count nor a successful replay proves continuity.
+
+Coordinate synthetic runs with Lighthouse's cold backup schedule. Intake
+can be offline longer than the 60-second retry budget. Pause the synthetic
+driver and let the Collector queue and Lighthouse outbox drain before a
+planned stop. Resume after verifying intake and a new end-to-end receipt.
+If the retry budget was exhausted, record the affected interval as a gap.
+Replaying a local archive into Misty reports does not resend it to Lighthouse.
+
+To disable the copy, restart the Collector with only `collector.yaml`, stop
+the relay, then revoke the scoped token and stop the staging worker as described
+in the Lighthouse runbook. Confirm normal backend and archive delivery.
+
+## Staging cutover and rollback
+
+Use a private, access-controlled backend per environment. Restrict raw logs
+and traces to maintainers and expose aggregate reports separately for leads.
+Agree on retention, ingestion budget and deletion of backups before enabling
+member traffic. The local stack is for development. Revoke the Railway viewer
+token and stop its scheduled reader at cutover. Keep historical stores
+read-only and separate. Prune report databases daily with `collect.py prune`
+and rebuild snapshots. The relay rotates its raw export at 16 MiB and retains
+at most 16 backups for seven days. Configure expiry separately at the backend.
+
+First run a synthetic recording and login. Confirm the expected services, parents,
+traffic class, receipt ordering, and lack of private fields. Stop the receiver,
+repeat the exercise, then restore it. Check that application delivery still works,
+uncertain results stay unresolved, and new observations arrive after recovery.
+Disable producer export and recording instrumentation to roll back. Restoring the
+old reader also requires a producer version that emitted the historical format.
+[OTLP exporter configuration](https://opentelemetry.io/docs/specs/otel/protocol/exporter/)
+
+## Offline verification
+
+```sh
+uv sync --frozen --all-packages --all-extras
+(cd discord-bot && npm ci)
+.venv/bin/python scripts/telemetry/verify_login.py
+.venv/bin/python scripts/telemetry/verify_jobs.py
+.venv/bin/python scripts/telemetry/verify_otel.py
+.venv/bin/python scripts/telemetry/verify_otel.py --collector /path/to/otelcol-contrib
+.venv/bin/python scripts/telemetry/verify_lighthouse.py
+.venv/bin/python scripts/telemetry/verify_lighthouse.py \
+  --collector /path/to/otelcol-contrib --lighthouse ../Lighthouse
+.venv/bin/python -m unittest discover -s scripts/telemetry
+```
+
+The wire fixtures use ephemeral loopback endpoints and synthetic service data.
+The catalog job check withholds trace, log and metric replies through process
+exit. It checks the CLI status and correlates final spans with receipts.
+The optional binary check also verifies the Collector's real protobuf forwarding
+and file-export encoding. Historical JSON fixtures can still be replayed with
+`collect.py import`. The Lighthouse check rejects the first delivery with HTTP
+408 and verifies that replay preserves its identity. Without a Collector the
+test client retries after checking the relay's HTTP 503. With `--collector`,
+the Collector performs that retry and the fixture checks the primary and archive.
+
+With `--lighthouse`, Misty passes the sanitized bodies on standard input to
+`pilot/misty_ingest.py` in a trusted [Lighthouse checkout](https://github.com/UTMIST/Lighthouse).
+The script runs in an isolated interpreter and exercises the checkout's
+real intake and writer over loopback. A simulated Core
+endpoint confirms raw writes and returns an invalid HTTP 200 for timeline
+writes. The check rejects a mismatched credential scope, reopens the SQLite
+ledger, restores timeline delivery and checks first arrivals, deduplication and
+the staging worker's hourly result. It removes only the trace-linked voice
+loss, verifies that a restarted worker refuses the incomplete history, then
+restores the event and retries. The normal single-repository CI job needs
+no access to Lighthouse.
+
+To also exercise the internal Collector and native storage API, supply
+trusted local binaries matching the two repositories' pinned versions.
+
+```sh
+.venv/bin/python scripts/telemetry/verify_lighthouse.py \
+  --collector /path/to/misty/otelcol-contrib --lighthouse ../Lighthouse \
+  --native /path/to/lighthouse/otelcol-contrib /path/to/influxdb3
+```
+
+Lighthouse's `pilot/misty_native.py` replays the same sanitized relay batches
+on loopback. It starts an in-memory Core node and the Lighthouse Collector
+with a temporary configuration. It checks both outboxes with an invalid
+writer token, reopens the ledger with delivery restored, and verifies the
+failed batch's IDs and first acceptance times in both tiers before replay.
+After replay it checks deduplication, support-reference lookup and repeated
+staging rollups using SQL. All credentials and state are temporary. This test
+skips Compose, deployed network routes and MCP sign-in.
+
+### Acceptance on a disposable Lighthouse installation
+
+Use a dedicated synthetic environment and enroll the hour containing the
+first start. Verify the storage and read path separately from the loopback
+fixture above. Keep all failure injection off shared infrastructure.
+
+1. Record a synthetic interruption, followed by a confirmed save and link.
+   Save the start reference and the original Collector export for comparison.
+2. With the internal Lighthouse Collector paused, check that Misty's primary
+   backend and archive still receive new observations. Confirm pending rows
+   in the intake ledger. Restart intake with its volume attached and restore
+   the internal Collector. Check that the pending count returns to zero.
+3. Query both retained tiers through the read-only gateway. For repeated
+   deliveries verify one row per scoped event ID and the same `accepted_ns`.
+   Follow the start's trace across midnight if necessary. Check that the
+   voice-loss, save and link events are separately visible.
+4. Select the latest hourly revision after the UTC hour closes. A single
+   interrupted recording with a delivered link should contribute one observed,
+   one affected and zero unknown outcomes. Coverage still needs independent
+   evidence. Confirm the daily series is unchanged.
+5. Verify that a reader removed from the access list loses access. Exercise
+   Misty and Lighthouse in separate runtimes when testing current gateway
+   code. Their MCP libraries have independent version constraints.

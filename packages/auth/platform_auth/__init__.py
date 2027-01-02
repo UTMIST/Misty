@@ -1,7 +1,7 @@
 """Shared API-key auth for UTMIST platform services.
 
-Pure leaf: depends only on fastapi/starlette/argon2 + stdlib. Never imports
-service code. Wire it per-service via `build_auth(...)`.
+Shared leaf for auth, audit and explicit telemetry. Never imports service
+code. Wire it per-service via `build_auth(...)`.
 """
 
 from platform_auth.audit import AuditLogMiddleware
@@ -16,10 +16,11 @@ from platform_auth.models import (
     AuthedKey,
 )
 
-from platform_auth.telemetry import flush, internal_request, span, trace_headers
+from platform_auth.telemetry import flush, flush_on_exit, internal_request, span, trace_headers
 
 __all__ = [
     "flush",
+    "flush_on_exit",
     "internal_request",
     "span",
     "trace_headers",

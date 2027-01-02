@@ -5,18 +5,17 @@ The dashboard must show both the end of capture and the delivery of the requeste
 Use the same measurement rules for answers, catalog updates, and the proposed features.
 [Dashboard wireframes](OBSERVABILITY-VIEWS.md#overview) · [Implementation tickets and definitions of done](OBSERVABILITY-IMPLEMENTATION.md) · [Design issue #342](https://github.com/UTMIST/Misty/issues/342)
 
-## Distributed traces in Railway logs
+## Distributed traces and workflow receipts
 
-Keep logs in Railway for the first implementation. Emit one structured JSON line to stdout per
-observation. A maintainer can filter the environment's logs by `trace_id` to follow one attempt
-across deployments, or by component and operation to investigate the same dependency across attempts.
-Use the OpenTelemetry trace model for the shape of the data. [OpenTelemetry traces](https://opentelemetry.io/docs/concepts/signals/traces/) · [Railway logs](https://docs.railway.com/observability/logs)
+The OpenTelemetry SDKs create spans for timed operations and send correlated log
+records for lifecycle observations. A maintainer can follow one trace across
+deployments in the OTLP backend. [Collection and replay](OBSERVABILITY-COLLECTION.md)
 
 | Field | What the producer records |
 | --- | --- |
 | `trace_id`, `span_id`, `parent_span_id` | Generate a trace at a Discord command, public request, or scheduled run. Each timed operation gets its own span. Omit the parent on the root. |
 | `service`, `component`, `operation` | Name the emitting service, the component that observed the work, and a stable operation such as `catalog.search`. Use route templates for HTTP. |
-| `event_id`, `event_name`, `event_time` | Give each observation a unique ID and a UTC timestamp. A span start, a domain event such as `capture.interrupted`, and a span end are distinct observations on the same span. Preserve the event ID on redelivery. |
+| `event_id`, `event_name`, `event_time` | Give each observation a unique ID and a UTC timestamp. A span start, a domain event such as `capture.voice_lost`, and a span end are distinct observations on the same span. Preserve the event ID on redelivery. |
 | `result`, `duration_ms` | On span end, record the observed outcome and locally measured elapsed time. Use bounded reason codes for failures or interruptions. |
 
 On authenticated Misty HTTP calls, inject W3C `traceparent` from the outgoing client span.
@@ -26,6 +25,125 @@ local client spans and keep Misty context inside the platform. A retry gets a si
 the same logical operation. For a recovery job with its own root, record a span link to the
 original operation when scheduling it so later confirmation can update the original attempt.
 Trace context confers no access. [W3C Trace Context](https://www.w3.org/TR/trace-context/)
+
+The Python auth package owns the SDK providers used by its audit middleware
+and explicit service operations. The bot owns a separate set of providers and
+uses the OpenTelemetry async context manager for concurrent calls. Keeping
+providers private limits export to the approved operations and fields. HTTP
+request context in Python resolves lazily after authentication. Bind timed
+work through the shared `span` helper. Only the version 00 trace IDs and
+sampling decision cross internal HTTP boundaries, along with a separately
+attested traffic class. Baggage and vendor state stay out of the request.
+
+Both runtimes use the SDK sampler selected by `OTEL_TRACES_SAMPLER` and
+`OTEL_TRACES_SAMPLER_ARG`. The default samples roots and follows the parent
+for children. Unsampled operations keep valid IDs and still produce lifecycle
+logs. With shared and recording telemetry enabled, the bot links a recording
+root to the initiating command and creates a client span for stop. The
+recording UUID gives the SDK the same opaque trace ID after restart. Recovery
+starts a new root within that trace without inventing a parent. Recording-only
+mode sends an unsampled parent. Recording logs remain necessary to reconstruct
+an interrupted capture whose process never ended its span.
+
+Every provider uses a random `service.instance.id` and the validated Railway
+deployment identifier in `deployment.id`. The SDKs omit `service.version`
+when the software version is unavailable. For older bot deployments the
+Lighthouse mapper reads `service.version` only when `deployment.id` is absent.
+
+## Why Lighthouse receives a separate log stream
+
+The staging question is whether a recording lost voice even when Discord
+delivered its link. A delivery span alone cannot answer that question. The
+capture and recovery workers can run in different processes and on different
+days. Each reports what it observed, and the recording trace connects them.
+
+```text
+Misty SDKs ── OTLP/HTTP protobuf ──► Misty Collector
+                                       ├── logs, spans, metrics ──► primary backend
+                                       ├── original logs ─────────► private archive
+                                       └── queued log copy ───────► loopback relay
+                                                                      │
+                                                  synthetic JSON logs │ bearer
+                                                                      ▼
+                                        Lighthouse intake ──► SQLite outbox
+                                                               │
+                                        Lighthouse Collector ◄─┘
+                                                 │
+                                           typed writer ──► InfluxDB Core
+                                                               ├── hourly worker
+                                                               └── read proxy ◄── MCP
+```
+
+| Decision | Reason and cost |
+| --- | --- |
+| Fan out at the Misty Collector | The SDKs already batch off the request and audio paths. One additional log pipeline keeps the Lighthouse token out of each service and preserves the existing trace backend and replay format. A separate bounded queue absorbs short outages. The pipelines still share receiver capacity, CPU and memory. |
+| Keep a small relay on loopback | Changing the encoding to JSON alone would leave service identity on the resource and omit the recording event ID and dated reference. The [projection](../scripts/telemetry/lighthouse.py) reuses Misty's receipt validation, derives those fields and removes everything outside the intake contract. The cost is one extra supervised process with access to the original logs. |
+| Reserve identity before writing either tier | A failure can occur after one write. Lighthouse reserves the scoped event ID, content digest and first arrival together in SQLite. A retry resumes pending writes and preserves the correction deadline. Its internal Collector waits for the typed writer so the outbox can clear each tier only after storage confirms it. |
+| Separate ingestion from reading | A producer token selects one producer and environment. Intake checks that the token matches Misty and the relay's declared environment. MCP readers use Sign in with Misty, Lighthouse's allowlist and a restricted Core proxy. The read proxy can see every installed scope and the outbox drain spans the installation. Staging therefore needs independent storage, credentials and processes. |
+
+Shared workflow receipts carry their own IDs. For recording markers the relay
+hashes the canonical receipt with the same rules as archive replay. Retries must
+preserve the original timestamp and fields. A support reference identifies a
+recording, while an event ID identifies one observation. A new attempt gets a
+fresh recording UUID. Only the start supplies the UTC date and deployment
+for the cohort. The bot can reproduce the reference after restart without
+exporting the UUID. Equal timestamps do not establish event order.
+
+The [voice-loss metric](https://github.com/UTMIST/Lighthouse/blob/main/rollups/definitions/misty.voice_loss.v1.txt)
+counts observed starts. Explicit loss wins over a later drain or successful
+delivery. With neither loss nor drain, capture is unknown. A missing start
+can leave useful incident evidence but cannot supply a denominator. The
+seven-day timeline keeps recording markers and reported drops through the
+six-day correction period after the start hour ends. Hourly revisions can
+change during that period. Staging never contributes to permanent daily counts.
+
+### Measuring receipt loss
+
+The Python receipt logger keeps the SDK default of 128 attributes per record.
+The receipt contract limits the allowed fields and their values. This private
+logger ignores `OTEL_ATTRIBUTE_COUNT_LIMIT`, `OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT`,
+`OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` and `OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT`.
+A low count can remove the traffic label before queue accounting or discard
+child receipts with extra fields. Shortened identifiers break correlation and
+archive replay. Other loggers and spans retain their own limits.
+
+Each producer reserves space in its SDK log queue before admission. A full
+queue rejects new receipts and preserves the older ones. Dequeuing releases
+space immediately, even if the exporter stalls. The next admitted receipt
+for the same service instance and traffic class carries the number of local
+rejections since the previous admission in `dropped_before`. Export retries
+reuse the original fields. A positive count identifies a gap in that source.
+It cannot identify a particular recording or the exact time of the loss.
+
+Trace spans use a separate queue. When `OTEL_BSP_MAX_QUEUE_SIZE` is smaller
+than 512, both runtimes shrink the default trace batch to fit. If you set
+`OTEL_BSP_MAX_EXPORT_BATCH_SIZE` explicitly, keep it within queue capacity.
+The Python SDK rejects an inconsistent pair during provider setup.
+
+Python receipts use 2,048 queue slots and batches of 512 by default. Invalid or blank
+`OTEL_BLRP_MAX_QUEUE_SIZE` and `OTEL_BLRP_MAX_EXPORT_BATCH_SIZE` values use
+these defaults. The batch size cannot exceed the queue capacity. The bot uses
+the same default sizes. Its SDK log export deadline defaults to 10 seconds and
+is capped at 20 seconds, including when the OTLP timeout variables are set.
+The bot counts a missing callback after 25 seconds as unconfirmed and lets
+the next batch run before the SDK processor's 30-second deadline.
+
+When logs and metrics are both configured, inspect the following instruments
+by service instance and `traffic`. Counters restart with the process.
+
+| Instrument | Meaning |
+| --- | --- |
+| `misty.receipt.offered` | Receipts with a recognized traffic class presented to the processor |
+| `misty.receipt.dropped` | Local rejections, including queue overflow |
+| `misty.receipt.pending` | Gauge of admitted receipts still queued or awaiting an export result |
+| `misty.receipt.unconfirmed` | Receipts in batches whose exporter returned failure or raised after retries |
+
+An unconfirmed batch may already have reached the receiver. It contributes
+no additional `dropped_before` count. A successful SDK export can precede
+durable storage. A crash, shutdown deadline or lost carrier can erase the final
+loss report and metrics. Missing or zero counts cannot establish coverage.
+Treat coverage as unknown without independent producer and pipeline evidence.
+See the [trial and rollback procedure](OBSERVABILITY-COLLECTION.md#synthetic-lighthouse-export).
 
 ## State inferred from component events
 
@@ -116,12 +234,10 @@ For cost per completion, use the same group of attempts for the cost and the cou
 Divide their known provider cost, including retry costs, by their confirmed completions.
 Show usage coverage with the result. Leave the result blank when the group has no confirmed completions.
 
-Start the staging trial with a synthetic recording. From its Railway records, reconstruct the
+Start the staging trial with a synthetic recording. From its OTLP records, reconstruct the
 call tree and the capture, save, and delivery outcomes. Replay the records out of order with a
 duplicate delivery acknowledgment and verify the same state and counts. Repeat with the
-acknowledgment missing and a bot restart to verify unknown delivery. A future migration can
-map the same records to an OpenTelemetry exporter or another log store. Use this replay to
-check the new destination against Railway before switching readers.
+acknowledgment missing and a bot restart to verify unknown delivery.
 
 Test the overview with a lead and the timeline with a maintainer.
 Keep the existing runner alerts. Readiness polling has a separate approval process.

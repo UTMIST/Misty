@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
+import { instruments } from '../src/otel.js';
 import { createTelemetry } from '../src/telemetry.js';
 import { createMeetingRecordClient } from '../src/clients/meetingRecordClient.js';
 import { createMeetingClient } from '../src/meeting/meetingClient.js';
@@ -10,7 +12,12 @@ import { createStopTracer, isRecordingEvent } from '../src/meeting/stopTrace.js'
 test('a synthetic recording preserves its class and trace through detached stop, failed acknowledgement and restarted delivery', async (t) => {
   // Shared HTTP spans run on a member-default bot. Only this originating
   // trusted command context is synthetic; none is active during stop or poll.
-  const config = { TELEMETRY_ENABLED: 'true', TELEMETRY_ENV: 'local', TELEMETRY_TRAFFIC: 'member' };
+  const config = {
+    TELEMETRY_ENABLED: 'true',
+    TELEMETRY_ENV: 'local',
+    TELEMETRY_TRAFFIC: 'member',
+    RECORDING_TRACE_ENABLED: 'true',
+  };
   const prior = Object.fromEntries(Object.keys(config).map((key) => [key, process.env[key]]));
   Object.assign(process.env, config);
   t.after(() => {
@@ -20,6 +27,14 @@ test('a synthetic recording preserves its class and trace through detached stop,
     }
   });
   const rows = [];
+  const native = [];
+  const { tracer } = instruments(process.env);
+  const startSpan = tracer.startSpan.bind(tracer);
+  t.mock.method(tracer, 'startSpan', (...args) => {
+    const span = startSpan(...args);
+    native.push(span);
+    return span;
+  });
   const write = (line, done) => {
     rows.push(JSON.parse(line));
     done();
@@ -127,8 +142,24 @@ test('a synthetic recording preserves its class and trace through detached stop,
   assert.equal(new Set(wire.map((r) => r.parent)).size, wire.length);
   assert.ok(!JSON.stringify(marks).includes('private-'));
   assert.ok(!JSON.stringify(marks).includes(id));
+  // A diagnostic backend can now resolve the real parent of /stop, and
+  // recovery can reuse the trace ID without fabricating a parent span.
+  const recording = native.find((span) => span.name === 'recording');
+  const stop = native.find((span) => span.name === 'recording.stop');
+  const retry = native.find((span) => span.name === 'recording.delivery');
+  assert.equal(recording.spanContext().traceId, root.trace_id);
+  assert.equal(recording.spanContext().spanId, root.span_id);
+  assert.equal(recording.links[0].context.traceId, native[0].spanContext().traceId);
+  assert.equal(stop.parentSpanContext.spanId, root.span_id);
+  assert.equal(stop.spanContext().spanId, wire[0].parent.split('-')[2]);
+  assert.equal(retry.parentSpanContext, undefined);
+  assert.equal(retry.spanContext().traceId, root.trace_id);
+  assert.ok(native.every((span) => span.ended));
+  assert.ok(recording.events.some((event) => event.name === 'capture.started'));
+  assert.ok(retry.events.some((event) => event.name === 'link.posted'));
   const member = beginTrace('member-fixture');
   traceMeetingDelivery(member, { status: 'posted' });
+  member.end();
   assert.equal(rows.at(-1).traffic, 'member');
 });
 
@@ -147,7 +178,137 @@ test('existing recording marks without a class remain valid; arbitrary classes a
   assert.equal(isRecordingEvent({ ...old, traffic: 'private-member-id' }), false);
 });
 
-test('recording-only tracing keeps the private parent; classless recovery falls back to its source', async (t) => {
+test('failed starts and lost stop responses close their native recording spans', async (t) => {
+  const config = {
+    TELEMETRY_ENV: 'local',
+    TELEMETRY_ENABLED: 'true',
+    RECORDING_TRACE_ENABLED: 'true',
+  };
+  const { tracer } = instruments(config);
+  const startSpan = tracer.startSpan.bind(tracer);
+  const spans = [];
+  t.mock.method(tracer, 'startSpan', (...args) => {
+    const span = startSpan(...args);
+    spans.push(span);
+    return span;
+  });
+  const beginTrace = createStopTracer({ config });
+  const meeting = createMeetingClient({
+    baseUrl: 'http://private-meeting',
+    apiKey: 'private-key',
+    beginTrace,
+    fetchImpl: async () => ({ ok: false, status: 503 }),
+  });
+  const surface = createMeetingSurface({
+    beginTrace,
+    meetingClient: { ...meeting, openStream: () => ({ endAudio() {}, close() {} }) },
+    makeRecorder: () => ({ start: async () => {}, stop: async () => {} }),
+  });
+  surface.noteStartRejected();
+  await createMeetingSurface({ beginTrace }).start({});
+  const request = {
+    guildId: '1',
+    voiceChannel: { id: '2' },
+    textChannel: { id: '3' },
+    save: false,
+  };
+  assert.equal((await surface.start(request)).status, 'recording');
+  assert.equal((await surface.stop('1')).status, 'error');
+  assert.deepEqual(
+    spans.map((span) => span.name),
+    ['recording', 'recording', 'recording', 'recording.stop'],
+  );
+  assert.ok(spans.every((span) => span.ended));
+  assert.ok(spans.at(-1).events.some(({ name }) => name === 'stop.error'));
+});
+
+test('mixed recovery isolates unknown origins even on a synthetic worker', async () => {
+  const rows = [];
+  const beginTrace = createStopTracer({
+    config: {
+      RECORDING_TRACE_ENABLED: 'true',
+      TELEMETRY_ENV: 'staging',
+      TELEMETRY_TRAFFIC: 'synthetic',
+      OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: 'http://localhost:4318/v1/logs',
+    },
+    write: (line) => rows.push(JSON.parse(line)),
+  });
+  const retry = randomUUID();
+  const lateRetry = randomUUID();
+  const memberRetry = randomUUID();
+  const active = randomUUID();
+  const listed = [
+    { meeting_id: randomUUID(), delivery_traffic: 'synthetic' },
+    { meeting_id: randomUUID() },
+    { meeting_id: memberRetry, delivery_traffic: 'member' },
+    { meeting_id: randomUUID(), delivery_traffic: 'invalid' },
+    { meeting_id: retry },
+    { meeting_id: active },
+    { meeting_id: lateRetry },
+  ];
+  const started_at = '2026-10-22T23:59:59.999Z';
+  const refs = new Map();
+  let saved = false;
+  const delivery = createMeetingDelivery({
+    beginTrace,
+    records: {
+      async list(status) {
+        if (status !== 'pending') return [];
+        // Immediate lookups can finish after the poll starts but before the
+        // catalog replies. Only a valid catalog class overrides a local retry.
+        for (const id of [lateRetry, memberRetry]) {
+          await delivery.deliver(id, beginTrace(id));
+        }
+        saved = true;
+        return listed;
+      },
+      get: async (meeting_id) => ({
+        meeting_id,
+        started_at,
+        persistence_status: saved || meeting_id === active ? 'saved' : 'pending',
+        delivery_status: 'pending',
+      }),
+      update: async () => true,
+    },
+    post: async (record, _onAck, ref) => {
+      refs.set(record.meeting_id, ref);
+      if (record.meeting_id === active) await new Promise(setImmediate);
+      return 'receipt';
+    },
+  });
+  // A classless list can still recover a known in-process attempt.
+  const original = beginTrace(retry);
+  assert.equal(original.traffic, 'synthetic');
+  await delivery.deliver(retry, original);
+  // A poll that joins an immediate send must leave its active member trace intact.
+  const member = beginTrace(active, 'member');
+  const send = delivery
+    .deliver(active, member)
+    .then((result) => traceMeetingDelivery(member, result));
+  await Promise.all([send, delivery.poll()]);
+  assert.equal(refs.size, listed.length);
+  const expected = [
+    'synthetic',
+    'background',
+    'member',
+    'background',
+    'synthetic',
+    'member',
+    'synthetic',
+  ];
+  for (const [i, { meeting_id }] of listed.entries()) {
+    const traceId = beginTrace(meeting_id).traceparent.split('-')[1];
+    const marks = rows.filter((row) => row.trace_id === traceId);
+    assert.equal(marks.filter((row) => row.event_name === 'link.posted').length, 1);
+    assert.deepEqual([...new Set(marks.map((row) => row.traffic))], [expected[i]]);
+    assert.equal(
+      refs.get(meeting_id),
+      expected[i] === 'synthetic' ? '2026-10-22-' + traceId.slice(-16) : undefined,
+    );
+  }
+});
+
+test('recording-only tracing keeps the private parent; classless recovery is background', async (t) => {
   const keys = ['TELEMETRY_ENABLED', 'TELEMETRY_TRAFFIC'];
   const prior = keys.map((key) => process.env[key]);
   t.after(() =>
@@ -201,7 +362,7 @@ test('recording-only tracing keeps the private parent; classless recovery falls 
   }).poll();
   assert.deepEqual(options, [true, true]);
   assert.equal(headers[1].traceparent.split('-')[1], original.traceparent.split('-')[1]);
-  assert.equal(headers[1]['x-misty-traffic'], 'member');
+  assert.equal(headers[1]['x-misty-traffic'], 'background');
   await createMeetingDelivery({
     records,
     post: async () => {

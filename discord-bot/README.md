@@ -413,7 +413,7 @@ parallel to team-tracking's scoped-key auth.
 
 | Configuration | Default | Meaning |
 | --- | --- | --- |
-| `RECORDING_TRACE_ENABLED` | `false` | Enable restricted recording diagnostics on the bot. Filter Railway logs in one environment by `trace_id` to join bot stop events to the meeting request. |
+| `RECORDING_TRACE_ENABLED` | `false` | Enable restricted recording diagnostics on the bot. Filter OTLP receipts by environment and trace ID. Dedicated synthetic runs can display a [recording support reference](docs/meeting-delivery.md#investigate-one-recording). |
 | `HELPER_TOOLS_ENABLED` | `false` | Literal `true` enables authorized document retrieval and command tools for Discord mentions and DMs |
 
 Enable only after retrieval and the destination's channel configuration are
@@ -833,5 +833,10 @@ through the normal deployment step after rollout. This command is deliberately
 not a helper/model tool. See [OAuth operations](../services/connectors/docs/GITHUB-LINKING.md)
 for scopes, callback/volume setup and recovery. No private repository Q&A is added.
 
-The shared telemetry pilot is opt-in through process environment variables.
+Set `TELEMETRY_ENABLED=true`, select `TELEMETRY_ENV`, and supply
+`OTEL_EXPORTER_OTLP_ENDPOINT` to export workflow telemetry.
+For trace spans, the bot accepts positive integer overrides for
+`OTEL_BSP_MAX_QUEUE_SIZE` (default 2,048) and `OTEL_BSP_MAX_EXPORT_BATCH_SIZE`
+(default 512). Invalid sizes use the defaults. Batches cannot exceed queue
+capacity. These settings leave the receipt log queue unchanged.
 [Producer settings and collection runbook](../docs/OBSERVABILITY-COLLECTION.md)
