@@ -230,6 +230,8 @@ uv sync --frozen --all-packages --all-extras
 ```
 
 The wire fixtures use ephemeral loopback endpoints and synthetic service data.
+The catalog job check withholds trace, log and metric replies through process
+exit. It checks the CLI status and correlates final spans with receipts.
 The optional binary check also verifies the Collector's real protobuf forwarding
 and file-export encoding. Historical JSON fixtures can still be replayed with
 `collect.py import`. The Lighthouse check rejects the first delivery with HTTP

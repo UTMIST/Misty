@@ -1,4 +1,4 @@
-"""Verify catalog CLI exit and final observations while a signal reply is withheld."""
+"""Verify catalog CLI exit and final observations with all OTLP replies withheld."""
 
 import json
 import os
@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def verify(module, args, operation):
     gate = Event()
-    with TemporaryDirectory() as cwd, receive(hold_metric_ack=gate) as sink:
+    with TemporaryDirectory() as cwd, receive(hold_all_acks=gate) as sink:
         url, logs, spans, _, metrics = sink
         env = {
             "PATH": os.environ["PATH"],
@@ -52,6 +52,8 @@ def verify(module, args, operation):
                 ):
                     time.sleep(0.01)
                 assert metrics, f"{module} did not reach its final metrics export"
+                # Include interpreter teardown. A provider-owned atexit hook
+                # can block after the application flush has already returned.
                 try:
                     process.wait(timeout=2)
                 except subprocess.TimeoutExpired:

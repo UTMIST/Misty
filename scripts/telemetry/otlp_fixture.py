@@ -14,7 +14,7 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
 
 
 @contextmanager
-def receive(*, hold_metric_ack=None):
+def receive(*, hold_metric_ack=None, hold_all_acks=None):
     receipts = []
     spans = []
     batches = []
@@ -59,6 +59,8 @@ def receive(*, hold_metric_ack=None):
             else:
                 self.send_error(404)
                 return
+            if hold_all_acks is not None:
+                hold_all_acks.wait(15)
             self.send_response(200)
             self.send_header("Content-Type", "application/x-protobuf")
             self.end_headers()
@@ -80,6 +82,8 @@ def receive(*, hold_metric_ack=None):
         finally:
             if hold_metric_ack is not None:
                 hold_metric_ack.set()
+            if hold_all_acks is not None:
+                hold_all_acks.set()
             server.shutdown()
             thread.join()
 
