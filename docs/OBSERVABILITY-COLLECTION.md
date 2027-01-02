@@ -80,8 +80,10 @@ otelcol-contrib --config observability/collector.yaml
 Point the **producers** at port 4319 when using the relay. The relay forwards
 to port 4318. Copy a completed export or use a rotated JSONL file. Import each
 retained file into a fresh environment-specific database. Replaying the same file
-is idempotent. An incomplete final line or conflicting receipt identity rolls
-back that file. Receipts arriving late can revise an older cohort.
+is idempotent. The importer rolls back the file on an incomplete final line,
+conflicting receipt identity, reported attribute loss or a mismatch between
+the receipt timestamp and the OTLP event time. The Collector can observe
+the event later. Receipts arriving late can revise an older cohort.
 
 ```sh
 uv run --frozen --package platform-auth python scripts/telemetry/import_otlp.py \

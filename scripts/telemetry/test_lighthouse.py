@@ -1,8 +1,11 @@
 """Offline checks for the synthetic Lighthouse projection."""
 
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -10,9 +13,11 @@ from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
     ExportLogsServiceRequest,
 )
 
+from import_otlp import replay
 from lighthouse import project
+from otlp_fixture import collector_json
 from recording_fixture import examples
-from store import LEGACY, iso, utc
+from store import LEGACY, connect, iso, utc
 
 NOW = datetime(2026, 1, 12, 0, 1, tzinfo=timezone.utc)
 VERSION = "12345678-abcd-abcd-abcd-000000000001"
@@ -65,6 +70,41 @@ def fields(log):
 
 
 class LighthouseTest(unittest.TestCase):
+    def test_archive_rolls_back_incomplete_or_mistimed_lighthouse_evidence(self):
+        valid = ExportLogsServiceRequest()
+        first = add(valid, START)
+        first.observed_time_unix_nano = first.time_unix_nano + 100
+        prefix = collector_json(valid) + "\n"
+        with (
+            TemporaryDirectory() as folder,
+            closing(connect(Path(folder) / "report.sqlite", "local")) as db,
+        ):
+            archive = Path(folder) / "receipts.jsonl"
+            for damage in ("time", "record", "scope", "resource"):
+                batch = ExportLogsServiceRequest()
+                record = add(batch, dict(START, trace_id="f" * 32))
+                group = batch.resource_logs[0]
+                if damage == "time":
+                    record.time_unix_nano += 1
+                else:
+                    target = {
+                        "resource": group.resource,
+                        "scope": group.scope_logs[0].scope,
+                        "record": record,
+                    }[damage]
+                    target.dropped_attributes_count = 1
+                with self.subTest(damage=damage):
+                    self.assertEqual(project(batch, "local", NOW), ([], 1))
+                    archive.write_text(prefix + collector_json(batch) + "\n")
+                    with self.assertRaises(ValueError):
+                        replay(db, archive, "local", NOW)
+                    self.assertEqual(
+                        db.execute("SELECT count(*) FROM events").fetchone(), (0,)
+                    )
+            archive.write_text(prefix)
+            self.assertEqual(replay(db, archive, "local", NOW), {"added": 1})
+            self.assertEqual(replay(db, archive, "local", NOW), {"duplicate": 1})
+
     def test_deployment_id_takes_precedence_without_changing_replay_identity(self):
         historical = ExportLogsServiceRequest()
         add(historical, START)

@@ -1,18 +1,17 @@
 """Project synthetic Misty OTLP receipts into Lighthouse's JSON logs contract."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 import hashlib
 import json
 import re
 
-from import_otlp import attributes, receipt
-from store import LEGACY, SERVICES, UUID, utc, validate
+from import_otlp import attributes, receipt, receipt_time
+from store import LEGACY, SERVICES, UUID, validate
 
 MAX_RECORDS = 256
 MAX_BYTES = 512 * 1024
 PREFIX = b'{"resourceLogs":[{"scopeLogs":[{"logRecords":['
 SUFFIX = b"]}]}]}"
-EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 # Intake checks its own clock again at ledger reservation. Leave room for
 # transmission and clock skew so one expiring row does not reject its neighbors.
 CLOCK_MARGIN = timedelta(seconds=30)
@@ -44,15 +43,13 @@ def _source(resource, environment):
 
 
 def _project(record, source, environment, now):
-    if record.dropped_attributes_count:
-        return None
     service = source["service.name"]
     row = receipt(record)
     if row.get("traffic") != "synthetic" or not validate(row, service, environment):
         return None
 
     name = row["event_name"]
-    when = utc(row["ts"])
+    when = receipt_time(record, row)
     # Drop reports must survive until coverage finalization, even if the
     # original workflow mark would ordinarily expire with the raw tier.
     timeline = (
@@ -65,10 +62,6 @@ def _project(record, source, environment, now):
         < timedelta(days=7 if timeline else 2) - CLOCK_MARGIN
     ):
         return None
-    nanos = ((when - EPOCH) // timedelta(microseconds=1)) * 1000
-    if record.time_unix_nano != nanos:
-        return None
-
     if row["schema"] == LEGACY:
         # Same identity as store.insert, independent of arrival time and batch.
         payload = json.dumps(
@@ -106,7 +99,7 @@ def _project(record, source, environment, now):
         if key in row:
             fields[key] = row[key]
     log = {
-        "timeUnixNano": str(nanos),
+        "timeUnixNano": str(record.time_unix_nano),
         "traceId": row["trace_id"],
         "spanId": row["span_id"],
         "attributes": [

@@ -25,6 +25,8 @@ from store import (
     validate,
 )
 
+EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
 
 def attributes(items):
     values = {}
@@ -37,6 +39,8 @@ def attributes(items):
 
 
 def receipt(record):
+    if record.dropped_attributes_count:
+        raise ValueError("incomplete receipt attributes")
     row = attributes(record.attributes)
     if {"trace_id", "span_id", "measures"} & row.keys():
         raise ValueError("duplicated OTLP identity or measures")
@@ -53,6 +57,15 @@ def receipt(record):
     ):
         raise ValueError("conflicting observation")
     return row
+
+
+def receipt_time(record, row):
+    # The SDK timestamp and workflow clock identify the same observation.
+    # observed_time_unix_nano can legitimately reflect a later collection.
+    when = utc(row["ts"])
+    if record.time_unix_nano != ((when - EPOCH) // timedelta(microseconds=1)) * 1000:
+        raise ValueError("conflicting receipt time")
+    return when
 
 
 def replay(db, path, environment, now):
@@ -90,13 +103,16 @@ def replay(db, path, environment, now):
                 )
                 service = res.get("service.name")
                 if (
-                    service not in SERVICES
+                    group.resource.dropped_attributes_count
+                    or service not in SERVICES
                     or res.get("deployment.environment.name") != environment
                 ):
                     raise ValueError("unexpected OTLP source")
                 for scope in group.scope_logs:
                     if scope.scope.name != "misty":
                         continue
+                    if scope.scope.dropped_attributes_count:
+                        raise ValueError("incomplete receipt scope")
                     for record in scope.log_records:
                         row = receipt(record)
                         if (
@@ -104,7 +120,7 @@ def replay(db, path, environment, now):
                             or "traffic" not in row
                         ):
                             raise ValueError("invalid Misty receipt")
-                        when = utc(row["ts"])
+                        when = receipt_time(record, row)
                         if when > now + timedelta(seconds=60):
                             raise ValueError("receipt clock ahead of reader")
                         if when < floor:
