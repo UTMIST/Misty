@@ -106,6 +106,19 @@ def test_low_sdk_counts_preserve_related_receipts(monkeypatch, receipt_sdk, vari
         assert rows[2].attributes[f"misty.measure.{name}"] == 1
 
 
+@pytest.mark.parametrize("capacity", ["1", "32", "511", "512"])
+def test_small_trace_queue_still_exports_receipts(monkeypatch, receipt_sdk, capacity):
+    logs, spans = receipt_sdk
+    monkeypatch.setenv("OTEL_BSP_MAX_QUEUE_SIZE", capacity)
+    monkeypatch.delenv("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", raising=False)
+    with t.span("login.start", service="gateway") as call:
+        assert call.traceparent
+    assert t.flush(2)
+    (span,) = spans.get_finished_spans()
+    start, end = logs.get_finished_logs()
+    assert start.log_record.span_id == end.log_record.span_id == span.context.span_id
+
+
 @pytest.mark.parametrize("failure", ["process", "memory_info"])
 def test_rss_probe_failure_is_local_to_one_collection(monkeypatch, receipt_sdk, failure):
     from platform_auth import otel

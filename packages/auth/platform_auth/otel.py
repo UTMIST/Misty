@@ -115,6 +115,18 @@ def _memory_usage(_):
     return (Observation(rss),)
 
 
+def _span_batch_size():
+    # The SDK rejects its default batch of 512 when only the queue was
+    # configured smaller. Leave explicitly configured pairs to SDK validation.
+    if os.getenv("OTEL_BSP_MAX_EXPORT_BATCH_SIZE"):
+        return None
+    try:
+        capacity = int(os.getenv("OTEL_BSP_MAX_QUEUE_SIZE", ""))
+    except ValueError:
+        return None
+    return capacity if 0 < capacity < 512 else None
+
+
 @lru_cache
 def _providers_for(service, environment, traces, logs, metrics):
     resource = Resource(
@@ -135,7 +147,9 @@ def _providers_for(service, environment, traces, logs, metrics):
             )
             setup.callback(provider.shutdown)
             if traces:
-                provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
+                provider.add_span_processor(
+                    BatchSpanProcessor(OTLPSpanExporter(), max_export_batch_size=_span_batch_size())
+                )
             # The receipt contract bounds its fields and values. Keep the SDK's
             # default count so a lower ambient limit cannot remove traffic before
             # queue accounting or drop a child receipt with extra fields.

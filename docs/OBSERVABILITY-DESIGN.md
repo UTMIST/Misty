@@ -115,7 +115,12 @@ rejections since the previous admission in `dropped_before`. Export retries
 reuse the original fields. A positive count identifies a gap in that source.
 It cannot identify a particular recording or the exact time of the loss.
 
-Python uses 2,048 queue slots and batches of 512 by default. Invalid or blank
+Trace spans use a separate queue. When `OTEL_BSP_MAX_QUEUE_SIZE` is smaller
+than 512, both runtimes shrink the default trace batch to fit. If you set
+`OTEL_BSP_MAX_EXPORT_BATCH_SIZE` explicitly, keep it within queue capacity.
+The Python SDK rejects an inconsistent pair during provider setup.
+
+Python receipts use 2,048 queue slots and batches of 512 by default. Invalid or blank
 `OTEL_BLRP_MAX_QUEUE_SIZE` and `OTEL_BLRP_MAX_EXPORT_BATCH_SIZE` values use
 these defaults. The batch size cannot exceed the queue capacity. The bot uses
 the same default sizes. Its SDK log export deadline defaults to 10 seconds and
