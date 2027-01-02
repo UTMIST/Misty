@@ -234,14 +234,17 @@ test('mixed recovery isolates unknown origins even on a synthetic worker', async
     write: (line) => rows.push(JSON.parse(line)),
   });
   const retry = randomUUID();
+  const lateRetry = randomUUID();
+  const memberRetry = randomUUID();
   const active = randomUUID();
   const listed = [
     { meeting_id: randomUUID(), delivery_traffic: 'synthetic' },
     { meeting_id: randomUUID() },
-    { meeting_id: randomUUID(), delivery_traffic: 'member' },
+    { meeting_id: memberRetry, delivery_traffic: 'member' },
     { meeting_id: randomUUID(), delivery_traffic: 'invalid' },
     { meeting_id: retry },
     { meeting_id: active },
+    { meeting_id: lateRetry },
   ];
   const started_at = '2026-10-22T23:59:59.999Z';
   const refs = new Map();
@@ -249,11 +252,20 @@ test('mixed recovery isolates unknown origins even on a synthetic worker', async
   const delivery = createMeetingDelivery({
     beginTrace,
     records: {
-      list: async (status) => (status === 'pending' ? listed : []),
+      async list(status) {
+        if (status !== 'pending') return [];
+        // Immediate lookups can finish after the poll starts but before the
+        // catalog replies. Only a valid catalog class overrides a local retry.
+        for (const id of [lateRetry, memberRetry]) {
+          await delivery.deliver(id, beginTrace(id));
+        }
+        saved = true;
+        return listed;
+      },
       get: async (meeting_id) => ({
         meeting_id,
         started_at,
-        persistence_status: saved ? 'saved' : 'pending',
+        persistence_status: saved || meeting_id === active ? 'saved' : 'pending',
         delivery_status: 'pending',
       }),
       update: async () => true,
@@ -268,7 +280,6 @@ test('mixed recovery isolates unknown origins even on a synthetic worker', async
   const original = beginTrace(retry);
   assert.equal(original.traffic, 'synthetic');
   await delivery.deliver(retry, original);
-  saved = true;
   // A poll that joins an immediate send must leave its active member trace intact.
   const member = beginTrace(active, 'member');
   const send = delivery
@@ -276,12 +287,20 @@ test('mixed recovery isolates unknown origins even on a synthetic worker', async
     .then((result) => traceMeetingDelivery(member, result));
   await Promise.all([send, delivery.poll()]);
   assert.equal(refs.size, listed.length);
-  const expected = ['synthetic', 'background', 'member', 'background', 'synthetic', 'member'];
+  const expected = [
+    'synthetic',
+    'background',
+    'member',
+    'background',
+    'synthetic',
+    'member',
+    'synthetic',
+  ];
   for (const [i, { meeting_id }] of listed.entries()) {
     const traceId = beginTrace(meeting_id).traceparent.split('-')[1];
     const marks = rows.filter((row) => row.trace_id === traceId);
     assert.equal(marks.filter((row) => row.event_name === 'link.posted').length, 1);
-    assert.ok(marks.every((row) => row.traffic === expected[i]));
+    assert.deepEqual([...new Set(marks.map((row) => row.traffic))], [expected[i]]);
     assert.equal(
       refs.get(meeting_id),
       expected[i] === 'synthetic' ? '2026-10-22-' + traceId.slice(-16) : undefined,

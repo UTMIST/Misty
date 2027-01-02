@@ -139,7 +139,8 @@ export function createMeetingDelivery({ records, post, beginTrace }) {
     polling = (async () => {
       // Failed deliveries must remain eligible alongside newly saved records.
       // Include known unfinished saves, which are absent from the saved-only lists.
-      const pending = new Map(awaitingRecovery);
+      const pending = new Set(awaitingRecovery.keys());
+      const catalogTraffic = new Map();
       let listed = true;
       for (const status of ['pending', 'failed']) {
         try {
@@ -150,27 +151,26 @@ export function createMeetingDelivery({ records, post, beginTrace }) {
               listed = false;
               continue;
             }
-            pending.set(
-              record.meeting_id,
-              trafficClasses.has(record.delivery_traffic)
-                ? record.delivery_traffic
-                : pending.get(record.meeting_id),
-            );
+            pending.add(record.meeting_id);
+            if (trafficClasses.has(record.delivery_traffic)) {
+              catalogTraffic.set(record.meeting_id, record.delivery_traffic);
+            }
           }
         } catch {
           listed = false;
           console.warn('meeting delivery poll failed');
         }
       }
-      for (const [meetingId, traffic] of pending) {
+      for (const meetingId of pending) {
         // An immediate send already owns its trace and reports its outcome.
         const active = inFlight.get(meetingId);
         if (active) {
           await active;
           continue;
         }
-        // A poll can mix recordings from different sources. Never inherit the
-        // worker's traffic class for an unknown or expired recording origin.
+        // An immediate attempt can queue a retry while this poll awaits the
+        // catalog or another delivery. Read its class only when we need it.
+        const traffic = catalogTraffic.get(meetingId) ?? awaitingRecovery.get(meetingId);
         const trace = beginTrace?.(meetingId, trafficClasses.has(traffic) ? traffic : 'background');
         try {
           const result = await deliver(meetingId, trace);
