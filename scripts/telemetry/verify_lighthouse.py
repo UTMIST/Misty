@@ -142,9 +142,13 @@ def verify(collector, lighthouse, native=None):
             assert 0 < len(logs) <= 256
             if not failures:
                 failures.append(body)
+                # A proxy can return an error page larger than an OTLP ACK.
+                page = b"<html>" + b" " * 4096 + b"</html>"
                 self.send_response(408)
-                self.send_header("Content-Length", "0")
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(page)))
                 self.end_headers()
+                self.wfile.write(page)
                 return
             bodies.append(body)
             records.extend(logs)

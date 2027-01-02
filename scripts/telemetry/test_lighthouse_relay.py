@@ -197,6 +197,29 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(forward(destination(URL), TOKEN, BODY, "local"), Delivery(503))
 
     @patch("lighthouse_relay.HTTPSConnection")
+    def test_proxy_error_page_size_cannot_override_retry_status(self, connection):
+        response = connection.return_value.getresponse.return_value
+        for status, expected in (
+            (408, 503),
+            (429, 429),
+            (502, 502),
+            (503, 503),
+            (504, 504),
+        ):
+            response.status = status
+            for length in (None, MAX_ACK, MAX_ACK + 1):
+                with self.subTest(status=status, length=length):
+                    response.length = length
+                    headers = {"Retry-After": "17"}
+                    if length is not None:
+                        headers["Content-Length"] = str(length)
+                    set_headers(response, "text/html", **headers)
+                    with redirect_stderr(StringIO()):
+                        result = forward(destination(URL), TOKEN, BODY, "staging")
+                    self.assertEqual(result, Delivery(expected, retry_after="17"))
+        response.read.assert_not_called()
+
+    @patch("lighthouse_relay.HTTPSConnection")
     def test_retry_hints_partial_success_and_ack_media(self, connection):
         response = connection.return_value.getresponse.return_value
         response.status = 429

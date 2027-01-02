@@ -85,6 +85,11 @@ def delivery_budget():
 
 
 def acknowledgement(reply, body):
+    # Bound successful OTLP acknowledgements only. Error pages are never read
+    # and their size must not turn a temporary outage into a permanent loss.
+    size = reply.length
+    if size is not None and size > MAX_ACK:
+        return Delivery(400)
     # A proxy's generic 200 page cannot confirm storage. Only consume a small,
     # uncompressed OTLP/JSON response, with exactly one media type.
     if (
@@ -93,7 +98,6 @@ def acknowledgement(reply, body):
         or reply.getheader("Content-Encoding", "identity").lower() != "identity"
     ):
         return Delivery(503)
-    size = reply.length
     sizes = reply.headers.get_all("Content-Length", [])
     transfer = reply.headers.get_all("Transfer-Encoding", [])
     if transfer and (sizes or len(transfer) != 1 or transfer[0].lower() != "chunked"):
@@ -149,10 +153,6 @@ def forward(target, token: SecretStr, body, environment):
         reply = client.getresponse()
         if reply.status != 200:
             print(f"Lighthouse intake status={reply.status}", file=sys.stderr)
-        # An oversized OTLP response is permanent. Reserve 413 for oversized
-        # requests so the Collector never splits a batch to fix an ACK.
-        if reply.length is not None and reply.length > MAX_ACK:
-            return Delivery(400)
         if reply.status in RETRYABLE:
             delay = reply.getheader("Retry-After", "")
             if not re.fullmatch("[0-9]{1,9}", delay):
