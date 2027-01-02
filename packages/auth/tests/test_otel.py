@@ -161,6 +161,42 @@ def test_valid_headers_follow_signal_override_and_common_fallback(monkeypatch):
     otel._check_headers("LOGS")
 
 
+def test_flush_deadline_includes_provider_initialization(monkeypatch):
+    from threading import Lock, Timer
+
+    from platform_auth import otel
+
+    # Another request may still be creating exporters under the registry lock.
+    lock = Lock()
+    monkeypatch.setattr(otel, "_lock", lock)
+    monkeypatch.setattr(otel, "_providers", {})
+    lock.acquire()
+    watchdog = Timer(1, lock.release)
+    watchdog.start()
+    try:
+        assert not t.flush(0.05)
+        assert lock.locked()
+    finally:
+        watchdog.cancel()
+        watchdog.join()
+
+
+def test_flush_worker_start_failure_does_not_mask_job_exit(monkeypatch):
+    from unittest.mock import Mock
+
+    from platform_auth import otel
+
+    provider = Mock()
+    monkeypatch.setattr(otel, "_providers", {provider: None})
+    with monkeypatch.context() as patch:
+        patch.setattr(otel, "Thread", Mock(side_effect=RuntimeError("no worker")))
+        with pytest.raises(SystemExit) as exc, t.flush_on_exit():
+            raise SystemExit(2)
+        assert exc.value.code == 2
+    assert t.flush()
+    provider.force_flush.assert_called_once()
+
+
 def test_flush_timeout_with_a_stalled_exporter(monkeypatch):
     from threading import Event
 

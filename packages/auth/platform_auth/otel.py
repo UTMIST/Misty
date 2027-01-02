@@ -248,17 +248,27 @@ def _flush_provider(provider, deadline, result):
 
 
 def flush(timeout=0.5):
+    """Share one shutdown budget across provider initialization and all signals."""
     deadline = time.monotonic() + timeout
-    with _lock:
+    if not _lock.acquire(timeout=max(0, deadline - time.monotonic())):
+        return False
+    try:
         for provider, pending in _providers.items():
             if pending is None or pending.done():
                 pending = _providers[provider] = Future()
-                Thread(
-                    target=_flush_provider,
-                    args=(provider, deadline, pending),
-                    name="misty-otel-flush",
-                    daemon=True,
-                ).start()
+                try:
+                    Thread(
+                        target=_flush_provider,
+                        args=(provider, deadline, pending),
+                        name="misty-otel-flush",
+                        daemon=True,
+                    ).start()
+                except (RuntimeError, OSError):
+                    # Shutdown may already forbid new threads. Preserve the
+                    # application's exit and let a later flush retry this signal.
+                    pending.set_result(False)
         attempts = tuple(_providers.values())
+    finally:
+        _lock.release()
     done, unfinished = wait(attempts, timeout=max(0, deadline - time.monotonic()))
     return not unfinished and all(attempt.result() for attempt in done)
