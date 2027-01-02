@@ -1,7 +1,12 @@
 import pytest
+from functools import lru_cache
 from types import SimpleNamespace
+from unittest.mock import Mock
 from starlette.datastructures import Headers
 from opentelemetry import trace
+from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter
+from opentelemetry.sdk.metrics.export import MetricExportResult
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from platform_auth import telemetry as t
 
 
@@ -20,6 +25,100 @@ def test_sdk_disabled_does_not_activate_a_workflow(monkeypatch):
     monkeypatch.setenv("OTEL_SDK_DISABLED", "true")
     with t.span("login.confirm", service="gateway"):
         assert t.trace_headers() == {}
+
+
+@pytest.fixture
+def receipt_sdk(monkeypatch):
+    from platform_auth import otel
+
+    logs, spans = InMemoryLogRecordExporter(), InMemorySpanExporter()
+    monkeypatch.setenv("TELEMETRY_ENABLED", "true")
+    monkeypatch.setenv("TELEMETRY_ENV", "staging")
+    monkeypatch.setenv("TELEMETRY_TRAFFIC", "synthetic")
+    monkeypatch.setenv("OTEL_TRACES_SAMPLER", "always_on")
+    monkeypatch.delenv("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT", raising=False)
+    monkeypatch.delenv("OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT", raising=False)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", raising=False)
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://fixture.invalid/v1/traces")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "http://fixture.invalid/v1/logs")
+    monkeypatch.setattr(otel, "_providers", {})
+    monkeypatch.setattr(otel, "_providers_for", lru_cache(otel._providers_for.__wrapped__))
+    monkeypatch.setattr(otel, "OTLPLogExporter", lambda: logs)
+    monkeypatch.setattr(otel, "OTLPSpanExporter", lambda: spans)
+    yield logs, spans
+    for provider in otel._providers:
+        provider.shutdown()
+
+
+@pytest.mark.parametrize(
+    "variable,limit",
+    [
+        ("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT", "32"),
+        ("OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT", "8"),
+    ],
+)
+def test_short_sdk_limits_preserve_complete_receipts(monkeypatch, receipt_sdk, variable, limit):
+    logs, _ = receipt_sdk
+    monkeypatch.setenv(variable, limit)
+    deployment = "12345678-abcd-4abc-abcd-000000000001"
+    monkeypatch.setenv("RAILWAY_DEPLOYMENT_ID", deployment)
+    route = max(t.CONTRACT["routes"], key=len)
+    call = t.Span("team-tracking", "http.request", route=route)
+    call._emit("end", "success")
+    assert t.flush(2)
+    start, end = logs.get_finished_logs()
+    for row in (start, end):
+        attrs = row.log_record.attributes
+        assert attrs["deployment"] == deployment
+        assert attrs["route"] == route
+        assert attrs["traffic"] == "synthetic"
+        assert attrs["schema"] == "misty.telemetry.v1"
+        assert t.identity(attrs["event_id"], 32)
+        assert row.log_record.trace_id == int(call.ids["trace_id"], 16)
+
+
+@pytest.mark.parametrize("failure", ["process", "memory_info"])
+def test_rss_probe_failure_is_local_to_one_collection(monkeypatch, receipt_sdk, failure):
+    from platform_auth import otel
+
+    logs, spans = receipt_sdk
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "http://fixture.invalid/v1/metrics")
+    monkeypatch.setenv("OTEL_METRIC_EXPORT_INTERVAL", "60000")
+    probe = Mock()
+    failed_step = probe if failure == "process" else probe.return_value.memory_info
+    failed_step.side_effect = PermissionError("RSS unavailable")
+    monkeypatch.setattr(otel.psutil, "Process", probe)
+    exports = []
+
+    def capture(self, batch, **kwargs):
+        exports.append(
+            {
+                metric.name
+                for resource in batch.resource_metrics
+                for scope in resource.scope_metrics
+                for metric in scope.metrics
+            }
+        )
+        return MetricExportResult.SUCCESS
+
+    monkeypatch.setattr(otel.OTLPMetricExporter, "export", capture)
+    with t.span("login.start", service="gateway") as call:
+        # A failed probe during startup used to trigger a synchronous final export.
+        assert not probe.called and not exports
+        assert call.traceparent
+    assert t.flush(2)
+    assert probe.called
+    assert "process.memory.usage" not in exports[-1]
+    assert {"process.cpu.time", "misty.workflow.completions"} <= exports[-1]
+    (span,) = spans.get_finished_spans()
+    start, end = logs.get_finished_logs()
+    assert start.log_record.span_id == end.log_record.span_id == span.context.span_id
+
+    failed_step.side_effect = None
+    probe.return_value.memory_info.return_value.rss = 1024
+    assert t.flush(2)
+    assert "process.memory.usage" in exports[-1]
 
 
 @pytest.mark.parametrize("sampled", [False, True])
@@ -182,8 +281,6 @@ def test_flush_deadline_includes_provider_initialization(monkeypatch):
 
 
 def test_flush_worker_start_failure_does_not_mask_job_exit(monkeypatch):
-    from unittest.mock import Mock
-
     from platform_auth import otel
 
     provider = Mock()

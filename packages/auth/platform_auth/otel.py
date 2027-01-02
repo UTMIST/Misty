@@ -20,7 +20,7 @@ from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
 from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.metrics import Observation
-from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs import LoggerProvider, LogRecordLimits
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
 from opentelemetry.sdk.resources import Resource
@@ -105,6 +105,16 @@ def _check_exporters(traces, logs, metrics):
         raise ValueError("Use per-signal OTLP headers for distinct origins")
 
 
+def _memory_usage(_):
+    # Probe only at collection time. A failed sample can retry next interval
+    # without tearing down the providers on the caller's startup path.
+    try:
+        rss = psutil.Process().memory_info().rss
+    except Exception:
+        return ()
+    return (Observation(rss),)
+
+
 @lru_cache
 def _providers_for(service, environment, traces, logs, metrics):
     resource = Resource(
@@ -126,7 +136,15 @@ def _providers_for(service, environment, traces, logs, metrics):
             setup.callback(provider.shutdown)
             if traces:
                 provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
-            logger = LoggerProvider(resource=resource, shutdown_on_exit=False)
+            # The receipt contract bounds its own values. SDK truncation silently
+            # changes identifiers and can make a receipt fail validation.
+            logger = LoggerProvider(
+                resource=resource,
+                shutdown_on_exit=False,
+                log_record_limits=LogRecordLimits(
+                    max_log_record_attribute_length=LogRecordLimits.UNSET
+                ),
+            )
             setup.callback(logger.shutdown)
             if logs:
                 receipts = ReceiptBatch(OTLPLogExporter())
@@ -151,11 +169,10 @@ def _providers_for(service, environment, traces, logs, metrics):
                     unit="s",
                     callbacks=[lambda _: [Observation(time.process_time())]],
                 )
-                process = psutil.Process()
                 meter.create_observable_up_down_counter(
                     "process.memory.usage",
                     unit="By",
-                    callbacks=[lambda _: [Observation(process.memory_info().rss)]],
+                    callbacks=[_memory_usage],
                 )
             instruments = provider.get_tracer("misty"), logger.get_logger("misty"), completions
             if metrics:

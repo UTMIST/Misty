@@ -14,6 +14,16 @@ register third-party SDKs or capture application loggers. Services instrument
 specific operations with `span` and pass context only to authenticated internal
 clients. See [tracing and receipt loss](../../docs/OBSERVABILITY-DESIGN.md#distributed-traces-and-workflow-receipts).
 
+The private receipt logger preserves complete identifiers and route templates
+so Lighthouse can validate and correlate each receipt. The receipt contract
+bounds these values, so `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` and
+`OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT` do not truncate them. SDK
+attribute count limits still apply. Other loggers and spans keep their own limits.
+
+The SDK samples resident memory (`process.memory.usage`) during metric
+collection. If the process cannot read its memory usage, it skips that sample
+and tries again on the next collection. Spans, logs and other metrics continue.
+
 ## Exports (`platform_auth/__init__.py`)
 
 | Name | From | What it is |
