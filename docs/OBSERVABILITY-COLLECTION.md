@@ -82,8 +82,11 @@ to port 4318. Copy a completed export or use a rotated JSONL file. Import each
 retained file into a fresh environment-specific database. Replaying the same file
 is idempotent. The importer rolls back the file on an incomplete final line,
 conflicting receipt identity, reported attribute loss or a mismatch between
-the receipt timestamp and the OTLP event time. The Collector can observe
-the event later. Receipts arriving late can revise an older cohort.
+the receipt timestamp and the OTLP event time. Misty emits milliseconds.
+Replay and the Lighthouse relay accept up to microsecond precision, including
+zero padding. They reject finer precision in the time or UTC offset to avoid
+silent truncation. The Collector can observe the event later. Receipts
+arriving late can revise an older cohort.
 
 ```sh
 uv run --frozen --package platform-auth python scripts/telemetry/import_otlp.py \

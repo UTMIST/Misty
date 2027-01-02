@@ -70,6 +70,26 @@ def fields(log):
 
 
 class LighthouseTest(unittest.TestCase):
+    def test_receipt_clock_cannot_hide_fractional_nanoseconds(self):
+        with (
+            TemporaryDirectory() as folder,
+            closing(connect(Path(folder) / "report.sqlite", "local")) as db,
+        ):
+            archive = Path(folder) / "receipts.jsonl"
+            for suffix in (".123456123Z", ",123456001Z", "+00:00:00.000000001"):
+                batch = ExportLogsServiceRequest()
+                add(batch, dict(START, ts="2026-01-11T23:59:59" + suffix))
+                with self.subTest(suffix=suffix):
+                    self.assertEqual(project(batch, "local", NOW), ([], 1))
+                    archive.write_text(collector_json(batch) + "\n")
+                    with self.assertRaisesRegex(ValueError, "precision"):
+                        replay(db, archive, "local", NOW)
+            batch = ExportLogsServiceRequest()
+            add(batch, dict(START, ts="2026-01-11T23:59:59.123456000Z"))
+            self.assertEqual(project(batch, "local", NOW)[1], 0)
+            archive.write_text(collector_json(batch) + "\n")
+            self.assertEqual(replay(db, archive, "local", NOW), {"added": 1})
+
     def test_archive_rolls_back_incomplete_or_mistimed_lighthouse_evidence(self):
         valid = ExportLogsServiceRequest()
         first = add(valid, START)

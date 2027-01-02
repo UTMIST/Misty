@@ -63,6 +63,9 @@ def receipt_time(record, row):
     # The SDK timestamp and workflow clock identify the same observation.
     # observed_time_unix_nano can legitimately reflect a later collection.
     when = utc(row["ts"])
+    # datetime silently truncates both clock and offset beyond six digits.
+    if any(tail.strip("0") for tail in re.findall(r"[.,][0-9]{6}([0-9]+)", row["ts"])):
+        raise ValueError("receipt timestamp exceeds microsecond precision")
     if record.time_unix_nano != ((when - EPOCH) // timedelta(microseconds=1)) * 1000:
         raise ValueError("conflicting receipt time")
     return when
