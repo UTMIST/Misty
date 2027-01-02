@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { test } from 'node:test';
 import { trace } from '@opentelemetry/api';
 import { flushTelemetry, instruments, logExportConfigured, logTimeout } from '../src/otel.js';
@@ -90,6 +91,47 @@ test('log exporter deadline leaves room for the batch processor', () => {
   assert.equal(
     logTimeout({ OTEL_EXPORTER_OTLP_TIMEOUT: '10000', OTEL_EXPORTER_OTLP_LOGS_TIMEOUT: '500' }),
     500,
+  );
+});
+
+test('invalid trace queue sizes cannot strand commands or spin on empty batches', () => {
+  // Isolate the SDK in case a regression blocks the event loop during flush.
+  execFileSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `
+      import assert from 'node:assert/strict';
+      import { instruments } from './src/otel.js';
+      import { withSpan } from './src/telemetry.js';
+      for (const [capacity, batch] of [[2, 0], [2, -1], [2, 0.5], [0.5, 1], [0, 1], [2, 1], [1, 2]]) {
+        process.env.OTEL_BSP_MAX_QUEUE_SIZE = String(capacity);
+        process.env.OTEL_BSP_MAX_EXPORT_BATCH_SIZE = String(batch);
+        process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT =
+          'http://fixture.invalid/' + capacity + '/' + batch;
+        const sdk = instruments(process.env);
+        const exported = [];
+        sdk.traceExporter.export = (spans, done) => {
+          if (!spans.length) {
+            console.error('Empty span batch', { capacity, batch });
+            process.exit(2);
+          }
+          exported.push(spans.length);
+          done({ code: 0 });
+        };
+        assert.equal(await withSpan('command', () => 7), 7);
+        assert.deepEqual(exported, batch === 1 || capacity === 1 ? [1] : []);
+        await sdk.provider.forceFlush();
+        assert.deepEqual(exported, [1]);
+      }
+      `,
+    ],
+    {
+      cwd: new URL('..', import.meta.url),
+      env: { TELEMETRY_ENABLED: 'true', TELEMETRY_ENV: 'local', OTEL_TRACES_SAMPLER: 'always_on' },
+      timeout: 5000,
+    },
   );
 });
 

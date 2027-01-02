@@ -835,4 +835,8 @@ for scopes, callback/volume setup and recovery. No private repository Q&A is add
 
 Set `TELEMETRY_ENABLED=true`, select `TELEMETRY_ENV`, and supply
 `OTEL_EXPORTER_OTLP_ENDPOINT` to export workflow telemetry.
+For trace spans, the bot accepts positive integer overrides for
+`OTEL_BSP_MAX_QUEUE_SIZE` (default 2,048) and `OTEL_BSP_MAX_EXPORT_BATCH_SIZE`
+(default 512). Invalid sizes use the defaults. Batches cannot exceed queue
+capacity. These settings leave the receipt log queue unchanged.
 [Producer settings and collection runbook](../docs/OBSERVABILITY-COLLECTION.md)

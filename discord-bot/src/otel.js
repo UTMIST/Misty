@@ -157,6 +157,20 @@ export function logTimeout(config) {
   return 10_000;
 }
 
+function traceBatch(exporter, config) {
+  // The SDK accepts fractional and nonpositive sizes. A batch that removes
+  // zero spans can loop on empty exports and block the shutdown timer.
+  const size = (raw, fallback) => {
+    const n = Number(raw);
+    return Number.isSafeInteger(n) && n > 0 ? n : fallback;
+  };
+  const maxQueueSize = size(config.OTEL_BSP_MAX_QUEUE_SIZE, 2048);
+  return new BatchSpanProcessor(exporter, {
+    maxQueueSize,
+    maxExportBatchSize: Math.min(maxQueueSize, size(config.OTEL_BSP_MAX_EXPORT_BATCH_SIZE, 512)),
+  });
+}
+
 export function instruments(config) {
   ensureContextManager();
   const env = config.TELEMETRY_ENV;
@@ -178,7 +192,7 @@ export function instruments(config) {
     const provider = new BasicTracerProvider({
       resource,
       idGenerator: recordingIds,
-      spanProcessors: traceExporter ? [new BatchSpanProcessor(traceExporter)] : [],
+      spanProcessors: traceExporter ? [traceBatch(traceExporter, config)] : [],
     });
     const receipts = logExporter && receiptBatch(logExporter);
     const logger = new LoggerProvider({
