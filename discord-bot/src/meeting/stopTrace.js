@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { SpanStatusCode } from '@opentelemetry/api';
+import { isSpanContextValid, SpanStatusCode } from '@opentelemetry/api';
 import { emitReceipt, logExportConfigured, startRecordingSpan } from '../otel.js';
 import { traceHeaders } from '../telemetry.js';
 
@@ -47,8 +47,15 @@ export function createStopTracer({ write, config = process.env } = {}) {
         ['local', 'staging', 'production'].includes(config.TELEMETRY_ENV)
       ) {
         try {
-          native = startRecordingSpan(config, traceId, operation, traffic, parent);
-          ids = native.spanContext();
+          const candidate = startRecordingSpan(config, traceId, operation, traffic, parent);
+          const ctx = candidate.spanContext();
+          // Only pair an SDK span ID with the recording trace that owns it.
+          if (isSpanContextValid(ctx) && ctx.traceId === traceId) {
+            native = candidate;
+            ids = ctx;
+          } else {
+            candidate.end();
+          }
         } catch {
           // Keep the recording receipts usable even if diagnostics fail.
         }

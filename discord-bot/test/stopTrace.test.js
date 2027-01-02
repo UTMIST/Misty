@@ -1,7 +1,49 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createStopTracer } from '../src/meeting/stopTrace.js';
+import { INVALID_SPAN_CONTEXT, trace } from '@opentelemetry/api';
+import { createStopTracer, isRecordingEvent } from '../src/meeting/stopTrace.js';
 import { createMeetingClient } from '../src/meeting/meetingClient.js';
+import { instruments } from '../src/otel.js';
+
+test('invalid or unrelated SDK contexts cannot break recording and stop receipts', async (t) => {
+  const config = {
+    RECORDING_TRACE_ENABLED: 'true',
+    TELEMETRY_ENABLED: 'true',
+    TELEMETRY_ENV: 'staging',
+    TELEMETRY_TRAFFIC: 'synthetic',
+  };
+  const rows = [];
+  const begin = createStopTracer({ config, write: (line) => rows.push(JSON.parse(line)) });
+  const meetingId = '00000000-abcd-4def-b000-000000000001';
+  const wrong = { traceId: 'f'.repeat(32), spanId: 'e'.repeat(16), traceFlags: 1 };
+  let context = INVALID_SPAN_CONTEXT;
+  t.mock.method(instruments(config).tracer, 'startSpan', () => trace.wrapSpanContext(context));
+  let parent;
+  const client = createMeetingClient({
+    baseUrl: 'http://meeting',
+    fetchImpl: async (_url, options) => {
+      parent = options.headers.traceparent;
+      return { ok: true, json: async () => ({ audio_drain: 'confirmed' }) };
+    },
+  });
+  const root = begin(meetingId);
+  root.mark('capture.started');
+  context = wrong;
+  await client.stop(meetingId, {}, root);
+  root.end();
+  assert.equal(rows.length, 4);
+  assert.ok(rows.every(isRecordingEvent));
+  const [start, stop] = rows;
+  assert.notEqual(stop.span_id, wrong.spanId);
+  assert.equal(stop.parent_span_id, start.span_id);
+  assert.equal(parent, `00-${start.trace_id}-${stop.span_id}-00`);
+
+  // A valid unsampled span still supplies a usable identity.
+  context = { ...wrong, traceId: start.trace_id, traceFlags: 0 };
+  const recovery = begin(meetingId, 'synthetic');
+  assert.equal(recovery.traceparent, `00-${start.trace_id}-${context.spanId}-00`);
+  recovery.end();
+});
 
 test('only synthetic pilot recordings with configured log export offer support references', () => {
   const config = {
