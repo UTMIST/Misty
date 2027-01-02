@@ -7,6 +7,7 @@ function extractOptions(interaction, activeOptions) {
     if (o.type === 'string') options[o.name] = interaction.options.getString(o.name);
     else if (o.type === 'boolean') options[o.name] = interaction.options.getBoolean(o.name);
     else if (o.type === 'user') options[o.name] = interaction.options.getUser(o.name);
+    else if (o.type === 'integer') options[o.name] = interaction.options.getInteger(o.name);
     // extend for other types as they appear
   }
   return options;

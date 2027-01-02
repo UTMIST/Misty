@@ -15,11 +15,35 @@ export class DocBadReference extends Error {
   }
 }
 
+export class DocConflict extends Error {
+  constructor(detail) {
+    super(detail);
+    this.name = 'DocConflict';
+    this.detail = detail;
+  }
+}
+
+export class DocForbidden extends Error {
+  constructor(detail) {
+    super(detail);
+    this.name = 'DocForbidden';
+    this.detail = detail;
+  }
+}
+
 // Assert an actor for a read so the doc service filters visibility as that user
 // (on-behalf-of, gated by the key's act-as-user scope). Omit the header entirely
 // when there's no actor — the service then applies its no-actor policy.
 function oboHeader(onBehalfOf) {
   return onBehalfOf ? { headers: { 'X-On-Behalf-Of': onBehalfOf } } : {};
+}
+
+// Forwarded-email member operations must NEVER run without an attested person ID.
+function requirePersonHeader(onBehalfOf) {
+  if (typeof onBehalfOf !== 'string' || !onBehalfOf.trim()) {
+    throw new DocUnavailable('email submission operations require a non-empty actor id');
+  }
+  return { 'X-On-Behalf-Of': onBehalfOf };
 }
 
 // Authorized-retrieval scoping for POST /search (shared #176 contract). The
@@ -171,6 +195,111 @@ export function createDocClient({ baseUrl, apiKey, fetchImpl = fetch }) {
         async (resp, parseJson) => {
           if (resp.status === 404) return null;
           if (!resp.ok) throw unavailable(resp.status, 'PATCH /docs/{id}');
+          return parseJson(resp);
+        },
+      );
+    },
+
+    async listEmailSubmissions({ onBehalfOf, status } = {}) {
+      const personHeaders = requirePersonHeader(onBehalfOf);
+      const qs = new URLSearchParams();
+      if (status) qs.set('status', status);
+      const qstr = qs.toString();
+      return send(
+        qstr ? `/email-submissions?${qstr}` : '/email-submissions',
+        { headers: personHeaders },
+        async (resp, parseJson) => {
+          if (!resp.ok) throw unavailable(resp.status, 'GET /email-submissions');
+          const parsed = await parseJson(resp);
+          if (!Array.isArray(parsed)) {
+            throw new DocUnavailable('malformed doc-service response');
+          }
+          return parsed;
+        },
+      );
+    },
+
+    async getEmailSubmission(id, { onBehalfOf } = {}) {
+      const personHeaders = requirePersonHeader(onBehalfOf);
+      return send(
+        `/email-submissions/${encodeURIComponent(id)}`,
+        { headers: personHeaders },
+        async (resp, parseJson) => {
+          if (resp.status === 404) return null;
+          if (!resp.ok) throw unavailable(resp.status, 'GET /email-submissions/{id}');
+          return parseJson(resp);
+        },
+      );
+    },
+
+    async updateEmailSubmissionSharing(
+      id,
+      { teamIds, addTeamIds, removeTeamIds, expectedVersion, onBehalfOf } = {},
+    ) {
+      const personHeaders = requirePersonHeader(onBehalfOf);
+      const body = {};
+      const hasFull = Array.isArray(teamIds);
+      const hasDelta = Array.isArray(addTeamIds) || Array.isArray(removeTeamIds);
+      if (hasFull && hasDelta) {
+        throw new DocUnavailable('teamIds cannot be combined with addTeamIds/removeTeamIds');
+      }
+      if (hasFull) {
+        body.team_ids = teamIds;
+      } else if (hasDelta) {
+        if (Array.isArray(addTeamIds)) body.add_team_ids = addTeamIds;
+        if (Array.isArray(removeTeamIds)) body.remove_team_ids = removeTeamIds;
+      } else {
+        throw new DocUnavailable('teamIds or addTeamIds/removeTeamIds must be an array');
+      }
+      if (Number.isInteger(expectedVersion) && expectedVersion >= 1) {
+        body.expected_version = expectedVersion;
+      }
+      return send(
+        `/email-submissions/${encodeURIComponent(id)}/sharing`,
+        {
+          method: 'PUT',
+          headers: personHeaders,
+          body: JSON.stringify(body),
+        },
+        async (resp, parseJson) => {
+          if (resp.ok) return parseJson(resp);
+          if (resp.status === 404) return null;
+          if (resp.status === 400) {
+            const b = await resp.json().catch(() => ({}));
+            throw new DocBadReference(b.detail ?? 'invalid team selection');
+          }
+          if (resp.status === 409) {
+            const b = await resp.json().catch(() => ({}));
+            const detail =
+              typeof b.detail === 'string'
+                ? b.detail
+                : typeof b.detail?.code === 'string'
+                  ? b.detail.code
+                  : 'sharing conflict';
+            throw new DocConflict(detail);
+          }
+          if (resp.status === 403) {
+            const b = await resp.json().catch(() => ({}));
+            if (typeof b.detail === 'string' && b.detail.includes('no longer active')) {
+              throw new DocForbidden(b.detail);
+            }
+          }
+          throw unavailable(resp.status, 'PUT /email-submissions/{id}/sharing');
+        },
+      );
+    },
+
+    async removeEmailSubmission(id, { onBehalfOf } = {}) {
+      const personHeaders = requirePersonHeader(onBehalfOf);
+      return send(
+        `/email-submissions/${encodeURIComponent(id)}/remove`,
+        {
+          method: 'POST',
+          headers: personHeaders,
+        },
+        async (resp, parseJson) => {
+          if (resp.status === 404) return null;
+          if (!resp.ok) throw unavailable(resp.status, 'POST /email-submissions/{id}/remove');
           return parseJson(resp);
         },
       );
